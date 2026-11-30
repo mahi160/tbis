@@ -5,6 +5,9 @@ sdk: org.freedesktop.Sdk
 sdk-extensions:
   - org.freedesktop.Sdk.Extension.rust-stable
 command: tbis
+build-options:
+  # Meson otherwise installs to /app/lib64, outside Flatpak's pkg-config search path.
+  libdir: /app/lib
 finish-args:
   - --socket=wayland
   - --socket=pulseaudio
@@ -22,7 +25,7 @@ modules:
     config-opts:
       - --disable-static
     post-install:
-      - install -Dm644 COPYING /app/share/licenses/libass/COPYING
+      - install -Dm644 "$FLATPAK_BUILDER_BUILDDIR/COPYING" /app/share/licenses/libass/COPYING
     sources:
       - type: git
         url: https://github.com/libass/libass.git
@@ -35,7 +38,7 @@ modules:
       - -Dvulkan=enabled
       - -Dshaderc=enabled
     post-install:
-      - install -Dm644 LICENSE /app/share/licenses/libplacebo/LICENSE
+      - install -Dm644 "$FLATPAK_BUILDER_BUILDDIR/LICENSE" /app/share/licenses/libplacebo/LICENSE
     sources:
       - type: git
         url: https://github.com/haasn/libplacebo.git
@@ -52,9 +55,8 @@ modules:
       - -Dwayland=enabled
       - -Dpulse=enabled
     post-install:
-      - install -Dm644 LICENSE.GPL /app/share/licenses/mpv/LICENSE.GPL
-      - install -Dm644 LICENSE.LGPL /app/share/licenses/mpv/LICENSE.LGPL
-      - install -Dm644 Copyright /app/share/licenses/mpv/Copyright
+      - install -d /app/share/licenses/mpv
+      - install -m644 -t /app/share/licenses/mpv "$FLATPAK_BUILDER_BUILDDIR/LICENSE.GPL" "$FLATPAK_BUILDER_BUILDDIR/LICENSE.LGPL" "$FLATPAK_BUILDER_BUILDDIR/Copyright"
     sources:
       - type: git
         url: https://github.com/mpv-player/mpv.git
