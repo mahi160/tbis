@@ -6,11 +6,12 @@
 //! from an installed bundle.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, ensure};
 use futures::AsyncReadExt as _;
-use gpui_kit::http_client::HttpClient;
-use gpui_kit::http_client::github::{GithubReleaseAsset, latest_github_release};
+use gpui_kit::http_client::{HttpClient, HttpRequestExt as _, RedirectPolicy, Request};
+use serde::{Deserialize, Deserializer};
 use sha2::{Digest as _, Sha256};
 
 use crate::platform::update as native;
@@ -59,9 +60,59 @@ pub struct Update {
     sha256: [u8; 32],
 }
 
+#[derive(Deserialize)]
+struct GithubRelease {
+    tag_name: String,
+    prerelease: bool,
+    body: Option<String>,
+    assets: Vec<GithubReleaseAsset>,
+}
+
+#[derive(Deserialize)]
+struct GithubReleaseAsset {
+    name: String,
+    browser_download_url: String,
+    /// Hex SHA-256; GitHub sends it as `sha256:<hex>`.
+    #[serde(default, deserialize_with = "sha256_digest")]
+    digest: Option<String>,
+}
+
+fn sha256_digest<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    let digest = Option::<String>::deserialize(deserializer)?;
+    Ok(digest.map(|d| d.strip_prefix("sha256:").map(str::to_owned).unwrap_or(d)))
+}
+
+/// Newest non-prerelease with downloads, from GitHub's newest-first release list.
+async fn latest_release(http: &Arc<dyn HttpClient>) -> Result<GithubRelease> {
+    let request = Request::get(format!("https://api.github.com/repos/{REPO}/releases"))
+        .follow_redirects(RedirectPolicy::FollowAll)
+        .timeout(Duration::from_secs(10))
+        .body(Default::default())?;
+    let mut response = http
+        .send(request)
+        .await
+        .context("error fetching latest release")?;
+    ensure!(
+        response.status().is_success(),
+        "error fetching latest release: HTTP {}",
+        response.status().as_u16()
+    );
+    let mut body = Vec::new();
+    response.body_mut().read_to_end(&mut body).await?;
+    let releases: Vec<GithubRelease> =
+        serde_json::from_slice(&body).context("error reading latest release")?;
+    newest_published(releases).context("no published release found")
+}
+
+fn newest_published(releases: Vec<GithubRelease>) -> Option<GithubRelease> {
+    releases
+        .into_iter()
+        .find(|release| !release.prerelease && !release.assets.is_empty())
+}
+
 /// Newest non-prerelease, if it is newer than this build.
 pub async fn check(http: Arc<dyn HttpClient>) -> Result<Option<Update>> {
-    let release = latest_github_release(REPO, true, false, http.clone()).await?;
+    let release = latest_release(&http).await?;
     let version = release.tag_name.trim_start_matches('v').to_string();
     if !newer(&version, CURRENT) {
         return Ok(None);
@@ -69,16 +120,9 @@ pub async fn check(http: Arc<dyn HttpClient>) -> Result<Option<Update>> {
     let suffix = installed().ok_or_else(unavailable)?.asset_suffix();
     let asset = select_asset(release.assets, suffix)?;
     let sha256 = parse_checksum(&asset.digest.context("release has no SHA-256 checksum")?)?;
-    let notes = match notes(&http, &release.tag_name).await {
-        Ok(notes) => notes,
-        Err(err) => {
-            crate::log::write(&format!("release notes: {err}"));
-            String::new()
-        }
-    };
     Ok(Some(Update {
         version,
-        notes,
+        notes: release.body.unwrap_or_default(),
         page: format!(
             "https://github.com/{REPO}/releases/tag/{}",
             release.tag_name
@@ -121,25 +165,6 @@ fn verify_checksum(bytes: &[u8], expected: &[u8; 32]) -> Result<()> {
         "download is corrupt (checksum mismatch)"
     );
     Ok(())
-}
-
-/// Markdown notes of the release tagged `tag` (gpui's release type has no body).
-async fn notes(http: &Arc<dyn HttpClient>, tag: &str) -> Result<String> {
-    #[derive(serde::Deserialize)]
-    struct Release {
-        body: Option<String>,
-    }
-    let url = format!("https://api.github.com/repos/{REPO}/releases/tags/{tag}");
-    let mut response = http.get(&url, Default::default(), true).await?;
-    ensure!(
-        response.status().is_success(),
-        "HTTP {}",
-        response.status().as_u16()
-    );
-    let mut body = Vec::new();
-    response.body_mut().read_to_end(&mut body).await?;
-    let release: Release = serde_json::from_slice(&body)?;
-    Ok(release.body.unwrap_or_default())
 }
 
 /// Whether `a` is a higher `x.y.z` than `b`; unparsable versions never are.
@@ -194,6 +219,27 @@ mod tests {
             browser_download_url: format!("https://example.com/{name}"),
             digest: None,
         }
+    }
+
+    #[test]
+    fn newest_published_release_skips_prereleases_and_empty_ones() {
+        // trimmed from GitHub's /releases response, newest first
+        let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let releases: Vec<GithubRelease> = serde_json::from_value(serde_json::json!([
+            {"tag_name": "v0.8.0-beta", "prerelease": true, "body": null, "assets": [
+                {"name": "a.zip", "browser_download_url": "u", "digest": null}]},
+            {"tag_name": "v0.7.1", "prerelease": false, "body": "wip", "assets": []},
+            {"tag_name": "v0.7.0", "prerelease": false, "body": "Notes", "draft": false,
+             "assets": [{"name": "tbis-0.7.0-macos-arm64.zip",
+                         "browser_download_url": "https://example.com/m.zip",
+                         "digest": format!("sha256:{digest}"), "size": 1}]},
+        ]))
+        .unwrap();
+        let release = newest_published(releases).unwrap();
+        assert_eq!(release.tag_name, "v0.7.0");
+        assert_eq!(release.body.as_deref(), Some("Notes"));
+        assert_eq!(release.assets[0].digest.as_deref(), Some(digest));
+        assert!(newest_published(Vec::new()).is_none());
     }
 
     #[test]

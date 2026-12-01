@@ -4,6 +4,7 @@
 use gpui_kit::component::empty::{
     Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
 };
+use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::*;
@@ -273,7 +274,7 @@ pub fn error_banner(error: SharedString, retry: OnClick, loading: bool, cx: &App
         .items_center()
         .text_size(text::body())
         .text_color(color::danger(cx))
-        .child(error)
+        .child(LiveRegion::new("error-banner", error))
         .child(
             ghost_button("banner-retry", "Retry", cx)
                 .xs()
@@ -291,11 +292,11 @@ pub fn inline_status(status: Option<Status>, cx: &App) -> Option<AnyElement> {
         Status::Empty(message) => (color::muted_foreground(cx), message),
         Status::Error(message) => (color::danger(cx), message),
     };
+    // announced, so a screen reader hears loading finish or fail
     Some(
-        div()
+        LiveRegion::new("inline-status", message)
             .text_size(text::body())
             .text_color(fg)
-            .child(message)
             .into_any_element(),
     )
 }

@@ -196,7 +196,8 @@ pub struct HeroCarousel {
     pub dwell: Option<Duration>,
     /// Per slide: its title (the dot's tooltip) and what clicking the dot does.
     pub dots: Vec<(SharedString, OnClick)>,
-    /// Pointer entered or left the current slide; auto-advance pauses meanwhile.
+    /// Pointer entered or left the slides (current or peeks); auto-advance pauses
+    /// meanwhile.
     pub on_hover: OnHover,
 }
 
@@ -255,7 +256,7 @@ impl RenderOnce for HeroCarousel {
                 )
                 .into_any_element()
         };
-        let current = card(0, backdrop, cx).on_hover(self.on_hover).child(content);
+        let current = card(0, backdrop, cx).child(content);
         let current = animate(0, current, layer());
         let sides = self
             .sides
@@ -327,7 +328,11 @@ impl RenderOnce for HeroCarousel {
             .gap(gap::item())
             .child(
                 // the current slide last, so it paints over a peek passing under it
+                // hover on this stable stage, not a slide: slides get new ids each
+                // move, and a vanished element may be reported as unhovered
                 div()
+                    .id("hero-stage")
+                    .on_hover(self.on_hover)
                     .relative()
                     .w_full()
                     .h(px(strip.card_h))

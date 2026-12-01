@@ -45,6 +45,18 @@ use gpui_kit::*;
 
 actions!(tbis, [Quit, CloseWindow, Hide]);
 
+/// `secondary-<key>`: cmd on macOS, ctrl elsewhere. gpui's `KeyBinding::new`
+/// rejects the `secondary-` alias, so resolve it at compile time.
+macro_rules! secondary {
+    ($key:literal) => {
+        if cfg!(target_os = "macos") {
+            concat!("cmd-", $key)
+        } else {
+            concat!("ctrl-", $key)
+        }
+    };
+}
+
 /// Poster grids open hundreds of sockets at once; macOS apps default to 256 files.
 #[cfg(unix)]
 fn raise_open_file_limit() {
@@ -134,16 +146,15 @@ fn main() {
             theme::init(&config, cx);
 
             cx.bind_keys([
-                // secondary: cmd on macOS, ctrl elsewhere
-                KeyBinding::new("secondary-q", Quit, None),
-                KeyBinding::new("secondary-w", CloseWindow, None),
+                KeyBinding::new(secondary!("q"), Quit, None),
+                KeyBinding::new(secondary!("w"), CloseWindow, None),
                 #[cfg(target_os = "macos")]
                 KeyBinding::new("cmd-h", Hide, None),
-                KeyBinding::new("secondary-f", app::FocusSearch, None),
-                KeyBinding::new("secondary-[", app::GoBack, Some("!Input")),
-                KeyBinding::new("secondary-1", app::ShowHome, Some("!Input")),
-                KeyBinding::new("secondary-2", app::ShowMovies, Some("!Input")),
-                KeyBinding::new("secondary-3", app::ShowSeries, Some("!Input")),
+                KeyBinding::new(secondary!("f"), app::FocusSearch, None),
+                KeyBinding::new(secondary!("["), app::GoBack, Some("!Input")),
+                KeyBinding::new(secondary!("1"), app::ShowHome, Some("!Input")),
+                KeyBinding::new(secondary!("2"), app::ShowMovies, Some("!Input")),
+                KeyBinding::new(secondary!("3"), app::ShowSeries, Some("!Input")),
             ]);
             cx.on_action(|_: &Quit, cx| cx.quit());
             // closing the main window quits (below); PiP handles CloseWindow itself
