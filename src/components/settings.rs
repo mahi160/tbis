@@ -22,6 +22,7 @@ use crate::design::{color, gap, page, radius, sp, text};
 
 type Get<T> = Rc<dyn Fn(&App) -> T>;
 type Set<T> = Rc<dyn Fn(T, &mut App)>;
+type Run = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// The control on a setting's row.
 pub enum SettingField {
@@ -35,7 +36,7 @@ pub enum SettingField {
     /// Multi-line config text, shown full width under the label.
     Code(Entity<TextareaState>),
     /// A button with `label` that calls `run`.
-    Action(SharedString, Rc<dyn Fn(&mut App)>),
+    Action(SharedString, Run),
 }
 
 impl SettingField {
@@ -58,7 +59,10 @@ impl SettingField {
         Self::Code(state)
     }
 
-    pub fn action(label: impl Into<SharedString>, run: impl Fn(&mut App) + 'static) -> Self {
+    pub fn action(
+        label: impl Into<SharedString>,
+        run: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
         Self::Action(label.into(), Rc::new(run))
     }
 
@@ -95,7 +99,7 @@ impl SettingField {
             Self::Action(label, run) => {
                 let run = run.clone();
                 outline_button(id, label.clone(), cx)
-                    .on_click(move |_, _, cx| run(cx))
+                    .on_click(move |_, window, cx| run(window, cx))
                     .into_any_element()
             }
         }

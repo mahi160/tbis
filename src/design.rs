@@ -2,8 +2,9 @@
 //! `assets/themes/tbis.json` sets only colors and font families; everything else is
 //! the constant [`tokens`], the same for every theme. The system is small on purpose:
 //! three type sizes (`text`, plus two for the hero only), one corner radius (`radius`), three gaps (`gap`), and
-//! component heights. `theme::apply` derives gpui-kit's own font size and radii from
-//! it. Only this file reads `cx.theme()` for visuals.
+//! component heights. The radius alone may differ: a custom theme sets its own, which
+//! `theme::apply` stores with [`set_radius`]. `theme::apply` derives gpui-kit's own font
+//! size and radii from it. Only this file reads `cx.theme()` for visuals.
 //!
 //! Spacing between and inside things is always a `gap`. Fixed dimensions (control
 //! heights, poster widths) are multiples of the spacing unit: `sp(n)`.
@@ -273,12 +274,24 @@ pub mod icon {
     }
 }
 
+/// The active theme's corner radius as `f32` bits; [`tokens`]' radius until a custom
+/// theme sets another.
+static RADIUS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(TOKENS.radius.to_bits());
+
+/// Makes `radius` px the one corner radius (`theme::apply`, before it redraws).
+pub fn set_radius(radius: f32) {
+    RADIUS.store(radius.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The one corner radius.
 pub mod radius {
-    use super::{Pixels, px, tokens};
+    use super::{Pixels, RADIUS, px};
 
     pub fn base() -> Pixels {
-        px(tokens().radius)
+        px(f32::from_bits(
+            RADIUS.load(std::sync::atomic::Ordering::Relaxed),
+        ))
     }
 }
 

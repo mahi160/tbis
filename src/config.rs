@@ -110,6 +110,9 @@ pub struct Config {
     /// Theme name (Settings); `None` is the default theme.
     #[serde(default)]
     pub theme: Option<String>,
+    /// The user's own theme JSON as pasted or imported (Settings); `theme::CUSTOM` selects it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_theme: Option<String>,
     #[serde(default)]
     pub hide_spoilers: HideSpoilers,
     #[serde(default)]
@@ -438,6 +441,7 @@ fn defaults() -> Config {
         seek: SeekSteps::default(),
         recent_searches: Vec::new(),
         theme: None,
+        custom_theme: None,
         hide_spoilers: HideSpoilers::default(),
         backdrops: ShowBackdrops::default(),
         home_layout: HomeLayout::default(),

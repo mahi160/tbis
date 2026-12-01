@@ -31,6 +31,7 @@ mod shortcuts;
 mod stats;
 mod support_dir;
 mod theme;
+mod theme_editor;
 mod update;
 
 use std::pin::Pin;
@@ -130,7 +131,7 @@ fn main() {
             gpui_kit::init(cx);
             fonts::embed(cx).expect("failed to embed fonts");
             let config = config::load();
-            theme::init(config.theme.as_deref(), cx);
+            theme::init(&config, cx);
 
             cx.bind_keys([
                 // secondary: cmd on macOS, ctrl elsewhere
