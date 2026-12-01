@@ -61,8 +61,8 @@ impl Api {
         ))
     }
 
-    /// Raw bytes of an image URL from this API (e.g. Now Playing artwork).
-    pub async fn image_bytes(&self, url: &str) -> Result<Vec<u8>> {
+    /// Raw bytes of a URL from this API (e.g. Now Playing artwork, a subtitle file).
+    pub async fn bytes(&self, url: &str) -> Result<Vec<u8>> {
         let request = Request::builder()
             .uri(url)
             .header("Authorization", self.auth_header())

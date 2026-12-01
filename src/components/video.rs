@@ -317,6 +317,128 @@ pub fn timeline(
         .child(total)
 }
 
+/// A subtitle line on the `sync_strip`, its start and end as fractions of the strip.
+pub struct StripLine {
+    pub start: f32,
+    pub end: f32,
+    pub picked: bool,
+}
+
+/// A drag on the `sync_strip`, with the pointer's fraction along it.
+pub enum StripDrag {
+    Start(f32),
+    Move(f32),
+    End,
+}
+
+/// Subtitle sync strip: `header` (the picked line, delay, actions) over `before`, the
+/// strip itself, and `after`. The strip draws `lines` as blocks around a centre
+/// playhead in `accent`, the picked line in `accent` too; `message` replaces the lines
+/// while there are none to show. `on_drag` follows a left-button drag on the strip.
+pub fn sync_strip(
+    header: impl IntoElement,
+    before: impl IntoElement,
+    lines: Vec<StripLine>,
+    message: Option<SharedString>,
+    after: impl IntoElement,
+    accent: Hsla,
+    on_drag: impl Fn(StripDrag, &mut Window, &mut App) + 'static,
+) -> Div {
+    let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
+    let fraction = {
+        let bounds = bounds.clone();
+        move |x: Pixels| {
+            let b = bounds.get();
+            (b.size.width > px(0.)).then(|| ((x - b.left()) / b.size.width).clamp(0., 1.))
+        }
+    };
+    let on_drag = Rc::new(on_drag);
+    let strip = div()
+        .id("sync-strip")
+        .relative()
+        .flex_1()
+        .h(sp(8.))
+        .rounded(radius::base())
+        .overflow_hidden()
+        .bg(black(0.5))
+        .cursor_grab()
+        .on_prepaint(move |b, _, _| bounds.set(b))
+        .on_mouse_down(MouseButton::Left, {
+            let (fraction, on_drag) = (fraction.clone(), on_drag.clone());
+            move |event, window, cx| {
+                if let Some(f) = fraction(event.position.x) {
+                    on_drag(StripDrag::Start(f), window, cx);
+                }
+            }
+        })
+        .on_mouse_move({
+            let on_drag = on_drag.clone();
+            move |event, window, cx| {
+                if event.pressed_button == Some(MouseButton::Left)
+                    && let Some(f) = fraction(event.position.x)
+                {
+                    on_drag(StripDrag::Move(f), window, cx);
+                }
+            }
+        })
+        // released anywhere, so a later press elsewhere can't continue this drag
+        .on_mouse_up(MouseButton::Left, {
+            let on_drag = on_drag.clone();
+            move |_, window, cx| on_drag(StripDrag::End, window, cx)
+        })
+        .on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
+            on_drag(StripDrag::End, window, cx)
+        })
+        .children(lines.into_iter().map(|line| {
+            div()
+                .absolute()
+                .top(gap::tight())
+                .bottom(gap::tight())
+                .left(relative(line.start))
+                .w(relative((line.end - line.start).max(0.)))
+                .min_w(px(1.))
+                .rounded(radius::base())
+                .bg(if line.picked {
+                    accent.opacity(0.6)
+                } else {
+                    white(0.3)
+                })
+        }))
+        .children(message.map(|message| {
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(text::meta())
+                .text_color(overlay::TEXT_MUTED)
+                .child(message)
+        }))
+        // the playhead: a line moves under it when the sync is right
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(relative(0.5))
+                .w(sp(0.5))
+                .bg(accent),
+        );
+    v_flex()
+        .block_mouse_except_scroll()
+        .w_full()
+        .gap(gap::item())
+        .child(header)
+        .child(
+            h_flex()
+                .gap(gap::tight())
+                .child(before)
+                .child(strip)
+                .child(after),
+        )
+}
+
 /// Scrub preview: the trickplay `thumb`, when there is one, over the `time` it shows.
 pub fn scrub_preview(thumb: Option<AnyElement>, time: impl IntoElement) -> Div {
     v_flex()

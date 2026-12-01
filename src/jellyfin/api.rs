@@ -358,22 +358,66 @@ impl Api {
             .iter()
             .filter(|s| s.kind == "Subtitle" && s.is_external)
             .map(|s| ExternalSubtitle {
-                // Not the item's `DeliveryUrl` (often absent outright on this generic
-                // detail endpoint, unlike PlaybackInfo): it also bakes in the resume
-                // position as the subtitle's own zero point, so on a resumed item every
-                // cue would land before mpv's real (absolute-timeline) seek target.
-                url: format!(
-                    "{}/Videos/{}/{}/Subtitles/{}/Stream.srt",
-                    self.server,
-                    item.id,
-                    item.media_source_id(),
-                    s.index
-                ),
+                url: self.subtitle_srt_url(item, s.index),
                 title: s.display_title.clone().unwrap_or_default(),
                 lang: s.language.clone().unwrap_or_default(),
                 is_default: s.is_default,
             })
             .collect()
+    }
+
+    /// Subtitle stream `index` of `item` as SRT, extracted by the server if embedded.
+    // Not the item's `DeliveryUrl` (often absent outright on this generic detail
+    // endpoint, unlike PlaybackInfo): it also bakes in the resume position as the
+    // subtitle's own zero point, so on a resumed item every cue would land before
+    // mpv's real (absolute-timeline) seek target.
+    fn subtitle_srt_url(&self, item: &PlaybackItem, index: i64) -> String {
+        format!(
+            "{}/Videos/{}/{}/Subtitles/{}/Stream.srt",
+            self.server,
+            item.id,
+            item.media_source_id(),
+            index
+        )
+    }
+
+    /// Where to read a subtitle track's lines as SRT: an external track's own URL, or
+    /// an embedded text track by its stream index. `None` for image subtitles, and for
+    /// embedded tracks of a transcode, whose stream indexes are not the file's.
+    pub fn subtitle_lines_url(
+        &self,
+        item: &PlaybackItem,
+        external: Option<&str>,
+        ff_index: Option<i64>,
+    ) -> Option<String> {
+        if let Some(url) = external {
+            return Some(url.to_owned());
+        }
+        if item.stream.transcode.is_some() {
+            return None;
+        }
+        let index = ff_index?;
+        let source = item
+            .media_sources
+            .iter()
+            .find(|m| m.id == item.media_source_id())?;
+        // unverified: mpv's ff-index equals Jellyfin's Index for an embedded stream
+        // (both are the container's stream order) when the file is direct-played
+        source
+            .media_streams
+            .iter()
+            .find(|s| {
+                s.kind == "Subtitle"
+                    && !s.is_external
+                    && s.index == index
+                    && s.is_text_subtitle_stream
+            })
+            .map(|s| self.subtitle_srt_url(item, s.index))
+    }
+
+    /// Text at `url` on the server, e.g. a subtitle's SRT.
+    pub async fn text(&self, url: &str) -> Result<String> {
+        Ok(String::from_utf8_lossy(&self.bytes(url).await?).into_owned())
     }
 
     pub async fn report(

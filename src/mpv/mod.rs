@@ -101,6 +101,10 @@ pub struct Track {
     /// Raw language code (container tag, or the `sub-add` lang for an external
     /// subtitle); for matching a remembered language pref, separately from `label`.
     pub lang: Option<String>,
+    /// URL or path an external (`sub-add`) track was loaded from.
+    pub external: Option<String>,
+    /// Stream index within the file mpv opened (`ff-index`), for an embedded track.
+    pub ff_index: Option<i64>,
 }
 
 /// Sets the video's size without borrowing `Mpv`.

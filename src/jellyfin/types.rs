@@ -356,6 +356,9 @@ pub(super) struct MediaStream {
     pub(super) is_external: bool,
     #[serde(default)]
     pub(super) is_default: bool,
+    /// Text (SRT, ASS, ...) rather than image (PGS, VobSub) subtitles.
+    #[serde(default)]
+    pub(super) is_text_subtitle_stream: bool,
     pub(super) display_title: Option<String>,
     pub(super) language: Option<String>,
 }

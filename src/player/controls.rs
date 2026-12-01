@@ -11,7 +11,8 @@ use crate::components::button::{VegaSize as _, button, ghost_button, primary_but
 use crate::components::status::{Tone, error_panel};
 use crate::components::typography::{caption, strong};
 use crate::components::video::{
-    info_panel, overlay_banner, overlay_card, overlay_corner, overlay_spinner, video_surface,
+    bottom_bar, info_panel, overlay_banner, overlay_card, overlay_corner, overlay_spinner,
+    video_surface,
 };
 use crate::config::SeekSteps;
 use crate::design::{self, gap, overlay};
@@ -27,9 +28,10 @@ mod chrome;
 use super::{
     AUDIO_DELAY_STEP, AudioDelayEarlier, AudioDelayLater, CONTEXT, ChapterNext, ChapterPrev,
     CycleAudio, CycleShaders, CycleSubtitle, Escape, FrameBack, FrameForward, HIDE_CONTROLS_AFTER,
-    NextEpisode, PlayNext, PlayerView, PreviousEpisode, SUB_DELAY_STEP, Screenshot, SeekBack,
-    SeekBackLong, SeekBackNudge, SeekForward, SeekForwardLong, SeekForwardNudge, SkipSegment,
-    SpeedDown, SpeedReset, SpeedUp, SubDelayEarlier, SubDelayLater, ToggleFullscreen, ToggleMute,
+    NextEpisode, PlayNext, PlayerView, PreviousEpisode, SUB_DELAY_STEP, SUB_DELAY_STEP_LONG,
+    SYNC_CONTEXT, Screenshot, SeekBack, SeekBackLong, SeekBackNudge, SeekForward, SeekForwardLong,
+    SeekForwardNudge, SkipSegment, SpeedDown, SpeedReset, SpeedUp, SubDelayEarlier,
+    SubDelayEarlierLong, SubDelayLater, SubDelayLaterLong, ToggleFullscreen, ToggleMute,
     TogglePause, TogglePip, TogglePlaybackInfo, ToggleSubtitle, VOLUME_STEP, VolumeDown, VolumeUp,
     hide_cursor,
 };
@@ -246,7 +248,7 @@ impl PlayerView {
         self.show_controls(window, cx);
     }
 
-    fn adjust_delay(
+    pub(super) fn adjust_delay(
         &mut self,
         subtitle: bool,
         delta: f64,
@@ -274,16 +276,31 @@ impl PlayerView {
             return;
         };
         if subtitle {
-            self.track_prefs
-                .playback
-                .entry(self.playback.source.id.clone())
-                .or_default()
-                .subtitle_delay = Some(delay);
+            self.remember_sub_delay(delay, window, cx);
+            // the open strip shows the delay itself
+            if self.playback.sync.is_some() {
+                return;
+            }
         } else {
             self.audio_delay = delay;
         }
         let label = if subtitle { "Subtitle" } else { "Audio" };
         self.flash(format!("{label} sync: {delay:+.1} s"), window, cx);
+        self.show_controls(window, cx);
+    }
+
+    /// Saves the subtitle `delay` mpv now uses for this item.
+    pub(super) fn remember_sub_delay(
+        &mut self,
+        delay: f64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.track_prefs
+            .playback
+            .entry(self.playback.source.id.clone())
+            .or_default()
+            .subtitle_delay = Some(delay);
         self.show_controls(window, cx);
     }
 
@@ -696,8 +713,19 @@ impl Render for PlayerView {
         }
 
         let time = self.playback.scrubbing.unwrap_or(self.playback.time);
-        let chrome = (self.controls_visible || self.playback.error.is_some())
-            .then(|| (self.top_chrome(cx), self.bottom_chrome(time, window, cx)));
+        // the sync strip outlasts the controls: alone at the bottom once they hide
+        let strip = self.pip.is_none().then(|| self.sync_strip(cx)).flatten();
+        let (chrome, strip) = if self.controls_visible || self.playback.error.is_some() {
+            let chrome = (
+                self.top_chrome(cx),
+                self.bottom_chrome(time, strip, window, cx),
+            );
+            (Some(chrome), None)
+        } else {
+            let strip =
+                strip.map(|strip| bottom_bar(strip).absolute().left_0().right_0().bottom_0());
+            (None, strip)
+        };
 
         let error = self.playback.error.clone().map(|error| {
             let back = button("error-back", "Go back")
@@ -810,7 +838,11 @@ impl Render for PlayerView {
 
         v_flex()
             .id("player")
-            .key_context(CONTEXT)
+            .key_context(if self.playback.sync.is_some() {
+                SYNC_CONTEXT
+            } else {
+                CONTEXT
+            })
             .track_focus(&self.focus)
             .on_action(
                 cx.listener(|this, _: &TogglePause, window, cx| this.pause_toggle(window, cx)),
@@ -861,6 +893,16 @@ impl Render for PlayerView {
             .on_action(cx.listener(|this, _: &SubDelayEarlier, window, cx| {
                 this.adjust_delay(true, -SUB_DELAY_STEP, window, cx)
             }))
+            .on_action(cx.listener(|this, _: &SubDelayLaterLong, window, cx| {
+                this.adjust_delay(true, SUB_DELAY_STEP_LONG, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SubDelayEarlierLong, window, cx| {
+                this.adjust_delay(true, -SUB_DELAY_STEP_LONG, window, cx)
+            }))
+            .on_action(cx.listener(Self::toggle_sync_action))
+            .on_action(cx.listener(Self::sync_align))
+            .on_action(cx.listener(Self::sync_previous))
+            .on_action(cx.listener(Self::sync_next))
             .on_action(cx.listener(|this, _: &AudioDelayLater, window, cx| {
                 this.adjust_delay(false, AUDIO_DELAY_STEP, window, cx)
             }))
@@ -901,6 +943,7 @@ impl Render for PlayerView {
             .children(info)
             .children(up_next)
             .children(skip)
+            .children(strip)
             .when_some(chrome, |this, (top, bottom)| this.child(top).child(bottom))
     }
 }
