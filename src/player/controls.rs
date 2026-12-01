@@ -11,8 +11,8 @@ use crate::components::button::{VegaSize as _, button, ghost_button, primary_but
 use crate::components::status::{Tone, error_panel};
 use crate::components::typography::{caption, strong};
 use crate::components::video::{
-    bottom_bar, info_panel, overlay_banner, overlay_card, overlay_corner, overlay_spinner,
-    video_surface,
+    bottom_bar, info_panel, overlay_announcement, overlay_banner, overlay_card, overlay_corner,
+    overlay_spinner, video_surface,
 };
 use crate::config::SeekSteps;
 use crate::design::{self, gap, overlay};
@@ -276,32 +276,25 @@ impl PlayerView {
             return;
         };
         if subtitle {
-            self.remember_sub_delay(delay, window, cx);
-            // the open strip shows the delay itself
-            if self.playback.sync.is_some() {
-                return;
-            }
+            self.remember_sub_delay(delay);
         } else {
             self.audio_delay = delay;
         }
-        let label = if subtitle { "Subtitle" } else { "Audio" };
-        self.flash(format!("{label} sync: {delay:+.1} s"), window, cx);
+        // the open strip shows the subtitle delay itself
+        if !(subtitle && self.playback.sync.is_some()) {
+            let label = if subtitle { "Subtitle" } else { "Audio" };
+            self.flash(format!("{label} sync: {delay:+.1} s"), window, cx);
+        }
         self.show_controls(window, cx);
     }
 
     /// Saves the subtitle `delay` mpv now uses for this item.
-    pub(super) fn remember_sub_delay(
-        &mut self,
-        delay: f64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn remember_sub_delay(&mut self, delay: f64) {
         self.track_prefs
             .playback
             .entry(self.playback.source.id.clone())
             .or_default()
             .subtitle_delay = Some(delay);
-        self.show_controls(window, cx);
     }
 
     /// Shows `message` in the banner for a moment; a newer message replaces it.
@@ -744,10 +737,12 @@ impl Render for PlayerView {
             )
         });
 
-        let pip_notice = self
-            .pip
-            .is_some()
-            .then(|| overlay_banner("Playing in Picture-in-Picture \u{b7} press P to return"));
+        let pip_notice = self.pip.is_some().then(|| {
+            overlay_announcement(
+                "pip-notice",
+                "Playing in Picture-in-Picture \u{b7} press P to return".into(),
+            )
+        });
         let buffering =
             (self.core_idle && !self.paused && self.pip.is_none() && self.playback.error.is_none())
                 .then(overlay_spinner);
@@ -821,7 +816,7 @@ impl Render for PlayerView {
                         this.pause_toggle(window, cx);
                     }
                 }))
-                .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, cx| {
+                .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
                     let direction = match event.delta {
                         ScrollDelta::Lines(lines) if lines.y > 0. => 1,
                         ScrollDelta::Lines(lines) if lines.y < 0. => -1,
@@ -938,7 +933,11 @@ impl Render for PlayerView {
             .children(error)
             .children(pip_notice)
             .children(buffering)
-            .children(self.hud.clone().map(overlay_banner))
+            .children(
+                self.hud
+                    .clone()
+                    .map(|message| overlay_announcement("player-hud", message)),
+            )
             // stays up until closed (x or i), independent of the controls
             .children(info)
             .children(up_next)

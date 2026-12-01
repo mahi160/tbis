@@ -191,9 +191,15 @@ impl SettingsView {
         })
         .detach();
         let _observe = cx.observe(&settings, |this, settings, cx| {
-            let new = settings.read(cx).clone();
+            let mut new = settings.read(cx).clone();
             if new.theme != this.shown.theme || new.custom_theme != this.shown.custom_theme {
-                theme::apply(&new.theme, new.custom_theme.as_deref(), cx);
+                let applied = theme::apply(&new.theme, new.custom_theme.as_deref(), cx);
+                if applied != new.theme {
+                    // e.g. Custom whose JSON no longer parses: name the theme showing
+                    crate::log::write(&format!("theme {:?} shown as {applied:?}", new.theme));
+                    new.theme = applied.into();
+                    settings.update(cx, |settings, _| settings.theme = applied.into());
+                }
             }
             this.shown = new.clone();
             // pages read `shown`, e.g. the Custom theme row

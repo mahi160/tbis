@@ -51,6 +51,14 @@ pub fn active(config: &Config) -> &'static str {
 
 const FILE: &str = include_str!("../assets/themes/tbis.json");
 
+/// [`FILE`] parsed once; `parse_custom` reads it on every keystroke in the editor.
+fn file() -> &'static Value {
+    static PARSED: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(FILE).expect("bundled theme file must parse")
+    });
+    &PARSED
+}
+
 /// Keys a theme sets; `colors` holds [`ROLES`].
 const THEME_KEYS: [&str; 6] = [
     "name",
@@ -192,7 +200,7 @@ fn kit_theme(theme: &mut Value) {
 
 /// The theme file as gpui-kit reads it: each theme's roles expanded into its color keys.
 fn kit_file() -> String {
-    let mut file: Value = serde_json::from_str(FILE).expect("bundled theme file must parse");
+    let mut file = file().clone();
     for theme in file["themes"].as_array_mut().expect("themes array") {
         kit_theme(theme);
     }
@@ -201,8 +209,7 @@ fn kit_file() -> String {
 
 /// Bundled theme `name` in the shareable shape: its [`THEME_KEYS`], `radius` included.
 fn bundled(name: &str) -> Value {
-    let file: Value = serde_json::from_str(FILE).expect("bundled theme file must parse");
-    let theme = file["themes"]
+    let theme = file()["themes"]
         .as_array()
         .expect("themes array")
         .iter()
@@ -380,13 +387,14 @@ pub fn init(config: &Config, cx: &mut App) {
 
 /// Activates theme `name`: [`CUSTOM`] from `custom`'s JSON, else a bundled theme
 /// (default when unknown or the custom JSON is invalid). Redraws every window.
-pub fn apply(name: &str, custom: Option<&str>, cx: &mut App) {
+/// Returns the name of the theme now showing.
+pub fn apply(name: &str, custom: Option<&str>, cx: &mut App) -> &'static str {
     let design = design::tokens();
     let custom = custom
         .filter(|_| name == CUSTOM)
         .and_then(|json| custom_config(json, cx));
-    let (mut config, radius) = match custom {
-        Some((config, radius)) => (Rc::new(config), radius),
+    let (mut config, radius, applied) = match custom {
+        Some((config, radius)) => (Rc::new(config), radius, CUSTOM),
         None => {
             let name = resolve(name);
             let config = ThemeRegistry::global(cx)
@@ -394,7 +402,7 @@ pub fn apply(name: &str, custom: Option<&str>, cx: &mut App) {
                 .get(name)
                 .cloned()
                 .unwrap_or_else(|| panic!("theme {name:?} not found among registered themes"));
-            (config, design.radius)
+            (config, design.radius, name)
         }
     };
     // gpui-kit's own sizes follow the design: its controls use text-sm (0.875rem), so
@@ -409,6 +417,7 @@ pub fn apply(name: &str, custom: Option<&str>, cx: &mut App) {
     Theme::global_mut(cx).apply_config(&config);
     Theme::change(mode, None, cx);
     cx.refresh_windows();
+    applied
 }
 
 #[cfg(test)]

@@ -71,17 +71,30 @@ fn srt_time(value: &str) -> Option<f64> {
     Some(h * 3600. + m * 60. + s + ms.parse::<f64>().ok()? / 1000.)
 }
 
-/// Text without SRT/ASS markup (`<i>`, `{\an8}`), its lines joined by spaces.
+/// Text without SRT/ASS markup (`<i>`, `</font>`, `{\an8}`), its lines joined by
+/// spaces. Only a `<` opening a tag (a letter or `/` next) or a `{\` override is
+/// markup, so `a < b` keeps its text.
 fn plain(lines: &[&str]) -> String {
+    let text = lines.join(" ");
     let mut out = String::new();
-    let mut skip = None;
-    for c in lines.join(" ").chars() {
-        match (skip, c) {
-            (None, '<') => skip = Some('>'),
-            (None, '{') => skip = Some('}'),
-            (Some(end), c) if c == end => skip = None,
-            (None, c) => out.push(c),
-            _ => {}
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let end = match (c, chars.peek()) {
+            ('<', Some(n)) if n.is_ascii_alphabetic() || *n == '/' => '>',
+            ('{', Some('\\')) => '}',
+            _ => {
+                out.push(c);
+                continue;
+            }
+        };
+        let mut markup = String::from(c);
+        let closed = chars.by_ref().any(|n| {
+            markup.push(n);
+            n == end
+        });
+        if !closed {
+            // never closed: it was text after all
+            out.push_str(&markup);
         }
     }
     out.trim().to_owned()
@@ -121,6 +134,14 @@ fn nearest(cues: &[Cue], time: f64, delay: f64) -> Option<usize> {
         .filter(|(_, gap)| *gap <= HALF_WINDOW)
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(ix, _)| ix)
+}
+
+/// The line `step` away from `picked`, or from the first line starting at or after
+/// `time` (on the file's clock) when none is picked; clamped to the lines.
+fn pick(cues: &[Cue], picked: Option<usize>, time: f64, step: isize) -> Option<usize> {
+    let last = cues.len().checked_sub(1)?;
+    let from = picked.unwrap_or_else(|| cues.partition_point(|c| c.start < time));
+    Some(from.saturating_add_signed(step).min(last))
 }
 
 /// Lines on the strip around `time`, shifted by `delay`, as strip fractions.
@@ -176,13 +197,19 @@ impl PlayerView {
         }
         sync.track = Some(id);
         sync.picked = None;
+        // a read for the previous track must not land on this one
+        sync._fetch = Task::ready(());
         let Some(track) = track else {
             sync.lines = Lines::Unavailable("Turn on a subtitle to sync it");
             return;
         };
         let url = self.playback.item.as_ref().and_then(|item| {
-            self.api
-                .subtitle_lines_url(item, track.external.as_deref(), track.ff_index)
+            self.api.subtitle_lines_url(
+                item,
+                track.external.as_deref(),
+                track.ff_index,
+                track.lang.as_deref(),
+            )
         });
         let Some(url) = url else {
             sync.lines = Lines::Unavailable("This subtitle has no text lines to show");
@@ -192,7 +219,14 @@ impl PlayerView {
         let api = self.api.clone();
         sync._fetch = cx.spawn(async move |this, cx| {
             let lines = match api.text(&url).await {
-                Ok(srt) => Lines::Ready(Arc::new(parse_srt(&srt))),
+                Ok(srt) => {
+                    let cues = parse_srt(&srt);
+                    if cues.is_empty() {
+                        Lines::Unavailable("No lines in this subtitle")
+                    } else {
+                        Lines::Ready(Arc::new(cues))
+                    }
+                }
                 Err(err) => {
                     crate::log::write(&format!("subtitle lines fetch failed: {err}"));
                     Lines::Unavailable("Couldn't load this subtitle's lines")
@@ -208,12 +242,12 @@ impl PlayerView {
         });
     }
 
-    /// The current subtitle delay, s.
-    pub(super) fn sub_delay(&self) -> f64 {
-        self.track_prefs
-            .playback
-            .get(&self.playback.source.id)
-            .and_then(|prefs| prefs.subtitle_delay)
+    /// The subtitle delay mpv is using, s.
+    fn sub_delay(&self) -> f64 {
+        self.mpv
+            .as_ref()
+            .and_then(|mpv| mpv.property("sub-delay"))
+            .and_then(|value| value.parse().ok())
             .unwrap_or(0.)
     }
 
@@ -228,7 +262,8 @@ impl PlayerView {
             crate::log::write(&format!("failed to set sub-delay: {err}"));
             return;
         }
-        self.remember_sub_delay(delay, window, cx);
+        self.remember_sub_delay(delay);
+        self.show_controls(window, cx);
     }
 
     /// Lines and the picked one (or the nearest), when the strip is open with lines.
@@ -253,11 +288,13 @@ impl PlayerView {
         let Some((cues, Some(ix))) = self.sync_view() else {
             return;
         };
-        self.set_sub_delay(self.playback.time - cues[ix].start, window, cx);
+        let Some(cue) = cues.get(ix) else {
+            return;
+        };
+        self.set_sub_delay(self.playback.time - cue.start, window, cx);
         if let Some(sync) = self.playback.sync.as_mut() {
             sync.picked = None;
         }
-        self.show_controls(window, cx);
     }
 
     pub(super) fn sync_previous(
@@ -284,11 +321,9 @@ impl PlayerView {
             return;
         };
         let time = self.playback.time - self.sub_delay();
-        // nothing picked: start from the first line after the playhead
-        let from = picked.unwrap_or_else(|| cues.partition_point(|c| c.start < time));
-        let ix = from
-            .saturating_add_signed(step)
-            .min(cues.len().saturating_sub(1));
+        let Some(ix) = pick(&cues, picked, time, step) else {
+            return;
+        };
         if let Some(sync) = self.playback.sync.as_mut() {
             sync.picked = Some(ix);
         }
@@ -331,7 +366,8 @@ impl PlayerView {
                 let picked = sync.picked.or_else(|| nearest(cues, time, delay));
                 let lines = strip_lines(cues, time, delay, picked);
                 let message = lines.is_empty().then_some("No lines here");
-                (lines, message, picked.map(|ix| cues[ix].text.clone()))
+                let text = picked.and_then(|ix| cues.get(ix)).map(|c| c.text.clone());
+                (lines, message, text)
             }
         };
         let mono = font::mono(cx);
@@ -427,7 +463,7 @@ impl PlayerView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cue, nearest, parse_srt, strip_lines};
+    use super::{Cue, nearest, parse_srt, pick, plain, strip_lines};
 
     const SRT: &str = "1\r\n00:00:05,000 --> 00:00:07,500\r\n<i>Hello</i>\r\nthere\r\n\r\n\
                        2\n00:01:00.250 --> 00:01:02,000 X1:10\n{\\an8}Top\n\n\
@@ -458,6 +494,25 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn only_real_markup_is_stripped() {
+        assert_eq!(plain(&["a < b and c > d"]), "a < b and c > d");
+        assert_eq!(plain(&["<font color=\"red\">x</font> {y}"]), "x {y}");
+        assert_eq!(plain(&["{\\an8}top", "1 <2"]), "top 1 <2");
+    }
+
+    #[test]
+    fn picking_steps_through_lines_and_never_past_them() {
+        let cues = [cue(10., 12.), cue(30., 31.), cue(100., 101.)];
+        assert_eq!(pick(&[], None, 0., 1), None);
+        assert_eq!(pick(&[], Some(0), 0., -1), None);
+        // nothing picked: from the first line at or after the playhead
+        assert_eq!(pick(&cues, None, 20., 0), Some(1));
+        assert_eq!(pick(&cues, None, 20., -1), Some(0));
+        assert_eq!(pick(&cues, Some(2), 0., 1), Some(2));
+        assert_eq!(pick(&cues, Some(0), 0., -1), Some(0));
     }
 
     #[test]

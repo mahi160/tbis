@@ -1,6 +1,6 @@
 //! Custom theme dialog (Settings > Appearance): paste a theme or import a `.json` file,
 //! see why it can't apply or where its contrast falls short, and Apply it as the
-//! Custom theme. Copy as JSON copies the active theme, bundled or custom, to share it.
+//! Custom theme. Copy as JSON copies the theme as edited, to share it.
 
 use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::component::{Disableable as _, WindowExt as _, h_flex, v_flex};
@@ -16,6 +16,9 @@ use crate::theme;
 
 /// What stands between the text and Apply: the error, or the contrast warnings.
 type Check = Result<Vec<String>, String>;
+
+/// Largest file Import reads; a theme is a few KB.
+const MAX_IMPORT_BYTES: u64 = 256 * 1024;
 
 fn check(json: &str) -> Check {
     theme::parse_custom(json).map(|theme| theme::contrast_warnings(&theme))
@@ -79,10 +82,14 @@ impl ThemeEditor {
         });
     }
 
-    fn copy(&self, cx: &mut Context<Self>) {
-        let s = self.settings.read(cx);
-        let json = theme::export(&s.theme, s.custom_theme.as_deref());
+    /// Copies the text as edited, completed and formatted when it parses.
+    fn copy(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.text.read(cx).value().to_string();
+        let json = theme::parse_custom(&text)
+            .map(|theme| serde_json::to_string_pretty(&theme).expect("theme serializes"))
+            .unwrap_or(text);
         cx.write_to_clipboard(ClipboardItem::new_string(json));
+        window.push_notification("Theme copied as JSON", cx);
     }
 
     /// Replaces the text with a picked file's.
@@ -103,7 +110,18 @@ impl ThemeEditor {
                 }
             };
             let Some(path) = path else { return };
-            let read = std::fs::read_to_string(&path);
+            let read = cx
+                .background_spawn({
+                    let path = path.clone();
+                    async move {
+                        let len = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
+                        if len > MAX_IMPORT_BYTES {
+                            return Err("too large for a theme".to_owned());
+                        }
+                        std::fs::read_to_string(&path).map_err(|e| e.to_string())
+                    }
+                })
+                .await;
             this.update_in(cx, |this, window, cx| {
                 match read {
                     Ok(json) => {
@@ -156,7 +174,7 @@ impl Render for ThemeEditor {
                     .child(
                         outline_button("theme-copy", "Copy as JSON", cx)
                             .sm()
-                            .on_click(cx.listener(|this, _, _, cx| this.copy(cx))),
+                            .on_click(cx.listener(|this, _, window, cx| this.copy(window, cx))),
                     )
                     .child(
                         primary_button("theme-apply", "Apply")

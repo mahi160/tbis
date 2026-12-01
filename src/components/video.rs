@@ -6,6 +6,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui_kit::base::ElementExt as _;
+use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -98,19 +99,23 @@ pub fn video_meta(content: impl IntoElement, mono: SharedString, color: Hsla) ->
 
 /// Content centered on the video in a dark scrim box.
 pub fn overlay_banner(content: impl IntoElement) -> AnyElement {
+    banner_layer(div().child(content))
+}
+
+/// `overlay_banner` for a status message that screen readers announce when it
+/// changes (seek, volume, speed). Keep `id` stable across frames.
+pub fn overlay_announcement(id: &'static str, message: SharedString) -> AnyElement {
+    banner_layer(LiveRegion::new(id, message))
+}
+
+fn banner_layer(scrim: impl IntoElement + Styled) -> AnyElement {
     div()
         .absolute()
         .inset_0()
         .flex()
         .items_center()
         .justify_center()
-        .child(
-            div()
-                .p(gap::group())
-                .rounded(radius::base())
-                .bg(black(0.6))
-                .child(content),
-        )
+        .child(scrim.p(gap::group()).rounded(radius::base()).bg(black(0.6)))
         .into_any_element()
 }
 
@@ -324,6 +329,9 @@ pub struct StripLine {
     pub picked: bool,
 }
 
+/// gpui drag payload of a `sync_strip` drag.
+struct SyncStripDrag;
+
 /// A drag on the `sync_strip`, with the pointer's fraction along it.
 pub enum StripDrag {
     Start(f32),
@@ -371,12 +379,12 @@ pub fn sync_strip(
                 }
             }
         })
-        .on_mouse_move({
+        // a gpui drag keeps reporting moves once the pointer leaves the strip
+        .on_drag(SyncStripDrag, |_, _, _, cx| cx.new(|_| EmptyView))
+        .on_drag_move({
             let on_drag = on_drag.clone();
-            move |event, window, cx| {
-                if event.pressed_button == Some(MouseButton::Left)
-                    && let Some(f) = fraction(event.position.x)
-                {
+            move |event: &DragMoveEvent<SyncStripDrag>, window, cx| {
+                if let Some(f) = fraction(event.event.position.x) {
                     on_drag(StripDrag::Move(f), window, cx);
                 }
             }
