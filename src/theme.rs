@@ -7,7 +7,7 @@
 //! minimums.
 //! Adding a theme is: add it to the JSON, then list its name in [`NAMES`].
 //!
-//! The user's own theme ([`CUSTOM`]) has the same shape plus a `radius`; anything it
+//! The user's own theme ([`CUSTOM`]) has the same shape; anything it
 //! leaves out comes from the bundled default theme of its mode ([`parse_custom`]).
 
 use std::rc::Rc;
@@ -38,11 +38,12 @@ fn resolve(name: &str) -> &'static str {
 /// The theme `config` selects: [`CUSTOM`] while its JSON parses, else a bundled one.
 pub fn active(config: &Config) -> &'static str {
     let name = config.theme.as_deref().unwrap_or_default();
-    let custom = config
-        .custom_theme
-        .as_deref()
-        .is_some_and(|json| parse_custom(json).is_ok());
-    if name == CUSTOM && custom {
+    if name == CUSTOM
+        && config
+            .custom_theme
+            .as_deref()
+            .is_some_and(|json| parse_custom(json).is_ok())
+    {
         CUSTOM
     } else {
         resolve(name)
@@ -60,17 +61,7 @@ fn file() -> &'static Value {
 }
 
 /// Keys a theme sets; `colors` holds [`ROLES`].
-const THEME_KEYS: [&str; 6] = [
-    "name",
-    "mode",
-    "font.family",
-    "mono_font.family",
-    "radius",
-    "colors",
-];
-
-/// Largest corner radius a custom theme may set, px.
-const MAX_RADIUS: f64 = 16.;
+const THEME_KEYS: [&str; 5] = ["name", "mode", "font.family", "mono_font.family", "colors"];
 
 /// The color roles every theme sets, and nothing else (`KIT_KEYS` maps each one).
 const ROLES: [&str; 15] = [
@@ -144,9 +135,11 @@ const KIT_KEYS: [(&str, &str); 44] = [
 /// (gpui-kit reads only hex and palette names).
 fn parse_color(value: &str) -> Result<String, String> {
     if value.starts_with('#') {
-        return Rgba::try_from(value)
-            .map(|_| value.to_owned())
-            .map_err(|_| format!("{value:?} is not a hex color"));
+        let color = Rgba::try_from(value).map_err(|_| format!("{value:?} is not a hex color"))?;
+        if color.a != 1. {
+            return Err(format!("{value:?} is not opaque"));
+        }
+        return Ok(value.to_owned());
     }
     let bad = || format!("{value:?} is neither hex (#rrggbb) nor oklch(L C H)");
     let args = value
@@ -207,7 +200,7 @@ fn kit_file() -> String {
     file.to_string()
 }
 
-/// Bundled theme `name` in the shareable shape: its [`THEME_KEYS`], `radius` included.
+/// Bundled theme `name` in the shareable shape, with only its [`THEME_KEYS`].
 fn bundled(name: &str) -> Value {
     let theme = file()["themes"]
         .as_array()
@@ -215,12 +208,12 @@ fn bundled(name: &str) -> Value {
         .iter()
         .find(|t| t["name"] == name)
         .unwrap_or_else(|| panic!("theme {name:?} not in the theme file"));
-    let mut entry: Map<String, Value> = THEME_KEYS
-        .iter()
-        .filter_map(|k| theme.get(*k).map(|v| (k.to_string(), v.clone())))
-        .collect();
-    entry.insert("radius".into(), design::tokens().radius.into());
-    Value::Object(entry)
+    Value::Object(
+        THEME_KEYS
+            .iter()
+            .filter_map(|k| theme.get(*k).map(|v| (k.to_string(), v.clone())))
+            .collect(),
+    )
 }
 
 /// A pasted or imported theme (an object, or a theme file whose first theme is used),
@@ -229,14 +222,20 @@ fn bundled(name: &str) -> Value {
 pub fn parse_custom(json: &str) -> Result<Value, String> {
     let value: Value =
         serde_json::from_str(json).map_err(|err| format!("Not valid JSON: {err}"))?;
-    let theme = match value.get("themes") {
+    let file_themes = value.get("themes");
+    let theme = match file_themes {
         Some(themes) => themes.get(0).ok_or("The theme file has no themes")?,
         None => &value,
     };
     let theme = theme
         .as_object()
         .ok_or("A theme is a JSON object, like the one Copy as JSON gives")?;
-    if let Some(key) = theme.keys().find(|k| !THEME_KEYS.contains(&k.as_str())) {
+    if let Some((key, _)) = theme.iter().find(|(key, value)| match key.as_str() {
+        "is_default" => file_themes.is_none(),
+        // Accept older custom themes without applying their radius.
+        "radius" => !value.as_f64().is_some_and(|r| (0. ..=16.).contains(&r)),
+        key => !THEME_KEYS.contains(&key),
+    }) {
         return Err(format!(
             "Unknown key \"{key}\"; a theme sets {}",
             THEME_KEYS.join(", ")
@@ -258,12 +257,6 @@ pub fn parse_custom(json: &str) -> Result<Value, String> {
             None => {}
             Some(Value::String(s)) if !s.trim().is_empty() => entry[key] = s.as_str().into(),
             Some(_) => return Err(format!("\"{key}\" is a non-empty string")),
-        }
-    }
-    if let Some(radius) = theme.get("radius") {
-        match radius.as_f64() {
-            Some(r) if (0. ..=MAX_RADIUS).contains(&r) => entry["radius"] = r.into(),
-            _ => return Err(format!("\"radius\" is a number from 0 to {MAX_RADIUS}")),
         }
     }
     if let Some(colors) = theme.get("colors") {
@@ -352,14 +345,11 @@ pub fn contrast_warnings(theme: &Value) -> Vec<String> {
         .collect()
 }
 
-/// gpui-kit config and radius of the custom theme `json`, or `None` when it is invalid.
-fn custom_config(json: &str, cx: &App) -> Option<(ThemeConfig, f32)> {
+/// gpui-kit config of the custom theme `json`, or `None` when it is invalid.
+fn custom_config(json: &str, cx: &App) -> Option<ThemeConfig> {
     let mut theme = parse_custom(json)
         .inspect_err(|err| crate::log::write(&format!("custom theme ignored: {err}")))
         .ok()?;
-    let radius = theme["radius"].as_f64().expect("parsed theme sets radius") as f32;
-    // gpui-kit reads radius as whole px; apply sets it from `radius`
-    theme.as_object_mut()?.remove("radius");
     theme["name"] = CUSTOM.into();
     kit_theme(&mut theme);
     let mut config: ThemeConfig =
@@ -374,7 +364,7 @@ fn custom_config(json: &str, cx: &App) -> Option<(ThemeConfig, f32)> {
             *family = Some(crate::fonts::FAMILY.into());
         }
     }
-    Some((config, radius))
+    Some(config)
 }
 
 /// Registers the bundled themes and activates the one `config` selects.
@@ -393,8 +383,8 @@ pub fn apply(name: &str, custom: Option<&str>, cx: &mut App) -> &'static str {
     let custom = custom
         .filter(|_| name == CUSTOM)
         .and_then(|json| custom_config(json, cx));
-    let (mut config, radius, applied) = match custom {
-        Some((config, radius)) => (Rc::new(config), radius, CUSTOM),
+    let (mut config, applied) = match custom {
+        Some(config) => (Rc::new(config), CUSTOM),
         None => {
             let name = resolve(name);
             let config = ThemeRegistry::global(cx)
@@ -402,16 +392,15 @@ pub fn apply(name: &str, custom: Option<&str>, cx: &mut App) -> &'static str {
                 .get(name)
                 .cloned()
                 .unwrap_or_else(|| panic!("theme {name:?} not found among registered themes"));
-            (config, design.radius, name)
+            (config, name)
         }
     };
     // gpui-kit's own sizes follow the design: its controls use text-sm (0.875rem), so
     // rem is set to make that the body size; both kit radii are the one radius
     let kit = Rc::make_mut(&mut config);
     kit.font_size = Some(design.text.body / 0.875);
-    kit.radius = Some(radius.round() as usize);
-    kit.radius_lg = Some(radius.round() as usize);
-    design::set_radius(radius);
+    kit.radius = Some(design.radius.round() as usize);
+    kit.radius_lg = kit.radius;
     let mode = config.mode;
     // stores config as the mode's theme; change() then applies it and syncs the Base layer
     Theme::global_mut(cx).apply_config(&config);
@@ -489,12 +478,11 @@ mod tests {
     #[test]
     fn partial_custom_theme_fills_from_the_default_of_its_mode() {
         let theme = parse_custom(
-            r##"{"mode": "light", "radius": 2, "colors": {"primary.background": "#ff8800"}}"##,
+            r##"{"mode": "light", "colors": {"primary.background": "#ff8800"}}"##,
         )
         .unwrap();
         let light = bundled("Fossil Slate");
         assert_eq!(theme["name"], CUSTOM);
-        assert_eq!(theme["radius"], 2.);
         assert_eq!(theme["font.family"], light["font.family"]);
         assert_eq!(theme["colors"]["primary.background"], "#ff8800");
         assert_eq!(theme["colors"]["background"], light["colors"]["background"]);
@@ -509,12 +497,14 @@ mod tests {
             "[]",
             r#"{"spacing": 4}"#,
             r#"{"mode": "dim"}"#,
+            r#"{"is_default": true}"#,
             r#"{"radius": 17}"#,
             r#"{"font.family": ""}"#,
             r##"{"colors": {"accent": "#ffffff"}}"##,
             r#"{"colors": {"background": "blue"}}"#,
             r#"{"colors": {"background": "oklch(0.5 0.1)"}}"#,
             r##"{"colors": {"background": "#12"}}"##,
+            r##"{"colors": {"foreground": "#ffffff00"}}"##,
         ] {
             assert!(parse_custom(json).is_err(), "{json} parsed");
         }
@@ -539,6 +529,16 @@ mod tests {
             parse_custom(&export(CUSTOM, Some(custom))).unwrap(),
             parse_custom(custom).unwrap()
         );
+    }
+
+    #[test]
+    fn imports_the_bundled_file_without_registry_metadata() {
+        assert_eq!(parse_custom(FILE).unwrap(), bundled("Raptor Night"));
+    }
+
+    #[test]
+    fn legacy_custom_theme_radius_is_ignored() {
+        assert_eq!(parse_custom(r#"{"radius": 2}"#), parse_custom("{}"));
     }
 
     #[test]

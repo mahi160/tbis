@@ -157,7 +157,7 @@ impl Render for ThemeEditor {
             .gap(gap::item())
             .child(caption(
                 "Leave out any key to keep the default theme's value. Colors are hex or \
-                 oklch(L C H); radius is 0 to 16.",
+                 oklch(L C H) and must be opaque.",
                 cx,
             ))
             .child(code_area(&self.text, cx))

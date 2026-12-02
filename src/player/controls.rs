@@ -9,6 +9,7 @@ use gpui_kit::*;
 
 use crate::components::button::{VegaSize as _, button, ghost_button, primary_button, round_icon};
 use crate::components::status::{Tone, error_panel};
+use crate::components::subtitle_sync::SYNC_CONTEXT;
 use crate::components::typography::{caption, strong};
 use crate::components::video::{
     bottom_bar, info_panel, overlay_announcement, overlay_banner, overlay_card, overlay_corner,
@@ -29,7 +30,7 @@ use super::{
     AUDIO_DELAY_STEP, AudioDelayEarlier, AudioDelayLater, CONTEXT, ChapterNext, ChapterPrev,
     CycleAudio, CycleShaders, CycleSubtitle, Escape, FrameBack, FrameForward, HIDE_CONTROLS_AFTER,
     NextEpisode, PlayNext, PlayerView, PreviousEpisode, SUB_DELAY_STEP, SUB_DELAY_STEP_LONG,
-    SYNC_CONTEXT, Screenshot, SeekBack, SeekBackLong, SeekBackNudge, SeekForward, SeekForwardLong,
+    Screenshot, SeekBack, SeekBackLong, SeekBackNudge, SeekForward, SeekForwardLong,
     SeekForwardNudge, SkipSegment, SpeedDown, SpeedReset, SpeedUp, SubDelayEarlier,
     SubDelayEarlierLong, SubDelayLater, SubDelayLaterLong, ToggleFullscreen, ToggleMute,
     TogglePause, TogglePip, TogglePlaybackInfo, ToggleSubtitle, VOLUME_STEP, VolumeDown, VolumeUp,
@@ -248,53 +249,63 @@ impl PlayerView {
         self.show_controls(window, cx);
     }
 
-    pub(super) fn adjust_delay(
-        &mut self,
-        subtitle: bool,
-        delta: f64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(mpv) = self.mpv.as_ref() else {
+    fn adjust_sub_delay(&mut self, delta: f64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(delay) = self.sub_delay() else {
+            crate::log::write("failed to read sub-delay");
             return;
         };
-        let result = if subtitle {
-            mpv.adjust_sub_delay(delta)
-        } else {
-            mpv.adjust_audio_delay(delta)
-        };
-        if let Err(err) = result {
-            crate::log::write(&format!("failed to adjust sync: {err}"));
-            return;
-        }
-        let property = if subtitle { "sub-delay" } else { "audio-delay" };
-        let Some(delay) = mpv
-            .property(property)
-            .and_then(|value| value.parse::<f64>().ok())
-        else {
-            crate::log::write(&format!("failed to read {property}"));
-            return;
-        };
-        if subtitle {
-            self.remember_sub_delay(delay);
-        } else {
-            self.audio_delay = delay;
-        }
-        // the open strip shows the subtitle delay itself
-        if !(subtitle && self.playback.sync.is_some()) {
-            let label = if subtitle { "Subtitle" } else { "Audio" };
-            self.flash(format!("{label} sync: {delay:+.1} s"), window, cx);
-        }
-        self.show_controls(window, cx);
+        self.set_sub_delay(delay + delta, window, cx);
     }
 
-    /// Saves the subtitle `delay` mpv now uses for this item.
-    pub(super) fn remember_sub_delay(&mut self, delay: f64) {
+    pub(super) fn sub_delay(&self) -> Option<f64> {
+        self.mpv.as_ref()?.property("sub-delay")?.parse().ok()
+    }
+
+    /// Writes and remembers the subtitle delay for this item.
+    pub(super) fn set_sub_delay(
+        &mut self,
+        delay: f64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(mpv) = self.mpv.as_ref() else {
+            return false;
+        };
+        let delay = (delay * 1000.).round() / 1000.;
+        if let Err(err) = mpv.set_property("sub-delay", &delay.to_string()) {
+            crate::log::write(&format!("failed to set sub-delay: {err}"));
+            return false;
+        }
         self.track_prefs
             .playback
             .entry(self.playback.source.id.clone())
             .or_default()
             .subtitle_delay = Some(delay);
+        if self.playback.sync.is_none() {
+            self.flash(format!("Subtitle sync: {delay:+.1} s"), window, cx);
+        }
+        self.show_controls(window, cx);
+        true
+    }
+
+    fn adjust_audio_delay(&mut self, delta: f64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mpv) = self.mpv.as_ref() else {
+            return;
+        };
+        if let Err(err) = mpv.adjust_audio_delay(delta) {
+            crate::log::write(&format!("failed to adjust audio delay: {err}"));
+            return;
+        }
+        let Some(delay) = mpv
+            .property("audio-delay")
+            .and_then(|value| value.parse::<f64>().ok())
+        else {
+            crate::log::write("failed to read audio-delay");
+            return;
+        };
+        self.audio_delay = delay;
+        self.flash(format!("Audio sync: {delay:+.1} s"), window, cx);
+        self.show_controls(window, cx);
     }
 
     /// Shows `message` in the banner for a moment; a newer message replaces it.
@@ -707,7 +718,11 @@ impl Render for PlayerView {
 
         let time = self.playback.scrubbing.unwrap_or(self.playback.time);
         // the sync strip outlasts the controls: alone at the bottom once they hide
-        let strip = self.pip.is_none().then(|| self.sync_strip(cx)).flatten();
+        let strip = self
+            .pip
+            .is_none()
+            .then(|| self.sync_strip(window, cx))
+            .flatten();
         let (chrome, strip) = if self.controls_visible || self.playback.error.is_some() {
             let chrome = (
                 self.top_chrome(cx),
@@ -883,26 +898,26 @@ impl Render for PlayerView {
             .on_action(cx.listener(Self::chapter_prev))
             .on_action(cx.listener(Self::chapter_next))
             .on_action(cx.listener(|this, _: &SubDelayLater, window, cx| {
-                this.adjust_delay(true, SUB_DELAY_STEP, window, cx)
+                this.adjust_sub_delay(SUB_DELAY_STEP, window, cx)
             }))
             .on_action(cx.listener(|this, _: &SubDelayEarlier, window, cx| {
-                this.adjust_delay(true, -SUB_DELAY_STEP, window, cx)
+                this.adjust_sub_delay(-SUB_DELAY_STEP, window, cx)
             }))
             .on_action(cx.listener(|this, _: &SubDelayLaterLong, window, cx| {
-                this.adjust_delay(true, SUB_DELAY_STEP_LONG, window, cx)
+                this.adjust_sub_delay(SUB_DELAY_STEP_LONG, window, cx)
             }))
             .on_action(cx.listener(|this, _: &SubDelayEarlierLong, window, cx| {
-                this.adjust_delay(true, -SUB_DELAY_STEP_LONG, window, cx)
+                this.adjust_sub_delay(-SUB_DELAY_STEP_LONG, window, cx)
             }))
             .on_action(cx.listener(Self::toggle_sync_action))
             .on_action(cx.listener(Self::sync_align))
             .on_action(cx.listener(Self::sync_previous))
             .on_action(cx.listener(Self::sync_next))
             .on_action(cx.listener(|this, _: &AudioDelayLater, window, cx| {
-                this.adjust_delay(false, AUDIO_DELAY_STEP, window, cx)
+                this.adjust_audio_delay(AUDIO_DELAY_STEP, window, cx)
             }))
             .on_action(cx.listener(|this, _: &AudioDelayEarlier, window, cx| {
-                this.adjust_delay(false, -AUDIO_DELAY_STEP, window, cx)
+                this.adjust_audio_delay(-AUDIO_DELAY_STEP, window, cx)
             }))
             .on_action(
                 cx.listener(|this, _: &SkipSegment, window, cx| this.skip_segment(window, cx)),

@@ -202,7 +202,6 @@ impl SettingsView {
                 }
             }
             this.shown = new.clone();
-            // pages read `shown`, e.g. the Custom theme row
             cx.notify();
             cx.emit(SettingsChanged(new));
         });
@@ -358,16 +357,13 @@ impl SettingsView {
             ),
         );
         let settings = self.settings.clone();
-        // only while Custom is the theme
-        let custom = (self.shown.theme == theme::CUSTOM).then(|| {
-            SettingItem::new(
-                "Custom theme",
-                SettingField::action("Edit…", move |window, cx| {
-                    ThemeEditor::open(settings.clone(), window, cx)
-                }),
-            )
-            .description("Paste or import a theme, or copy it as JSON to share it.")
-        });
+        let custom = SettingItem::new(
+            "Custom theme",
+            SettingField::action("Edit…", move |window, cx| {
+                ThemeEditor::open(settings.clone(), window, cx)
+            }),
+        )
+        .description("Paste or import a theme, or copy it as JSON to share it.");
         let (read, write) = (self.settings.clone(), self.settings.clone());
         let spoilers = SettingItem::new(
             "Hide episode spoilers",
@@ -439,18 +435,7 @@ impl SettingsView {
         )
         .description("Separate adds a tab for each Library on Movies and Series.");
         SettingPage::new("Appearance").group(
-            SettingGroup::new().items(
-                [
-                    Some(theme),
-                    custom,
-                    Some(layout),
-                    Some(grouping),
-                    Some(backdrops),
-                    Some(spoilers),
-                ]
-                .into_iter()
-                .flatten(),
-            ),
+            SettingGroup::new().items([theme, custom, layout, grouping, backdrops, spoilers]),
         )
     }
 

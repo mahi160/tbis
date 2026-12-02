@@ -310,12 +310,7 @@ impl Mpv {
             .command_async(load as u64, &["sub-add", url, flag, title, lang])
     }
 
-    /// Nudges subtitle/audio timing by `delta` seconds (mpv's own `add <prop>` idiom).
-    pub fn adjust_sub_delay(&self, delta: f64) -> Result<(), String> {
-        self.handle
-            .command(&["add", "sub-delay", &format!("{delta}")])
-    }
-
+    /// Nudges audio timing by `delta` seconds.
     pub fn adjust_audio_delay(&self, delta: f64) -> Result<(), String> {
         self.handle
             .command(&["add", "audio-delay", &format!("{delta}")])

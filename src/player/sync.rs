@@ -6,20 +6,12 @@
 //!
 //! The lines come from Jellyfin as SRT, so image subtitles have none to show.
 
-use std::sync::Arc;
-
-use gpui_kit::component::{Icon, h_flex};
 use gpui_kit::*;
 
-use crate::components::button::{VegaSize as _, glass_button, round_icon};
-use crate::components::video::{StripDrag, StripLine, sync_strip, video_meta};
-use crate::design::{color, font, gap, overlay, text};
+use crate::components::subtitle_sync::{StripLine, SubtitleStrip, subtitle_strip};
 use crate::mpv::TrackKind;
 
-use super::{
-    PlayerView, SUB_DELAY_STEP, SYNC_CONTEXT, SubDelayEarlier, SubDelayLater, SubSyncAlign,
-    SubSyncNext, SubSyncPrevious, ToggleSubSync,
-};
+use super::{PlayerView, SubSyncAlign, SubSyncNext, SubSyncPrevious, ToggleSubSync};
 
 /// Seconds the strip shows each side of the playhead.
 const HALF_WINDOW: f64 = 20.;
@@ -34,7 +26,7 @@ pub(super) struct Cue {
 
 enum Lines {
     Loading,
-    Ready(Arc<Vec<Cue>>),
+    Ready(Vec<Cue>),
     /// Why there are no lines to show.
     Unavailable(&'static str),
 }
@@ -46,8 +38,6 @@ pub(super) struct SubSync {
     lines: Lines,
     /// Line `<` `>` picked; `None` follows the line nearest the playhead.
     picked: Option<usize>,
-    /// Strip fraction and delay where the current drag began.
-    drag: Option<(f32, f64)>,
     _fetch: Task<()>,
 }
 
@@ -57,7 +47,6 @@ impl SubSync {
             track: None,
             lines: Lines::Loading,
             picked: None,
-            drag: None,
             _fetch: Task::ready(()),
         }
     }
@@ -136,12 +125,17 @@ fn nearest(cues: &[Cue], time: f64, delay: f64) -> Option<usize> {
         .map(|(ix, _)| ix)
 }
 
-/// The line `step` away from `picked`, or from the first line starting at or after
-/// `time` (on the file's clock) when none is picked; clamped to the lines.
+/// Step from a selected line, or pick the first line in that direction from `time`.
 fn pick(cues: &[Cue], picked: Option<usize>, time: f64, step: isize) -> Option<usize> {
     let last = cues.len().checked_sub(1)?;
-    let from = picked.unwrap_or_else(|| cues.partition_point(|c| c.start < time));
-    Some(from.saturating_add_signed(step).min(last))
+    let index = match picked {
+        Some(ix) => ix.saturating_add_signed(step),
+        None => {
+            let next = cues.partition_point(|c| c.start < time);
+            if step < 0 { next.saturating_sub(1) } else { next }
+        }
+    };
+    Some(index.min(last))
 }
 
 /// Lines on the strip around `time`, shifted by `delay`, as strip fractions.
@@ -224,7 +218,7 @@ impl PlayerView {
                     if cues.is_empty() {
                         Lines::Unavailable("No lines in this subtitle")
                     } else {
-                        Lines::Ready(Arc::new(cues))
+                        Lines::Ready(cues)
                     }
                 }
                 Err(err) => {
@@ -242,40 +236,14 @@ impl PlayerView {
         });
     }
 
-    /// The subtitle delay mpv is using, s.
-    fn sub_delay(&self) -> f64 {
-        self.mpv
-            .as_ref()
-            .and_then(|mpv| mpv.property("sub-delay"))
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(0.)
-    }
-
-    /// Sets the subtitle delay to `delay` s, remembered for this item.
-    fn set_sub_delay(&mut self, delay: f64, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(mpv) = self.mpv.as_ref() else {
-            return;
-        };
-        // ms: finer than a frame, and keeps the label from showing float noise
-        let delay = (delay * 1000.).round() / 1000.;
-        if let Err(err) = mpv.set_property("sub-delay", &delay.to_string()) {
-            crate::log::write(&format!("failed to set sub-delay: {err}"));
-            return;
-        }
-        self.remember_sub_delay(delay);
-        self.show_controls(window, cx);
-    }
-
     /// Lines and the picked one (or the nearest), when the strip is open with lines.
-    fn sync_view(&self) -> Option<(Arc<Vec<Cue>>, Option<usize>)> {
+    fn sync_view(&self, time: f64, delay: f64) -> Option<(&[Cue], Option<usize>)> {
         let sync = self.playback.sync.as_ref()?;
         let Lines::Ready(cues) = &sync.lines else {
             return None;
         };
-        let picked = sync
-            .picked
-            .or_else(|| nearest(cues, self.playback.time, self.sub_delay()));
-        Some((cues.clone(), picked))
+        let picked = sync.picked.or_else(|| nearest(cues, time, delay));
+        Some((cues, picked))
     }
 
     /// "Line starts now": the picked line starts at the playhead.
@@ -285,14 +253,21 @@ impl PlayerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((cues, Some(ix))) = self.sync_view() else {
+        let delay = self.sub_delay().unwrap_or_default();
+        let Some((cues, Some(ix))) = self.sync_view(self.playback.time, delay) else {
             return;
         };
-        let Some(cue) = cues.get(ix) else {
+        let start = cues[ix].start;
+        let Some(time) = self
+            .mpv
+            .as_ref()
+            .and_then(|mpv| mpv.property("time-pos")?.parse::<f64>().ok())
+        else {
             return;
         };
-        self.set_sub_delay(self.playback.time - cue.start, window, cx);
-        if let Some(sync) = self.playback.sync.as_mut() {
+        if self.set_sub_delay(time - start, window, cx)
+            && let Some(sync) = self.playback.sync.as_mut()
+        {
             sync.picked = None;
         }
     }
@@ -317,144 +292,54 @@ impl PlayerView {
 
     /// Picks the line `step` away from the picked (or nearest) one.
     fn sync_pick(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((cues, picked)) = self.sync_view() else {
+        let delay = self.sub_delay().unwrap_or_default();
+        let time = self.playback.time;
+        let Some((cues, picked)) = self.sync_view(time, delay) else {
             return;
         };
-        let time = self.playback.time - self.sub_delay();
-        let Some(ix) = pick(&cues, picked, time, step) else {
-            return;
-        };
+        let picked = pick(cues, picked, time - delay, step);
         if let Some(sync) = self.playback.sync.as_mut() {
-            sync.picked = Some(ix);
+            sync.picked = picked;
         }
         self.show_controls(window, cx);
     }
 
-    fn sync_drag(&mut self, drag: StripDrag, window: &mut Window, cx: &mut Context<Self>) {
-        let delay = self.sub_delay();
-        let Some(sync) = self.playback.sync.as_mut() else {
-            return;
-        };
-        let fraction = match drag {
-            StripDrag::Start(fraction) => {
-                sync.drag = Some((fraction, delay));
-                return;
-            }
-            StripDrag::End => {
-                sync.drag = None;
-                return;
-            }
-            StripDrag::Move(fraction) => fraction,
-        };
-        let Some((from, base)) = sync.drag else {
-            return;
-        };
-        // dragging right moves the lines later
-        let moved = f64::from(fraction - from) * 2. * HALF_WINDOW;
-        self.set_sub_delay(base + moved, window, cx);
-    }
-
     /// The strip while open, for the bottom of the Player.
-    pub(super) fn sync_strip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn sync_strip(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let sync = self.playback.sync.as_ref()?;
-        let delay = self.sub_delay();
+        let delay = self.sub_delay().unwrap_or_default();
         let time = self.playback.time;
         let (lines, message, picked_text) = match &sync.lines {
-            Lines::Loading => (Vec::new(), Some("Loading lines\u{2026}"), None),
+            Lines::Loading => (Vec::new(), Some("Loading lines…"), None),
             Lines::Unavailable(why) => (Vec::new(), Some(*why), None),
             Lines::Ready(cues) => {
                 let picked = sync.picked.or_else(|| nearest(cues, time, delay));
                 let lines = strip_lines(cues, time, delay, picked);
                 let message = lines.is_empty().then_some("No lines here");
-                let text = picked.and_then(|ix| cues.get(ix)).map(|c| c.text.clone());
+                let text = picked.map(|ix| cues[ix].text.clone());
                 (lines, message, text)
             }
         };
-        let mono = font::mono(cx);
-        let header = h_flex()
-            .gap(gap::item())
-            .text_size(text::body())
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(overlay::TEXT_MUTED)
-                    .child(picked_text.unwrap_or_default()),
-            )
-            .child(
-                video_meta(format!("Delay {delay:+.2} s"), mono, overlay::TEXT_MUTED)
-                    .text_size(text::meta()),
-            )
-            .child(
-                glass_button("sync-align", "Line starts now")
-                    .sm()
-                    .tooltip_with_action("Line starts now", &SubSyncAlign, Some(SYNC_CONTEXT))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.sync_align(&SubSyncAlign, window, cx)
-                    })),
-            )
-            .child(
-                round_icon("sync-close", Icon::new(assets::IconName::Close), "Close")
-                    .icon_xs()
-                    .tooltip_with_action("Close", &ToggleSubSync, Some(SYNC_CONTEXT))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_sync_action(&ToggleSubSync, window, cx)
-                    })),
-            );
-        let before = h_flex()
-            .gap(gap::tight())
-            .child(
-                round_icon(
-                    "sync-previous",
-                    Icon::new(assets::IconName::ChevronLeft),
-                    "Previous line",
-                )
-                .tooltip_with_action("Previous line", &SubSyncPrevious, Some(SYNC_CONTEXT))
-                .on_click(cx.listener(|this, _, window, cx| this.sync_pick(-1, window, cx))),
-            )
-            .child(
-                round_icon(
-                    "sync-earlier",
-                    Icon::new(assets::IconName::Minus),
-                    "Earlier",
-                )
-                .tooltip_with_action("Earlier", &SubDelayEarlier, Some(SYNC_CONTEXT))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.adjust_delay(true, -SUB_DELAY_STEP, window, cx)
-                })),
-            );
-        let after = h_flex()
-            .gap(gap::tight())
-            .child(
-                round_icon("sync-later", Icon::new(assets::IconName::Plus), "Later")
-                    .tooltip_with_action("Later", &SubDelayLater, Some(SYNC_CONTEXT))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.adjust_delay(true, SUB_DELAY_STEP, window, cx)
-                    })),
-            )
-            .child(
-                round_icon(
-                    "sync-next",
-                    Icon::new(assets::IconName::ChevronRight),
-                    "Next line",
-                )
-                .tooltip_with_action("Next line", &SubSyncNext, Some(SYNC_CONTEXT))
-                .on_click(cx.listener(|this, _, window, cx| this.sync_pick(1, window, cx))),
-            );
-        let view = cx.entity().downgrade();
+        let on_delay = cx.listener(|this, delay: &f64, window, cx| {
+            this.set_sub_delay(*delay, window, cx);
+        });
         Some(
-            sync_strip(
-                header,
-                before,
-                lines,
-                message.map(SharedString::from),
-                after,
-                color::primary(cx),
-                move |drag, window, cx| {
-                    view.update(cx, |this, cx| this.sync_drag(drag, window, cx))
-                        .ok();
+            subtitle_strip(
+                SubtitleStrip {
+                    lines,
+                    message: message.map(SharedString::from),
+                    picked_text,
+                    delay,
+                    span: 2. * HALF_WINDOW,
                 },
+                &self.focus,
+                on_delay,
+                window,
+                cx,
             )
             .into_any_element(),
         )
@@ -513,6 +398,13 @@ mod tests {
         assert_eq!(pick(&cues, None, 20., -1), Some(0));
         assert_eq!(pick(&cues, Some(2), 0., 1), Some(2));
         assert_eq!(pick(&cues, Some(0), 0., -1), Some(0));
+    }
+
+    #[test]
+    fn picking_in_a_gap_uses_the_first_cue_in_each_direction() {
+        let cues = [cue(10., 12.), cue(100., 101.), cue(200., 201.)];
+        assert_eq!(pick(&cues, None, 50., 1), Some(1));
+        assert_eq!(pick(&cues, None, 50., -1), Some(0));
     }
 
     #[test]

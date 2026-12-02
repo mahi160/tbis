@@ -19,6 +19,9 @@ use futures::channel::mpsc;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::*;
 
+pub use crate::components::subtitle_sync::{
+    SubDelayEarlier, SubDelayLater, SubSyncAlign, SubSyncNext, SubSyncPrevious, ToggleSubSync,
+};
 use crate::components::video::InfoGroup;
 use crate::config::{Config, LanguagePref, TrackPrefs};
 use crate::jellyfin::{Api, Item, PlaybackItem, Report};
@@ -56,14 +59,8 @@ actions!(
         SpeedReset,
         ChapterPrev,
         ChapterNext,
-        SubDelayLater,
-        SubDelayEarlier,
         SubDelayLaterLong,
         SubDelayEarlierLong,
-        ToggleSubSync,
-        SubSyncAlign,
-        SubSyncPrevious,
-        SubSyncNext,
         AudioDelayLater,
         AudioDelayEarlier,
         SkipSegment,
@@ -77,8 +74,6 @@ actions!(
 );
 
 const CONTEXT: &str = "Player";
-/// The Player while the subtitle sync strip is open; its keys win over the Player's.
-const SYNC_CONTEXT: &str = "Player SubSync";
 const VOLUME_STEP: f64 = 5.;
 const AUDIO_DELAY_STEP: f64 = 0.1;
 const SUB_DELAY_STEP: f64 = 0.1;

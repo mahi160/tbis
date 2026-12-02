@@ -25,6 +25,7 @@ pub mod section;
 pub mod settings;
 pub mod shortcuts;
 pub mod status;
+pub mod subtitle_sync;
 pub mod tabs;
 pub mod tag;
 pub mod title_bar;
