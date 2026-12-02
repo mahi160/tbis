@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use crate::components::button::{GhostState as _, VegaSize as _, icon_button};
 use crate::components::detail::tag_labels;
 use crate::components::hero::{Hero, HeroCarousel, Peek, SIDES};
-use crate::components::image_cache::lru_images;
+use crate::components::image_cache::{LruImages, lru_images};
 use crate::components::layout::rows_page;
 use crate::components::row::paged_row;
 use crate::components::status::{Placeholder, Status, error_banner, full_status};
@@ -14,7 +14,7 @@ use crate::components::{OnClick, card, typography};
 use crate::config::{HideSpoilers, HomeLayout};
 use crate::design::{page, size};
 use crate::detail::runtime_label;
-use crate::jellyfin::{Api, Item, Kind, Library, blurred};
+use crate::jellyfin::{Api, Item, Kind, Library, UserDataChange, apply_user_data, blurred};
 use crate::nav::Nav;
 
 const PER_ROW: usize = 24;
@@ -74,6 +74,8 @@ pub struct HomeView {
     api: Api,
     layout: HomeLayout,
     rows: Rows,
+    /// Lives with the view so its images survive pages drawn on top.
+    images: Entity<LruImages>,
     loading: bool,
     error: Option<SharedString>,
     /// Per row, same order as `render`'s rows, keyed by row id so a row keeps its
@@ -99,11 +101,12 @@ struct Paging {
 impl EventEmitter<Nav> for HomeView {}
 
 impl HomeView {
-    pub fn new(api: Api, layout: HomeLayout) -> Self {
+    pub fn new(api: Api, layout: HomeLayout, cx: &mut Context<Self>) -> Self {
         Self {
             api,
             layout,
             rows: Rows::default(),
+            images: cx.new(|cx| LruImages::new(IMAGES_KEPT, cx)),
             loading: false,
             error: None,
             scroll: Default::default(),
@@ -164,6 +167,22 @@ impl HomeView {
         self.loading = false;
     }
 
+    /// Patch existing cards; row membership is refreshed separately.
+    pub fn apply_user_data(&mut self, changes: &[UserDataChange], cx: &mut Context<Self>) {
+        let rows = &mut self.rows;
+        let mut changed = apply_user_data(&mut rows.continue_watching, changes);
+        changed |= apply_user_data(&mut rows.next_up, changes);
+        changed |= apply_user_data(&mut rows.movies, changes);
+        changed |= apply_user_data(&mut rows.series, changes);
+        changed |= apply_user_data(&mut rows.featured, changes);
+        for (_, items) in &mut rows.libraries {
+            changed |= apply_user_data(items, changes);
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
     /// Switches layout; Modern's Library rows load on the next visit.
     pub fn set_layout(&mut self, layout: HomeLayout, cx: &mut Context<Self>) {
         self.layout = layout;
@@ -171,10 +190,14 @@ impl HomeView {
         cx.notify();
     }
 
-    /// Reloads unless the data is under a minute old.
-    pub fn refresh_if_stale(&mut self, cx: &mut Context<Self>) {
+    /// Reloads when stale; without push, also reloads data more than a minute old.
+    pub fn refresh_if_stale(&mut self, live: bool, cx: &mut Context<Self>) {
         const FRESH_FOR: Duration = Duration::from_secs(60);
-        if self.loaded_at.is_some_and(|at| at.elapsed() < FRESH_FOR) {
+        if live && self.loading
+            || self
+                .loaded_at
+                .is_some_and(|at| live || at.elapsed() < FRESH_FOR)
+        {
             return;
         }
         self.refresh(cx);
@@ -576,8 +599,8 @@ impl Render for HomeView {
             .error
             .clone()
             .map(|error| error_banner(error, retry, self.loading, cx).px(page()));
-        // rows' images freed when page stops rendering
-        image_cache(lru_images("home-images", IMAGES_KEPT))
+        // the view owns the cache, so returning to Home shows images at once
+        image_cache(lru_images(&self.images))
             .size_full()
             .child(
                 rows_page("home")

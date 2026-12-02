@@ -109,8 +109,24 @@ impl SeriesView {
         this
     }
 
+    /// The Series shown.
+    pub fn id(&self) -> &str {
+        &self.series.id
+    }
+
+    /// Whether a pushed change concerns this page, including unloaded Episodes' seasons.
+    pub fn mentions(&self, ids: &[String]) -> bool {
+        ids.contains(&self.series.id)
+            || self
+                .seasons
+                .iter()
+                .chain(&self.episodes)
+                .any(|item| ids.contains(&item.id))
+    }
+
     /// Details, seasons, and Next Up together; opens on Next Up's season, else the first.
     fn load_series(&mut self, cx: &mut Context<Self>) {
+        self._next_up = Task::ready(());
         let api = self.api.clone();
         let id = self.series.id.clone();
         let mutation_snapshot = self.mutations.snapshot();
@@ -136,9 +152,14 @@ impl SeriesView {
                     {
                         this.next_up = next_up;
                     }
-                    this.selected = seasons
-                        .iter()
-                        .position(|s| Some(&s.id) == next_season.as_ref())
+                    let selected = this.seasons.get(this.selected).map(|s| &s.id);
+                    this.selected = selected
+                        .and_then(|id| seasons.iter().position(|s| &s.id == id))
+                        .or_else(|| {
+                            seasons
+                                .iter()
+                                .position(|s| Some(&s.id) == next_season.as_ref())
+                        })
                         .unwrap_or(0);
                     this.seasons = seasons;
                     this.load_episodes(cx);
@@ -161,6 +182,11 @@ impl SeriesView {
             self.load_episodes(cx);
             self.load_next_up(cx);
         }
+    }
+
+    /// Pushes may change metadata or the season list, not just the current Episodes.
+    pub fn refresh_details(&mut self, cx: &mut Context<Self>) {
+        self.load_series(cx);
     }
 
     /// Own task: `load_episodes` replaces `_load`, which would cancel this fetch.

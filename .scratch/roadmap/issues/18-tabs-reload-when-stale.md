@@ -7,6 +7,7 @@
 **Blocked by:** None.
 
 **Status:** done, runtime unverified. `mark_stale` also cancels an in-flight load, so a hidden tab's load started before the change can't mark itself fresh.
+Superseded while the server socket is up by .scratch/instant-navigation (ticket 07); the 60 s rule remains the fallback.
 
 **Read first:** `src/app.rs` (`Main::refresh_visible`, `fn select_tab`, `fn close_player`, the `Nav::Back` arm), `src/home.rs` (`HomeView`, `fn refresh`), `src/library.rs` (`LibraryView`, `fn refresh`, `fn set_sort`).
 

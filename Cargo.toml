@@ -11,6 +11,8 @@ dirs = "6"
 futures = "0.3.34"
 # GPUI Fast engine instead of the default gpui-pre; x11 kept for Linux
 gpui-kit = { version = "0.12.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
+# TLS config shared with the HTTP client, for wss:// (src/jellyfin/socket.rs)
+gpui-pre-http-client-tls = "=0.3.15"
 gpui-pre-reqwest-client = "0.3.15"
 libc = "0.2"
 libmpv-sys = "3"
@@ -18,6 +20,9 @@ raw-window-handle = "0.6"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sha2 = "0.11"
+# the socket runs on reqwest_client's Tokio runtime
+tokio = { version = "1", features = ["macros", "rt", "time"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 url = "2"
 uuid = { version = "1.26.1", features = ["v4"] }
 

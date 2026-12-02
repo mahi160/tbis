@@ -477,10 +477,9 @@ mod tests {
 
     #[test]
     fn partial_custom_theme_fills_from_the_default_of_its_mode() {
-        let theme = parse_custom(
-            r##"{"mode": "light", "colors": {"primary.background": "#ff8800"}}"##,
-        )
-        .unwrap();
+        let theme =
+            parse_custom(r##"{"mode": "light", "colors": {"primary.background": "#ff8800"}}"##)
+                .unwrap();
         let light = bundled("Fossil Slate");
         assert_eq!(theme["name"], CUSTOM);
         assert_eq!(theme["font.family"], light["font.family"]);

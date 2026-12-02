@@ -6,14 +6,14 @@ use gpui_kit::*;
 
 use crate::components::button::{VegaSize as _, ghost_button};
 use crate::components::episode::{episode_result, recent_query};
-use crate::components::image_cache::lru_images;
+use crate::components::image_cache::{LruImages, lru_images};
 use crate::components::layout::{card_grid, centered, header_row, poster_columns, scroll_page};
 use crate::components::section::section;
 use crate::components::status::{Status, empty_panel, inline_status};
 use crate::components::typography::section_heading;
 use crate::components::{OnClick, card};
 use crate::design::{gap, size};
-use crate::jellyfin::{Api, Item, Kind};
+use crate::jellyfin::{Api, Item, Kind, UserDataChange, apply_user_data};
 use crate::library::LibraryView;
 use crate::nav::Nav;
 
@@ -42,6 +42,13 @@ impl Results {
     fn is_empty(&self) -> bool {
         self.movies.is_empty() && self.series.is_empty() && self.episodes.is_empty()
     }
+
+    fn apply_user_data(&mut self, changes: &[UserDataChange]) -> bool {
+        let mut changed = apply_user_data(&mut self.movies, changes);
+        changed |= apply_user_data(&mut self.series, changes);
+        changed |= apply_user_data(&mut self.episodes, changes);
+        changed
+    }
 }
 
 pub struct SearchView {
@@ -52,7 +59,10 @@ pub struct SearchView {
     recent: Vec<String>,
     query: String,
     results: Results,
+    images: Entity<LruImages>,
     loading: bool,
+    stale: bool,
+    pending_user_data: Vec<UserDataChange>,
     error: Option<SharedString>,
     _search: Task<()>,
 }
@@ -61,14 +71,22 @@ impl EventEmitter<Nav> for SearchView {}
 impl EventEmitter<SearchEvent> for SearchView {}
 
 impl SearchView {
-    pub fn new(api: Api, local: [Entity<LibraryView>; 2], recent: Vec<String>) -> Self {
+    pub fn new(
+        api: Api,
+        local: [Entity<LibraryView>; 2],
+        recent: Vec<String>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             api,
             local,
             recent,
             query: String::new(),
             results: Results::default(),
+            images: cx.new(|cx| LruImages::new(IMAGES_KEPT, cx)),
             loading: false,
+            stale: false,
+            pending_user_data: Vec::new(),
             error: None,
             _search: Task::ready(()),
         }
@@ -81,16 +99,34 @@ impl SearchView {
             return;
         }
         self.query = query.clone();
+        self.stale = false;
         self.error = None;
         if query.chars().count() < MIN_CHARS {
             self.results = Results::default();
             self.loading = false;
             self._search = Task::ready(());
+            self.pending_user_data.clear();
             cx.notify();
             return;
         }
-        self.loading = true;
         self.results = self.local_matches(&query, cx);
+        self.load(query, false, cx);
+    }
+
+    pub fn mark_stale(&mut self) {
+        self.stale = true;
+    }
+
+    /// Refresh stale results without blanking them first.
+    pub fn refresh_if_stale(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.stale) && self.query.chars().count() >= MIN_CHARS {
+            self.load(self.query.clone(), true, cx);
+        }
+    }
+
+    fn load(&mut self, query: String, replace: bool, cx: &mut Context<Self>) {
+        self.pending_user_data.clear();
+        self.loading = true;
         let api = self.api.clone();
         self._search = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(DEBOUNCE).await;
@@ -101,14 +137,26 @@ impl SearchView {
             );
             this.update(cx, |this, cx| {
                 this.loading = false;
+                let pending = std::mem::take(&mut this.pending_user_data);
                 match (movies, series, episodes) {
                     (Ok(movies), Ok(series), Ok(episodes)) => {
                         let shown = std::mem::take(&mut this.results);
-                        this.results = Results {
-                            movies: merge(shown.movies, movies),
-                            series: merge(shown.series, series),
-                            episodes: merge(shown.episodes, episodes),
+                        let mut results = if replace {
+                            Results {
+                                movies,
+                                series,
+                                episodes,
+                            }
+                        } else {
+                            Results {
+                                movies: merge(shown.movies, movies),
+                                series: merge(shown.series, series),
+                                episodes: merge(shown.episodes, episodes),
+                            }
                         };
+                        results.apply_user_data(&pending);
+                        this.error = None;
+                        this.results = results;
                     }
                     (Err(err), _, _) | (_, Err(err), _) | (_, _, Err(err)) => {
                         this.error = Some(format!("Search failed: {err}").into());
@@ -119,6 +167,16 @@ impl SearchView {
             .ok();
         });
         cx.notify();
+    }
+
+    /// Server push: patch matching results in place.
+    pub fn apply_user_data(&mut self, changes: &[UserDataChange], cx: &mut Context<Self>) {
+        if self.loading {
+            self.pending_user_data.extend_from_slice(changes);
+        }
+        if self.results.apply_user_data(changes) {
+            cx.notify();
+        }
     }
 
     pub fn has_recent(&self) -> bool {
@@ -266,25 +324,22 @@ impl Render for SearchView {
             sections.push(self.episode_section(cx));
         }
 
-        // result images freed when page stops rendering
-        image_cache(lru_images("search-images", IMAGES_KEPT))
-            .size_full()
-            .child(
-                scroll_page("search")
-                    .gap(gap::group())
-                    .children(inline_status(status, cx))
-                    .when(no_results, |this| {
-                        this.child(
-                            centered(empty_panel(
-                                format!("No matches for \u{201c}{}\u{201d}", self.query.trim())
-                                    .into(),
-                                cx,
-                            ))
-                            .flex_1(),
-                        )
-                    })
-                    .children(sections),
-            )
+        // the view owns the cache, so reopening Search shows images at once
+        image_cache(lru_images(&self.images)).size_full().child(
+            scroll_page("search")
+                .gap(gap::group())
+                .children(inline_status(status, cx))
+                .when(no_results, |this| {
+                    this.child(
+                        centered(empty_panel(
+                            format!("No matches for \u{201c}{}\u{201d}", self.query.trim()).into(),
+                            cx,
+                        ))
+                        .flex_1(),
+                    )
+                })
+                .children(sections),
+        )
     }
 }
 

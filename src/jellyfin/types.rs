@@ -283,7 +283,7 @@ pub struct Library {
     pub kind: Kind,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct UserData {
     #[serde(default)]

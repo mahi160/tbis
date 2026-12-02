@@ -79,8 +79,12 @@ pub fn subtitle_strip(
                 .child(picked_text.unwrap_or_default()),
         )
         .child(
-            video_meta(format!("Delay {delay:+.2} s"), font::mono(cx), overlay::TEXT_MUTED)
-                .text_size(text::meta()),
+            video_meta(
+                format!("Delay {delay:+.2} s"),
+                font::mono(cx),
+                overlay::TEXT_MUTED,
+            )
+            .text_size(text::meta()),
         )
         .child(
             glass_button("sync-align", "Line starts now")
@@ -88,7 +92,15 @@ pub fn subtitle_strip(
                 .tooltip_with_action("Line starts now", &SubSyncAlign, Some(SYNC_CONTEXT))
                 .on_click(click(&SubSyncAlign)),
         )
-        .child(icon("sync-close", assets::IconName::Close, "Close", &ToggleSubSync).icon_xs());
+        .child(
+            icon(
+                "sync-close",
+                assets::IconName::Close,
+                "Close",
+                &ToggleSubSync,
+            )
+            .icon_xs(),
+        );
     let before = h_flex()
         .gap(gap::tight())
         .child(icon(

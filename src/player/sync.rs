@@ -132,7 +132,11 @@ fn pick(cues: &[Cue], picked: Option<usize>, time: f64, step: isize) -> Option<u
         Some(ix) => ix.saturating_add_signed(step),
         None => {
             let next = cues.partition_point(|c| c.start < time);
-            if step < 0 { next.saturating_sub(1) } else { next }
+            if step < 0 {
+                next.saturating_sub(1)
+            } else {
+                next
+            }
         }
     };
     Some(index.min(last))
