@@ -174,16 +174,6 @@ impl SeriesView {
         });
     }
 
-    /// Reloads the selected season and Next Up; keeps the current list until fresh data arrives.
-    pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        if self.seasons.is_empty() {
-            self.load_series(cx);
-        } else {
-            self.load_episodes(cx);
-            self.load_next_up(cx);
-        }
-    }
-
     /// Pushes may change metadata or the season list, not just the current Episodes.
     pub fn refresh_details(&mut self, cx: &mut Context<Self>) {
         self.load_series(cx);

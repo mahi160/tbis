@@ -3,15 +3,17 @@
 //! server reports; [`controls`] is the actions, overlays and `Render` impl, with the
 //! top and bottom bars and their menus in `controls::chrome`;
 //! [`clock`] is the small pure time-formatting helpers; [`pip`] is Picture-in-Picture;
-//! [`sync`] is the subtitle sync strip.
+//! [`sync`] is the subtitle sync strip; [`tracks`] is track selection and memory.
 
 mod clock;
 mod controls;
 mod pip;
 mod playback;
 mod sync;
+mod tracks;
 
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt as _;
@@ -24,7 +26,7 @@ pub use crate::components::subtitle_sync::{
 };
 use crate::components::video::InfoGroup;
 use crate::config::{Config, LanguagePref, TrackPrefs};
-use crate::jellyfin::{Api, Item, PlaybackItem, Report, StreamChoice};
+use crate::jellyfin::{Api, Item, PlaybackItem, Report};
 use crate::mpv::{BenchAction, Mpv, VideoSize};
 use crate::now_playing::{NowPlaying, RemoteCommand};
 use crate::platform::cursor::hide as hide_cursor;
@@ -223,7 +225,8 @@ impl PlayerView {
             }),
         ];
 
-        let mut playback = Playback::new(item, &api, cx);
+        let reports = playback::spawn_reporter(api.clone(), cx);
+        let mut playback = Playback::new(item, &api, reports);
 
         let (events_tx, mut events_rx) = mpsc::unbounded();
         let defaults: Vec<(&str, String)> = config
@@ -365,26 +368,16 @@ impl PlayerView {
         self.playback.start_at = start_at;
         let api = self.api.clone();
         let artwork_url = self.playback.artwork_url.clone();
-        let choice = match (self.max_bitrate_mbps, self.playback.server_route) {
-            (Some(mbps), _) => StreamChoice::MaxMbps(mbps),
-            (None, true) => StreamChoice::ServerLimits,
-            (None, false) => StreamChoice::Original,
-        };
+        let max_mbps = self.max_bitrate_mbps;
         self.playback._load = cx.spawn(async move |this, cx| {
-            let result = api.playback_item(&item_id, choice).await;
+            let result = api.playback_item(&item_id, max_mbps).await;
             let Ok(item) = &result else {
                 this.update(cx, |this, cx| this.start(result, start_at, cx))
                     .ok();
                 return;
             };
             let series_id = item.series_id.clone();
-            let own_file = item.is_own_file();
-            let Ok(()) = this.update(cx, |this, cx| {
-                this.start(result, start_at, cx);
-                if choice == StreamChoice::Original {
-                    this.check_original(cx);
-                }
-            }) else {
+            let Ok(()) = this.update(cx, |this, cx| this.start(result, start_at, cx)) else {
                 return;
             };
             // Skip and Autoplay metadata must not wait for artwork.
@@ -394,14 +387,7 @@ impl PlayerView {
                     None => None,
                 }
             };
-            let segments = async {
-                if own_file {
-                    api.segments(&item_id).await
-                } else {
-                    Ok(Vec::new())
-                }
-            };
-            let (segments, episodes) = futures::join!(segments, episodes);
+            let (segments, episodes) = futures::join!(api.segments(&item_id), episodes);
             let Ok(()) = this.update(cx, |this, cx| {
                 match segments {
                     Ok(segments) => this.playback.segments = segments,
@@ -446,59 +432,55 @@ impl PlayerView {
         start_at: Option<f64>,
         cx: &mut Context<Self>,
     ) {
-        let (Some(mpv), Ok(item)) = (&self.mpv, result.as_ref()) else {
-            if let Err(err) = result {
-                self.fail(LOAD_FAILED, format!("Cannot load item: {err}"));
+        match result {
+            Ok(item) => {
+                let start = start_at.unwrap_or_else(|| item.resume_seconds());
+                self.playback.time = start;
+                self.playback.item = Some(Arc::new(item));
+                self.open(start);
             }
-            cx.notify();
-            return;
-        };
-        let start = start_at.unwrap_or_else(|| item.resume_seconds());
-        mpv.bench_route(item.stream.transcode.is_some());
-        match mpv.load(&item.stream.url, start) {
-            Ok(load) => self.playback.load = Some(load),
-            Err(err) => self.fail(STOPPED, err),
+            Err(err) => self.fail(LOAD_FAILED, format!("Cannot load item: {err}")),
         }
-        self.playback.item = result.ok().map(std::sync::Arc::new);
         cx.notify();
     }
 
-    /// Asks the server about Original's static file while it already streams.
-    fn check_original(&mut self, cx: &mut Context<Self>) {
-        let Some(item) = self.playback.item.clone() else {
-            return;
+    /// Points mpv at the current item's stream from `at`; the new load, or `None` after
+    /// failing (the stream then torn down).
+    fn open(&mut self, at: f64) -> Option<i64> {
+        let (Some(mpv), Some(item)) = (&self.mpv, &self.playback.item) else {
+            return None;
         };
-        // the static load failed: nothing streams to check
-        if self.playback.load.is_none() {
-            return;
+        mpv.bench_route(item.stream.route.label());
+        match mpv.load(&item.stream.url, at) {
+            Ok(load) => {
+                self.playback.load = Some(load);
+                Some(load)
+            }
+            Err(err) => {
+                logged("stop", mpv.stop());
+                self.queue_teardown(playback::Teardown::unopened(item.clone()));
+                self.fail(STOPPED, err);
+                None
+            }
         }
-        let api = self.api.clone();
-        self.playback._check = cx.spawn(async move |this, cx| {
-            let check = api.check_original(&item).await;
-            this.update(cx, |this, cx| this.original_checked(check, cx))
-                .ok();
-        });
     }
 
     /// Best-effort final report for `cx.on_app_quit`: cmd-Q skips `close`/`end_current`,
     /// so without this Stopped/Played never reaches the server. Sent directly with the
     /// current session id, bypassing the queued reporter, since its background task
     /// isn't guaranteed to run during shutdown.
-    pub fn quit_report(&self) -> Option<impl Future<Output = ()> + use<>> {
-        let item = self.playback.item.clone()?;
-        if !self.playback.started {
-            return None;
-        }
+    pub fn quit_report(
+        &mut self,
+        executor: BackgroundExecutor,
+    ) -> Option<impl Future<Output = ()> + use<>> {
+        self.playback._load = Task::ready(());
+        let teardown = self.release_stream()?;
         let api = self.api.clone();
-        let session = self.playback.play_session_id.clone();
-        let (time, paused, finished) = (self.playback.time, self.paused, self.playback.finished);
         Some(async move {
-            let _ = api
-                .report(Report::Stopped, &item, &session, time, paused)
+            // Leave time for HTTP inside GPUI's 200 ms quit budget.
+            let _ = teardown
+                .run(&api, &executor, Duration::from_millis(50))
                 .await;
-            if finished {
-                let _ = api.set_played(&item.id, true).await;
-            }
         })
     }
 
@@ -537,6 +519,7 @@ impl PlayerView {
         if window.is_fullscreen() {
             window.toggle_fullscreen();
         }
+        self.playback._load = Task::ready(());
         self.end_current();
         self.drop_pip(cx);
         cx.emit(Closed {

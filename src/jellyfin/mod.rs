@@ -1,10 +1,12 @@
 //! Jellyfin server client: `types` holds the data, `api` the signed-in client,
-//! `images` its image URLs, `auth` sign-in, and `socket` server notifications.
+//! `playback` stream negotiation and play reports, `images` its image URLs, `auth`
+//! sign-in, and `socket` server notifications.
 //! This file holds the shared request helpers.
 
 mod api;
 mod auth;
 mod images;
+mod playback;
 mod socket;
 mod types;
 
@@ -13,7 +15,7 @@ pub use auth::{
     login, public_users, quick_connect_initiate, quick_connect_login, quick_connect_poll,
 };
 pub use images::blurred;
-pub use socket::{LibraryChange, Listener, ServerEvent, UserDataChange, apply_user_data, listen};
+pub use socket::{LibraryChange, Listener, ServerEvent, listen};
 pub use types::*;
 
 use std::sync::Arc;

@@ -17,7 +17,7 @@ grep -ho 'bench: .*' "$@" | awk '
         if ($i == "decoder") dec += $(i + 1)
     }
 }
-/ route / { route[$3]++ }
+/ route / { sub(/^bench: route /, ""); route[$0]++ }
 END {
     for (action in ms) {
         n = split(substr(ms[action], 2), v, " ")

@@ -303,6 +303,15 @@ impl PlayerView {
             TrackKind::Subtitle => ("player-subtitles", "icons/cc.svg", "Subtitles"),
         };
         let this = cx.entity().downgrade();
+        let load = self.playback.load?;
+        // track ids belong to the load the menu was built for
+        let on_load = move |cx: &mut App, f: &dyn Fn(&mut PlayerView, &mut Context<PlayerView>)| {
+            let _ = this.update(cx, |this, cx| {
+                if this.playback.load == Some(load) {
+                    f(this, cx);
+                }
+            });
+        };
         // subtitles lead with "Off" (id None)
         let choices = track_choices(&tracks, kind == TrackKind::Subtitle, |t| t.selected);
         let options = choices.iter().map(|(_, l, c)| (l.clone(), *c)).collect();
@@ -314,8 +323,7 @@ impl PlayerView {
                 true,
                 move |ix, cx| {
                     let track_id = choices[ix].0;
-                    this.update(cx, |this, _| this.select_track(kind, track_id))
-                        .ok();
+                    on_load(cx, &|this, _| this.select_track(kind, track_id));
                 },
                 self.on_menu_open(cx),
             ));
@@ -333,12 +341,11 @@ impl PlayerView {
             vec!["Sync subtitles…".into()],
             true,
             move |list, ix, cx| {
-                this.update(cx, |this, cx| match list {
+                on_load(cx, &|this, cx| match list {
                     0 => this.select_track(kind, choices[ix].0),
                     1 => this.select_secondary_subtitle(secondary_choices[ix].0),
                     _ => this.toggle_sync(cx),
-                })
-                .ok();
+                });
             },
             self.on_menu_open(cx),
         ))
@@ -457,6 +464,7 @@ mod tests {
             id,
             kind: TrackKind::Subtitle,
             label: format!("Sub {id}"),
+            title: None,
             selected,
             secondary,
             lang: None,

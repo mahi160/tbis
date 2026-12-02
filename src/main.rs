@@ -12,6 +12,7 @@ mod design;
 mod detail;
 mod embed;
 mod fonts;
+mod freshness;
 mod home;
 mod jellyfin;
 mod library;

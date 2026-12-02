@@ -300,6 +300,33 @@ pub struct UserData {
     pub last_played_date: Option<String>,
 }
 
+/// New user data for one item, pushed by the server.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UserDataChange {
+    /// Normalised with `normalize_id`.
+    pub item_id: String,
+    pub data: UserData,
+}
+
+/// Jellyfin ids as `Item::id` holds them: 32 lowercase hex digits, no dashes.
+pub fn normalize_id(id: &str) -> String {
+    id.replace('-', "").to_ascii_lowercase()
+}
+
+/// Copies pushed user data onto matching items; true when any changed, so the caller re-renders.
+pub fn apply_user_data(items: &mut [Item], changes: &[UserDataChange]) -> bool {
+    let mut changed = false;
+    for item in items {
+        for change in changes {
+            if item.id == change.item_id && item.user_data != change.data {
+                item.user_data = change.data.clone();
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 /// Fresh per-play details: which file to stream and where to resume.
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -322,34 +349,53 @@ pub struct PlaybackItem {
     pub stream: Stream,
 }
 
-/// How `Api::playback_item` picks the stream.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum StreamChoice {
-    /// The original file, statically, with no PlaybackInfo before it starts.
-    Original,
-    /// The server's route under only its own limits (remote bitrate limit, forced
-    /// transcoding): what Original becomes once the server refused the static file.
-    ServerLimits,
-    /// The server's route under the user's cap.
-    MaxMbps(u32),
-}
-
-/// What the server says about Original's static file for this user and connection.
-#[derive(Debug, PartialEq)]
-pub enum OriginalCheck {
-    Allowed,
-    /// Its own limits or policy want another route; the server can provide one.
-    NeedsServerRoute,
-    /// No route at all, with the server's reason.
-    Refused(String),
-}
-
-/// URL mpv plays, and whether it is a server transcode.
-#[derive(Clone, Debug, Default)]
+/// Negotiated stream of the item's own media source; the URL may contain credentials.
+#[derive(Default)]
 pub struct Stream {
     pub url: String,
-    /// Server's PlaySessionId of a transcode; `None` for direct play.
-    pub transcode: Option<String>,
+    /// PlaySessionId every report of this play carries: the server's, else our own.
+    pub session_id: String,
+    pub route: Route,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Route {
+    /// The original file's bytes; no server job.
+    #[default]
+    DirectPlay,
+    /// A server ffmpeg job under the stream's session, torn down when playback ends.
+    Server(Conversion),
+}
+
+/// What the server's job does to the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Conversion {
+    Remux,
+    Audio,
+    Video,
+    Unknown,
+}
+
+impl Route {
+    /// Only the unchanged file preserves the container's source stream indexes.
+    pub fn uses_source_indexes(self) -> bool {
+        self == Self::DirectPlay
+    }
+
+    /// Whether the server runs a job for this play that must be stopped.
+    pub fn has_encoder(self) -> bool {
+        matches!(self, Self::Server(_))
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DirectPlay => "Direct play",
+            Self::Server(Conversion::Remux) => "Remux",
+            Self::Server(Conversion::Audio) => "Audio conversion",
+            Self::Server(Conversion::Video) => "Video conversion",
+            Self::Server(Conversion::Unknown) => "Server stream (conversion unknown)",
+        }
+    }
 }
 
 impl PlaybackItem {
@@ -451,22 +497,9 @@ pub struct ExternalSubtitle {
 }
 
 impl PlaybackItem {
-    /// The version that plays: the item's own file, else the server's first. `None`
-    /// fails `Api::playback_item`: given an unknown source, the server's stream
-    /// endpoint falls back to its first version.
+    /// The item's own media source, the only version tbis plays.
     pub(super) fn source(&self) -> Option<&MediaSource> {
-        let own = self.media_sources.iter().find(|m| m.id == self.id);
-        own.or(self.media_sources.first())
-    }
-
-    /// Whether `source` is the item's own file, which its chapters and media segments describe.
-    pub fn is_own_file(&self) -> bool {
-        self.media_source_id() == self.id
-    }
-
-    /// Id of `source`; empty only for an item `Api::playback_item` refused.
-    pub fn media_source_id(&self) -> &str {
-        self.source().map_or("", |m| &m.id)
+        self.media_sources.iter().find(|m| m.id == self.id)
     }
 
     pub fn resume_seconds(&self) -> f64 {
@@ -476,7 +509,7 @@ impl PlaybackItem {
     /// Widest available trickplay sprite sheet for the media source mpv is playing.
     pub fn trickplay(&self) -> Option<TrickplayInfo> {
         self.trickplay
-            .get(self.media_source_id())?
+            .get(&self.id)?
             .values()
             .max_by_key(|t| t.width)
             .copied()
@@ -509,7 +542,35 @@ pub struct PublicUser {
 
 #[cfg(test)]
 mod tests {
-    use super::Item;
+    use super::{Item, UserData, UserDataChange, apply_user_data};
+
+    #[test]
+    fn apply_user_data_updates_only_matching_items() {
+        let mut items = [Item::default(), Item::default()];
+        items[0].id = "a".into();
+        items[1].id = "b".into();
+        let change = UserDataChange {
+            item_id: "a".into(),
+            data: UserData {
+                played: true,
+                ..UserData::default()
+            },
+        };
+        assert!(apply_user_data(&mut items, std::slice::from_ref(&change)));
+        assert!(items[0].user_data.played);
+        assert!(!items[1].user_data.played);
+        assert!(!apply_user_data(&mut items, &[change]));
+        assert!(!apply_user_data(
+            &mut items,
+            &[UserDataChange {
+                item_id: "z".into(),
+                data: UserData {
+                    played: true,
+                    ..UserData::default()
+                },
+            }]
+        ));
+    }
 
     fn episode(name: &str, season: i32, number: i32) -> Item {
         serde_json::from_value(serde_json::json!({

@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-use futures::channel::mpsc::UnboundedSender;
+use futures::channel::{mpsc::UnboundedSender, oneshot};
 use libmpv_sys::*;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
@@ -70,11 +70,24 @@ pub enum FileEvent {
     /// mpv's `core-idle`: not advancing (paused, buffering, seeking, opening).
     CoreIdle(bool),
     FileLoaded,
-    /// `Ok(true)` reached end of file, `Ok(false)` stopped otherwise.
-    EndFile(Result<bool, String>),
+    EndFile(EndReason),
     /// Audio and subtitle tracks of the current file.
     Tracks(Vec<Track>),
     SubtitleAdded(Result<(), String>),
+}
+
+/// Why a file ended, read from mpv's end reason and the file's own log lines.
+#[derive(Debug, PartialEq)]
+pub enum EndReason {
+    /// Played to its end.
+    Eof,
+    /// Stopped or replaced.
+    Stopped,
+    Failed(String),
+    /// The server closed the connection before the file opened; worth one retry.
+    TransportLost,
+    /// Reached end of file, but the demuxer saw the file cut short.
+    Incomplete,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -98,6 +111,7 @@ pub struct Track {
     pub id: i64,
     pub kind: TrackKind,
     pub label: String,
+    pub title: Option<String>,
     /// Primary selection (`aid`/`sid`).
     pub selected: bool,
     /// Selected as the secondary subtitle (`secondary-sid`); never also `selected`.
@@ -137,8 +151,15 @@ impl VideoSize {
     }
 }
 
+#[derive(Default)]
+struct FileEnds {
+    last: Option<i64>,
+    waiters: std::collections::HashMap<i64, oneshot::Sender<()>>,
+}
+
 pub struct Mpv {
     handle: Handle,
+    file_ends: Arc<Mutex<FileEnds>>,
     surface: Option<video::Surface>,
     size: Arc<Mutex<Extent>>,
     waker: Arc<Waker>,
@@ -192,14 +213,19 @@ impl Mpv {
                 render_thread(handle, renderer, video, stop, ready_tx, events, bench)
             })
         };
+        let file_ends = Arc::new(Mutex::new(FileEnds::default()));
         let events = {
             let (stop, bench) = (stop.clone(), bench.clone().map(FileBench::new));
             let secrets = crate::log::header_secrets(auth_header);
-            std::thread::spawn(move || event_thread(handle, stop, events, secrets, bench))
+            let file_ends = file_ends.clone();
+            std::thread::spawn(move || {
+                event_thread(handle, stop, events, secrets, bench, file_ends)
+            })
         };
 
         let this = Self {
             handle,
+            file_ends,
             surface: Some(surface),
             size,
             waker,
@@ -234,6 +260,22 @@ impl Mpv {
         self.handle.command(&["stop"])
     }
 
+    /// Subscribe before sending stop so the event thread can acknowledge teardown.
+    pub fn file_ended(&self, load: i64) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        let mut ends = self
+            .file_ends
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        ends.waiters.retain(|_, tx| !tx.is_canceled());
+        if ends.last == Some(load) {
+            let _ = tx.send(());
+        } else {
+            ends.waiters.insert(load, tx);
+        }
+        rx
+    }
+
     pub fn set_pause(&self, pause: bool) -> Result<(), String> {
         self.handle.set_property("pause", yes_no(pause))
     }
@@ -246,9 +288,9 @@ impl Mpv {
     }
 
     /// Logs the server's route for the item about to load; benchmark only.
-    pub fn bench_route(&self, transcode: bool) {
+    pub fn bench_route(&self, route: &str) {
         if self.bench.is_some() {
-            bench::log_route(transcode);
+            bench::log_route(route);
         }
     }
 

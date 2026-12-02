@@ -10,26 +10,19 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest, http::HeaderValue},
 };
 
-use super::{Api, Item, UserData};
+use super::{Api, UserData, UserDataChange, normalize_id};
 
 /// What the app hears from the server's socket.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ServerEvent {
-    /// Socket open. `reconnected` is true after a drop, when events may have been missed.
-    Connected { reconnected: bool },
+    /// Socket open; events may have been missed before it.
+    Connected,
     /// Socket lost; the app falls back to reloading on navigation until `Connected`.
     Disconnected,
     /// Watched, favorite or resume state changed for these items.
     UserDataChanged(Vec<UserDataChange>),
     /// Items or folders were added, removed or updated.
     LibraryChanged(LibraryChange),
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct UserDataChange {
-    /// Normalised with `normalize_id`.
-    pub item_id: String,
-    pub data: UserData,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -86,11 +79,6 @@ struct LibraryUpdate {
     collection_folders: Vec<String>,
 }
 
-/// Jellyfin ids as `Item::id` holds them: 32 lowercase hex digits, no dashes.
-pub fn normalize_id(id: &str) -> String {
-    id.replace('-', "").to_ascii_lowercase()
-}
-
 pub(super) fn parse(text: &str) -> Option<Incoming> {
     let envelope: Envelope = serde_json::from_str(text).ok()?;
     match envelope.message_type.as_str() {
@@ -135,20 +123,6 @@ pub(super) fn parse(text: &str) -> Option<Incoming> {
     }
 }
 
-/// Copies pushed user data onto matching items; true when any changed, so the caller re-renders.
-pub fn apply_user_data(items: &mut [Item], changes: &[UserDataChange]) -> bool {
-    let mut changed = false;
-    for item in items {
-        for change in changes {
-            if item.id == change.item_id && item.user_data != change.data {
-                item.user_data = change.data.clone();
-                changed = true;
-            }
-        }
-    }
-    changed
-}
-
 /// `http(s)://host[/base]` → `ws(s)://host[/base]/socket`; None for any other scheme.
 fn socket_url(server: &str) -> Option<String> {
     let server = server.trim_end_matches('/');
@@ -187,7 +161,6 @@ async fn run(server: String, auth: String, events: UnboundedSender<ServerEvent>)
         return;
     };
     let connector = Connector::Rustls(Arc::new(http_client_tls::tls_config()));
-    let mut connected_before = false;
     let mut failed = false;
     let mut backoff = Duration::from_secs(1);
     loop {
@@ -203,15 +176,9 @@ async fn run(server: String, auth: String, events: UnboundedSender<ServerEvent>)
         .await;
         match connection {
             Ok(Ok((socket, _response))) => {
-                if events
-                    .unbounded_send(ServerEvent::Connected {
-                        reconnected: connected_before,
-                    })
-                    .is_err()
-                {
+                if events.unbounded_send(ServerEvent::Connected).is_err() {
                     return;
                 }
-                connected_before = true;
                 failed = false;
                 backoff = Duration::from_secs(1);
                 crate::log::write("server socket connected");
@@ -352,34 +319,6 @@ mod tests {
         for message in messages {
             assert_eq!(parse(&message), None);
         }
-    }
-
-    #[test]
-    fn apply_user_data_updates_only_matching_items() {
-        let mut items = [Item::default(), Item::default()];
-        items[0].id = "a".into();
-        items[1].id = "b".into();
-        let change = UserDataChange {
-            item_id: "a".into(),
-            data: UserData {
-                played: true,
-                ..UserData::default()
-            },
-        };
-        assert!(apply_user_data(&mut items, std::slice::from_ref(&change)));
-        assert!(items[0].user_data.played);
-        assert!(!items[1].user_data.played);
-        assert!(!apply_user_data(&mut items, &[change]));
-        assert!(!apply_user_data(
-            &mut items,
-            &[UserDataChange {
-                item_id: "z".into(),
-                data: UserData {
-                    played: true,
-                    ..UserData::default()
-                },
-            }]
-        ));
     }
 
     #[test]

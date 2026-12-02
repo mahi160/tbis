@@ -14,6 +14,7 @@ use crate::components::{OnClick, card, typography};
 use crate::config::{HideSpoilers, HomeLayout};
 use crate::design::{page, size};
 use crate::detail::runtime_label;
+use crate::freshness::Freshness;
 use crate::jellyfin::{Api, Item, Kind, Library, UserDataChange, apply_user_data, blurred};
 use crate::nav::Nav;
 
@@ -83,8 +84,7 @@ pub struct HomeView {
     scroll: Vec<(SharedString, ScrollHandle)>,
     /// Arrow-driven slide in progress; advanced each frame in `render`.
     paging: Option<Paging>,
-    /// When the rows last loaded; `None` means stale.
-    loaded_at: Option<Instant>,
+    freshness: Freshness,
     hero: Carousel,
     _load: Task<()>,
     /// Hero auto-advance; replaced to restart the wait after a dot click.
@@ -111,7 +111,7 @@ impl HomeView {
             error: None,
             scroll: Default::default(),
             paging: None,
-            loaded_at: None,
+            freshness: Freshness::default(),
             hero: Carousel::default(),
             _load: Task::ready(()),
             _advance: Task::ready(()),
@@ -161,7 +161,7 @@ impl HomeView {
 
     /// Marks the data out of date, so the next tab visit reloads it.
     pub fn mark_stale(&mut self) {
-        self.loaded_at = None;
+        self.freshness.mark_stale();
         // a load already in flight may predate the change; drop it so it can't mark itself fresh
         self._load = Task::ready(());
         self.loading = false;
@@ -190,17 +190,10 @@ impl HomeView {
         cx.notify();
     }
 
-    /// Reloads when stale; without push, also reloads data more than a minute old.
-    pub fn refresh_if_stale(&mut self, live: bool, cx: &mut Context<Self>) {
-        const FRESH_FOR: Duration = Duration::from_secs(60);
-        if live && self.loading
-            || self
-                .loaded_at
-                .is_some_and(|at| live || at.elapsed() < FRESH_FOR)
-        {
-            return;
+    pub fn refresh_if_stale(&mut self, cx: &mut Context<Self>) {
+        if !self.loading && self.freshness.needs_reload(cx) {
+            self.refresh(cx);
         }
-        self.refresh(cx);
     }
 
     /// Keeps showing the current rows until fresh data arrives.
@@ -272,7 +265,7 @@ impl HomeView {
                         this.hero.direction = 0;
                         this.countdown(cx);
                         this.error = None;
-                        this.loaded_at = Some(Instant::now());
+                        this.freshness.mark_loaded();
                     }
                     (Err(err), ..)
                     | (_, Err(err), ..)

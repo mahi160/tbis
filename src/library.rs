@@ -1,5 +1,4 @@
 use std::ops::Range;
-use std::time::{Duration, Instant};
 
 use gpui_kit::component::v_flex;
 use gpui_kit::*;
@@ -14,6 +13,7 @@ use crate::components::status::{Placeholder, Status, error_banner, full_status};
 use crate::components::tabs::scrolling_tabs;
 use crate::config::LibraryGrouping;
 use crate::design::{gap, page, size};
+use crate::freshness::Freshness;
 use crate::jellyfin::{Api, Item, Kind, Library, Sort, UserDataChange, apply_user_data};
 use crate::nav::Nav;
 
@@ -46,8 +46,7 @@ pub struct LibraryView {
     scroll: UniformListScrollHandle,
     columns: usize,
     card_width: Pixels,
-    /// When the items last loaded; `None` means stale.
-    loaded_at: Option<Instant>,
+    freshness: Freshness,
     _load: Task<()>,
 }
 
@@ -79,7 +78,7 @@ impl LibraryView {
             scroll: UniformListScrollHandle::new(),
             columns: 1,
             card_width: size::poster_min_w(),
-            loaded_at: None,
+            freshness: Freshness::default(),
             _load: Task::ready(()),
         }
     }
@@ -96,7 +95,7 @@ impl LibraryView {
 
     /// Marks the data out of date, so the next tab visit reloads it.
     pub fn mark_stale(&mut self) {
-        self.loaded_at = None;
+        self.freshness.mark_stale();
         // a load already in flight may predate the change; drop it so it can't mark itself fresh
         self._load = Task::ready(());
         self.loading = false;
@@ -114,7 +113,7 @@ impl LibraryView {
             cx.notify();
         }
         if self.kind == Kind::Series
-            && (self.loaded_at.is_some() || self.loading)
+            && (self.freshness.is_loaded() || self.loading)
             && names_unknown(&self.items, changes)
         {
             self.mark_stale();
@@ -126,17 +125,10 @@ impl LibraryView {
         }
     }
 
-    /// Reloads when stale; without push, also reloads data more than a minute old.
-    pub fn refresh_if_stale(&mut self, live: bool, cx: &mut Context<Self>) {
-        const FRESH_FOR: Duration = Duration::from_secs(60);
-        if live && self.loading
-            || self
-                .loaded_at
-                .is_some_and(|at| live || at.elapsed() < FRESH_FOR)
-        {
-            return;
+    pub fn refresh_if_stale(&mut self, cx: &mut Context<Self>) {
+        if !self.loading && self.freshness.needs_reload(cx) {
+            self.refresh(cx);
         }
-        self.refresh(cx);
     }
 
     /// Merged drops the picked Library; either way the next visit reloads.
@@ -206,7 +198,7 @@ impl LibraryView {
                         this.items = items;
                         this.names = names;
                         this.error = None;
-                        this.loaded_at = Some(Instant::now());
+                        this.freshness.mark_loaded();
                     }
                     Err(err) => {
                         this.picked = this.shown.clone();

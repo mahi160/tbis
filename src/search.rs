@@ -13,6 +13,7 @@ use crate::components::status::{Status, empty_panel, inline_status};
 use crate::components::typography::section_heading;
 use crate::components::{OnClick, card};
 use crate::design::{gap, size};
+use crate::freshness::Freshness;
 use crate::jellyfin::{Api, Item, Kind, UserDataChange, apply_user_data};
 use crate::library::LibraryView;
 use crate::nav::Nav;
@@ -61,7 +62,7 @@ pub struct SearchView {
     results: Results,
     images: Entity<LruImages>,
     loading: bool,
-    stale: bool,
+    freshness: Freshness,
     pending_user_data: Vec<UserDataChange>,
     error: Option<SharedString>,
     _search: Task<()>,
@@ -85,7 +86,7 @@ impl SearchView {
             results: Results::default(),
             images: cx.new(|cx| LruImages::new(IMAGES_KEPT, cx)),
             loading: false,
-            stale: false,
+            freshness: Freshness::default(),
             pending_user_data: Vec::new(),
             error: None,
             _search: Task::ready(()),
@@ -99,7 +100,7 @@ impl SearchView {
             return;
         }
         self.query = query.clone();
-        self.stale = false;
+        self.freshness.mark_loaded();
         self.error = None;
         if query.chars().count() < MIN_CHARS {
             self.results = Results::default();
@@ -114,13 +115,16 @@ impl SearchView {
     }
 
     pub fn mark_stale(&mut self) {
-        self.stale = true;
+        self.freshness.mark_stale();
     }
 
     /// Refresh stale results without blanking them first.
     pub fn refresh_if_stale(&mut self, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.stale) && self.query.chars().count() >= MIN_CHARS {
-            self.load(self.query.clone(), true, cx);
+        if self.freshness.needs_reload(cx) {
+            self.freshness.mark_loaded();
+            if self.query.chars().count() >= MIN_CHARS {
+                self.load(self.query.clone(), true, cx);
+            }
         }
     }
 

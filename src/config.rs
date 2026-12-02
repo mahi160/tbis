@@ -11,16 +11,33 @@ use serde::{Deserialize, Serialize};
 use crate::jellyfin::{Session, Sort};
 use crate::shaders::ShaderProfile;
 
-/// Remembered audio/subtitle pick for one exact Movie/Episode, by mpv track id --
-/// safe to reuse verbatim since replaying the same file gives the same track layout
-/// every time. `subtitle: None` alone means "no memory"; `subtitle_off` disambiguates
-/// that from "explicitly turned off", which `select_track`'s own `None` can't carry.
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+/// Remembered picks for one Movie or Episode. Unset keys are not written, so a
+/// config without them keeps its shape.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TrackChoice {
+    /// Legacy mpv track ids: never read, since an id cannot identify a track across
+    /// routes; kept so an older tbis reading this config still finds its picks.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub audio: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub subtitle: Option<i64>,
-    #[serde(default)]
     pub subtitle_off: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_key: Option<TrackKey>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subtitle_key: Option<TrackKey>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secondary_key: Option<TrackKey>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct TrackKey {
+    /// Only populated when the stream is the unchanged source container.
+    pub source_index: Option<i64>,
+    pub title: Option<String>,
+    pub lang: Option<String>,
+    pub external: bool,
 }
 
 /// A remembered audio/subtitle language, scoped to one Series (or, as `TrackPrefs`'s

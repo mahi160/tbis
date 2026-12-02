@@ -16,11 +16,7 @@ impl Api {
         format!(
             // img() can't send headers; trickplay (unlike Images) requires auth
             "{}/Videos/{}/Trickplay/{}/{tile}.jpg?mediaSourceId={}&api_key={}",
-            self.server,
-            item.id,
-            info.width,
-            item.media_source_id(),
-            self.session.token
+            self.server, item.id, info.width, item.id, self.session.token
         )
     }
 

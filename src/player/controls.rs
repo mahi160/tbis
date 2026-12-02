@@ -617,14 +617,11 @@ impl PlayerView {
                 .collect::<Vec<_>>()
                 .join(" / "),
         };
-        let method = self.playback.item.as_ref().map(|item| {
-            if item.stream.transcode.is_some() {
-                "Transcode"
-            } else {
-                "Direct play"
-            }
-            .into()
-        });
+        let method = self
+            .playback
+            .item
+            .as_ref()
+            .map(|item| item.stream.route.label().into());
         // "Opus (Opus Interactive Audio Codec)" -> "Opus"
         let codec =
             |name: &str| get(name).map(|c| c.split(" (").next().unwrap_or_default().to_string());

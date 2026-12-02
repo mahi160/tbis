@@ -1,3 +1,4 @@
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -9,6 +10,7 @@ use crate::backdrops::Backdrops;
 use crate::components::layout::{grow, screen};
 use crate::config::{self, Config, WindowState};
 use crate::design;
+use crate::freshness::{Freshness, Push, push_connected};
 use crate::home::HomeView;
 use crate::jellyfin::{self, Api, Item, Kind, LibraryChange, ServerEvent, Session, UserDataChange};
 use crate::library::{LibraryView, SortChanged};
@@ -21,6 +23,8 @@ use crate::series::SeriesView;
 use crate::settings::{Settings, SettingsChanged, SettingsView};
 use crate::shortcuts::{self, ShowShortcuts};
 use crate::stats::StatsPage;
+use details::{DetailPage, Details};
+mod details;
 mod title_bar;
 mod updates;
 
@@ -42,8 +46,6 @@ const TABS: [(Tab, &str); 3] = [
     (Tab::Series, "Series"),
 ];
 
-/// Detail pages retained per kind after closing.
-const DETAILS_KEPT: usize = 8;
 /// A scan can push several updates in quick succession.
 const PUSH_SETTLE: Duration = Duration::from_secs(2);
 
@@ -60,12 +62,7 @@ struct Main {
     backdrops: Entity<Backdrops>,
     /// Search input expanded in title bar; collapses to an icon on blur.
     search_open: bool,
-    /// Detail pages over the current tab, innermost last; Back pops one
-    /// (e.g. Episode back to its Series).
-    details: Vec<Detail>,
-    recent_movies: Vec<Entity<MovieView>>,
-    recent_series: Vec<Entity<SeriesView>>,
-    live: bool,
+    details: Details,
     _socket: jellyfin::Listener,
     _server_events: Task<()>,
     _library_reload: Task<()>,
@@ -73,53 +70,6 @@ struct Main {
     _subscriptions: [Subscription; 8],
     /// Waits for `Api`'s 401 signal; dropped with Main so a stale one can't fire later.
     _expired: Task<()>,
-}
-
-/// Detail page shown over the current tab; opened from a Movie or Series poster.
-struct Detail {
-    view: AnyView,
-    refresh: Box<dyn Fn(&mut App)>,
-    stale: bool,
-    // kept alive so Nav (and e.g. Settings changes) from the detail view keep arriving
-    _subscriptions: Vec<Subscription>,
-}
-
-impl Detail {
-    fn refresh(&mut self, cx: &mut App) {
-        if std::mem::take(&mut self.stale)
-            && let Ok(view) = self.view.clone().downcast::<SeriesView>()
-        {
-            view.update(cx, |view, cx| view.refresh_details(cx));
-        } else {
-            (self.refresh)(cx)
-        }
-    }
-}
-
-/// Move a closed page to the newest slot. Stacked pages already have a Nav subscription.
-fn reuse<V: 'static>(
-    recent: &mut Vec<Entity<V>>,
-    details: &[Detail],
-    id: &str,
-    view_id: impl Fn(&V) -> &str,
-    cx: &App,
-) -> Option<Entity<V>> {
-    let ix = recent.iter().position(|view| {
-        view_id(view.read(cx)) == id
-            && !details
-                .iter()
-                .any(|detail| detail.view.entity_id() == view.entity_id())
-    })?;
-    let view = recent.remove(ix);
-    recent.push(view.clone());
-    Some(view)
-}
-
-fn remember<V: 'static>(recent: &mut Vec<Entity<V>>, view: &Entity<V>) {
-    recent.push(view.clone());
-    if recent.len() > DETAILS_KEPT {
-        recent.remove(0);
-    }
 }
 
 impl AppView {
@@ -135,7 +85,8 @@ impl AppView {
             self.config.volume = volume;
             self.config.muted = muted;
             self.config.track_prefs = player.read(cx).track_prefs();
-            report = player.read(cx).quit_report();
+            let executor = cx.background_executor().clone();
+            report = player.update(cx, |player, _| player.quit_report(executor));
         }
         save_config(&self.config, "volume/window");
         report
@@ -165,54 +116,38 @@ impl Main {
         self.series.update(cx, |view, _| view.mark_stale());
     }
 
-    /// Without push, navigation may have missed changes; reload as before.
-    fn refresh_visible(&mut self, cx: &mut App) {
+    fn mark_all_stale(&mut self, cx: &mut App) {
         self.mark_tabs_stale(cx);
-        if let Some(detail) = self.details.last_mut() {
-            detail.refresh(cx);
-        } else {
-            match self.tab {
-                Tab::Movies => self.movies.update(cx, |view, cx| view.refresh(cx)),
-                Tab::Series => self.series.update(cx, |view, cx| view.refresh(cx)),
-                Tab::Home => self.home.update(cx, |view, cx| view.refresh(cx)),
-            }
-        }
+        self.search.update(cx, |view, _| view.mark_stale());
+        self.details.mark_stale();
     }
 
     /// Tab visit: reloads the tab only when its data is stale.
     fn refresh_tab_if_stale(&self, cx: &mut App) {
         match self.tab {
-            Tab::Movies => self
-                .movies
-                .update(cx, |view, cx| view.refresh_if_stale(self.live, cx)),
-            Tab::Series => self
-                .series
-                .update(cx, |view, cx| view.refresh_if_stale(self.live, cx)),
-            Tab::Home => self
-                .home
-                .update(cx, |view, cx| view.refresh_if_stale(self.live, cx)),
+            Tab::Movies => self.movies.update(cx, |view, cx| view.refresh_if_stale(cx)),
+            Tab::Series => self.series.update(cx, |view, cx| view.refresh_if_stale(cx)),
+            Tab::Home => self.home.update(cx, |view, cx| view.refresh_if_stale(cx)),
         }
     }
 
+    /// Back to a page after a detail page or the Player. Without push, anything may
+    /// have changed meanwhile, so every page counts as stale.
     fn refresh_after_leaving(&mut self, cx: &mut App) {
-        if self.live {
-            self.refresh_live_page(cx);
-        } else {
-            self.refresh_visible(cx);
+        if !push_connected(cx) {
+            self.mark_all_stale(cx);
         }
+        self.refresh_shown_if_stale(cx);
     }
 
-    fn refresh_live_page(&mut self, cx: &mut App) {
+    /// Reloads the page on screen when its data is stale.
+    fn refresh_shown_if_stale(&mut self, cx: &mut App) {
         if self.player.is_some() {
             return;
         }
         if self.search_shown(cx) {
             self.search.update(cx, |view, cx| view.refresh_if_stale(cx));
-        } else if let Some(detail) = self.details.last_mut() {
-            if detail.stale {
-                detail.refresh(cx);
-            }
-        } else {
+        } else if !self.details.refresh_shown_if_stale(cx) {
             self.refresh_tab_if_stale(cx);
         }
     }
@@ -238,54 +173,21 @@ impl Main {
             .iter()
             .map(|change| change.item_id.clone())
             .collect();
-        self.refresh_matching_details(&ids, cx);
-    }
-
-    fn refresh_matching_details(&self, ids: &[String], cx: &mut App) {
-        let stacked = self.details.iter().map(|detail| &detail.view);
-        for view in detail_views(&self.recent_movies, stacked.clone()) {
-            if view.read(cx).mentions(ids) {
-                view.update(cx, |view, cx| view.refresh(cx));
-            }
-        }
-        for view in detail_views(&self.recent_series, stacked) {
-            if view.read(cx).mentions(ids) {
-                view.update(cx, |view, cx| view.refresh_details(cx));
-            }
-        }
+        self.details.reload_mentioning(&ids, cx);
     }
 
     fn apply_library_change(&self, change: &LibraryChange, cx: &mut App) {
         self.mark_tabs_stale(cx);
         self.search.update(cx, |view, _| view.mark_stale());
-        self.refresh_matching_details(&change.ids, cx);
+        self.details.reload_mentioning(&change.ids, cx);
     }
 
-    fn truncate_details(&mut self, len: usize) {
-        for detail in self.details.drain(len..) {
-            if detail.stale {
-                let id = detail.view.entity_id();
-                self.recent_movies.retain(|view| view.entity_id() != id);
-                self.recent_series.retain(|view| view.entity_id() != id);
-            }
-        }
-    }
-
+    /// After (re)connecting push: changes may have been missed, so nothing is trusted.
     fn resync(&mut self, cx: &mut App) {
-        let on_stack = |id| {
-            self.details
-                .iter()
-                .any(|detail| detail.view.entity_id() == id)
-        };
-        self.recent_movies.retain(|view| on_stack(view.entity_id()));
-        self.recent_series.retain(|view| on_stack(view.entity_id()));
         self._library_reload = Task::ready(());
-        self.mark_tabs_stale(cx);
-        for detail in &mut self.details {
-            detail.stale = true;
-        }
-        self.search.update(cx, |view, _| view.mark_stale());
-        self.refresh_live_page(cx);
+        self.details.resync();
+        self.mark_all_stale(cx);
+        self.refresh_shown_if_stale(cx);
     }
 
     /// Points the page backdrop at the current tab's pool; nothing loads while `on` is false.
@@ -301,20 +203,6 @@ impl Main {
         self.backdrops
             .update(cx, |backdrops, cx| backdrops.show(kind, cx));
     }
-}
-
-/// Stacked pages can outlive their entry in the bounded reuse cache.
-fn detail_views<'a, V: 'static>(
-    recent: &'a [Entity<V>],
-    stacked: impl Iterator<Item = &'a AnyView> + 'a,
-) -> impl Iterator<Item = Entity<V>> + 'a {
-    recent.iter().cloned().chain(stacked.filter_map(|view| {
-        (!recent
-            .iter()
-            .any(|kept| kept.entity_id() == view.entity_id()))
-        .then(|| view.clone().downcast::<V>().ok())
-        .flatten()
-    }))
 }
 
 #[allow(clippy::large_enum_variant)] // one instance
@@ -540,15 +428,15 @@ impl AppView {
                         let query = input.read(cx).value();
                         main.search
                             .update(cx, |search, cx| search.set_query(&query, cx));
-                        if main.live && !main.search_shown(cx) {
-                            main.refresh_live_page(cx);
+                        if !main.search_shown(cx) {
+                            main.refresh_shown_if_stale(cx);
                         }
                         cx.notify();
                     }
                     InputEvent::Blur => {
                         main.search_open = false;
-                        if main.live && !main.search_shown(cx) {
-                            main.refresh_live_page(cx);
+                        if !main.search_shown(cx) {
+                            main.refresh_shown_if_stale(cx);
                         }
                         cx.notify();
                     }
@@ -570,10 +458,7 @@ impl AppView {
             search,
             backdrops,
             search_open: false,
-            details: Vec::new(),
-            recent_movies: Vec::new(),
-            recent_series: Vec::new(),
-            live: false,
+            details: Details::default(),
             _socket,
             _server_events,
             _library_reload: Task::ready(()),
@@ -581,6 +466,7 @@ impl AppView {
             _subscriptions,
             _expired,
         };
+        cx.set_global(Push(false));
         main.sync_backdrops(config.backdrops.0, cx);
         Screen::Main(main)
     }
@@ -590,12 +476,12 @@ impl AppView {
             return;
         };
         match event {
-            ServerEvent::Connected { .. } => {
-                main.live = true;
+            ServerEvent::Connected => {
+                cx.set_global(Push(true));
                 // HTTP may have loaded pages before even the first handshake.
                 main.resync(cx);
             }
-            ServerEvent::Disconnected => main.live = false,
+            ServerEvent::Disconnected => cx.set_global(Push(false)),
             ServerEvent::UserDataChanged(changes) => main.apply_user_data(&changes, cx),
             ServerEvent::LibraryChanged(change) => {
                 main.apply_library_change(&change, cx);
@@ -605,7 +491,7 @@ impl AppView {
                         if let Screen::Main(main) = &mut this.screen
                             && (main.tab_on_screen(cx) || main.search_shown(cx))
                         {
-                            main.refresh_live_page(cx);
+                            main.refresh_shown_if_stale(cx);
                         }
                     })
                     .ok();
@@ -626,7 +512,7 @@ impl AppView {
         };
         main.tab = TABS[index].0;
         main.sync_backdrops(self.config.backdrops.0, cx);
-        main.truncate_details(0);
+        main.details.truncate(0);
         Self::clear_search(main, window, cx);
         main.refresh_tab_if_stale(cx);
         cx.notify();
@@ -674,7 +560,7 @@ impl AppView {
                 let Screen::Main(main) = &mut self.screen else {
                     return;
                 };
-                main.truncate_details(main.details.len().saturating_sub(1));
+                main.details.truncate(main.details.len().saturating_sub(1));
                 main.refresh_after_leaving(cx);
                 cx.notify();
             }
@@ -691,69 +577,63 @@ impl AppView {
         } else if main.search_open || main.searching(cx) {
             main.search_open = false;
             Self::clear_search(main, window, cx);
-            if main.live {
-                main.refresh_live_page(cx);
-            }
+            main.refresh_shown_if_stale(cx);
             cx.notify();
         }
     }
 
-    /// Opens `view` as the detail page: subscribes it to Nav, remembers how to refresh it.
+    /// Opens `view` as the detail page on top, subscribed to its Nav; a `kept` page
+    /// stays reopenable after it closes.
     fn set_detail<V: Render + EventEmitter<Nav>>(
         &mut self,
         view: Entity<V>,
-        refresh: impl Fn(&mut App) + 'static,
+        page: Rc<dyn DetailPage>,
+        kept: bool,
+        freshness: Freshness,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.invalidate_navigation();
-        let _nav = cx.subscribe_in(&view, window, |this, _, nav, window, cx| {
+        let nav = cx.subscribe_in(&view, window, |this, _, nav, window, cx| {
             this.on_nav(nav, window, cx)
         });
         let Screen::Main(main) = &mut self.screen else {
             return;
         };
-        main.details.push(Detail {
-            view: view.into(),
-            refresh: Box::new(refresh),
-            stale: false,
-            _subscriptions: vec![_nav],
-        });
+        main.details.push(page, kept, freshness, vec![nav]);
+        main.details.refresh_shown_if_stale(cx);
         Self::clear_search(main, window, cx);
         cx.notify();
     }
 
-    fn open_series(&mut self, series: &Item, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens `item`'s Movie or Series page, reusing a kept one.
+    fn open_item<V: Render + EventEmitter<Nav>>(
+        &mut self,
+        item: &Item,
+        new: impl FnOnce(Api, Item, &mut Context<V>) -> V,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) where
+        Entity<V>: DetailPage,
+    {
         let Screen::Main(main) = &mut self.screen else {
             return;
         };
-        let detail = match reuse(
-            &mut main.recent_series,
-            &main.details,
-            &series.id,
-            SeriesView::id,
-            cx,
-        ) {
-            Some(view) => {
-                if !main.live {
-                    view.update(cx, |view, cx| view.refresh_details(cx));
-                }
-                view
-            }
+        let (view, freshness) = match main.details.reopen::<V>(&item.id, cx) {
+            // push kept it current; without push it may have missed changes
+            Some(view) if push_connected(cx) => (view, Freshness::loaded()),
+            Some(view) => (view, Freshness::default()),
             None => {
-                let (api, series) = (main.api.clone(), series.clone());
-                let view = cx.new(|cx| SeriesView::new(api, series, cx));
-                remember(&mut main.recent_series, &view);
-                view
+                let (api, item) = (main.api.clone(), item.clone());
+                (cx.new(|cx| new(api, item, cx)), Freshness::loaded())
             }
         };
-        let refresh_view = detail.clone();
-        self.set_detail(
-            detail,
-            move |cx| refresh_view.update(cx, |view, cx| view.refresh(cx)),
-            window,
-            cx,
-        );
+        let page = Rc::new(view.clone());
+        self.set_detail(view, page, true, freshness, window, cx);
+    }
+
+    fn open_series(&mut self, series: &Item, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_item(series, SeriesView::new, window, cx);
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -781,11 +661,10 @@ impl AppView {
             }
             save_config(&this.config, "settings");
         });
-        self.set_detail(view, |_| {}, window, cx);
-        if let Screen::Main(main) = &mut self.screen
-            && let Some(detail) = main.details.last_mut()
-        {
-            detail._subscriptions.push(changed);
+        let page = Rc::new(AnyView::from(view.clone()));
+        self.set_detail(view, page, false, Freshness::loaded(), window, cx);
+        if let Screen::Main(main) = &mut self.screen {
+            main.details.hold(changed);
         }
     }
 
@@ -795,40 +674,12 @@ impl AppView {
         };
         let api = main.api.clone();
         let view = cx.new(|cx| StatsPage::new(api, cx));
-        self.set_detail(view, |_| {}, window, cx);
+        let page = Rc::new(AnyView::from(view.clone()));
+        self.set_detail(view, page, false, Freshness::loaded(), window, cx);
     }
 
     fn open_movie(&mut self, movie: &Item, window: &mut Window, cx: &mut Context<Self>) {
-        let Screen::Main(main) = &mut self.screen else {
-            return;
-        };
-        let detail = match reuse(
-            &mut main.recent_movies,
-            &main.details,
-            &movie.id,
-            MovieView::id,
-            cx,
-        ) {
-            Some(view) => {
-                if !main.live {
-                    view.update(cx, |view, cx| view.refresh(cx));
-                }
-                view
-            }
-            None => {
-                let (api, movie) = (main.api.clone(), movie.clone());
-                let view = cx.new(|cx| MovieView::new(api, movie, cx));
-                remember(&mut main.recent_movies, &view);
-                view
-            }
-        };
-        let refresh_view = detail.clone();
-        self.set_detail(
-            detail,
-            move |cx| refresh_view.update(cx, |view, cx| view.refresh(cx)),
-            window,
-            cx,
-        );
+        self.open_item(movie, MovieView::new, window, cx);
     }
 
     fn focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
@@ -994,20 +845,12 @@ impl Render for AppView {
         let content = match &self.screen {
             Screen::Login { view, .. } => view.clone().into_any_element(),
             Screen::Main(main) if search_shown => main.search.clone().into_any_element(),
-            Screen::Main(Main { details, .. }) if !details.is_empty() => {
-                details[details.len() - 1].view.clone().into_any_element()
-            }
-            Screen::Main(Main {
-                tab: Tab::Movies,
-                movies,
-                ..
-            }) => movies.clone().into_any_element(),
-            Screen::Main(Main {
-                tab: Tab::Series,
-                series,
-                ..
-            }) => series.clone().into_any_element(),
-            Screen::Main(Main { home, .. }) => home.clone().into_any_element(),
+            Screen::Main(main) => match (main.details.shown(), main.tab) {
+                (Some(detail), _) => detail.into_any_element(),
+                (None, Tab::Movies) => main.movies.clone().into_any_element(),
+                (None, Tab::Series) => main.series.clone().into_any_element(),
+                (None, Tab::Home) => main.home.clone().into_any_element(),
+            },
         };
 
         screen(cx)

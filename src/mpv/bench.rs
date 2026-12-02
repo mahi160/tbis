@@ -81,9 +81,8 @@ fn ms(d: Duration) -> String {
     format!("{:.1} ms", d.as_secs_f64() * 1000.)
 }
 
-/// Whether the server streams the original file or converts it, for the run's record.
-pub(super) fn log_route(transcode: bool) {
-    let route = if transcode { "transcode" } else { "direct" };
+/// How the server delivers the file (its route's label), for the run's record.
+pub(super) fn log_route(route: &str) {
     crate::log::write(&format!("bench: route {route}"));
 }
 

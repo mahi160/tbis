@@ -3,60 +3,30 @@
 use std::sync::Arc;
 
 use futures::StreamExt as _;
-use futures::channel::mpsc::{self, UnboundedSender};
+use futures::channel::{
+    mpsc::{self, UnboundedSender},
+    oneshot,
+};
 use gpui_kit::*;
 
 use crate::config::AutoSkip;
-use crate::jellyfin::{Api, Item, Kind, OriginalCheck, PlaybackItem, Report, Segment, SegmentKind};
-use crate::mpv::{BenchAction, FileEvent, MpvEvent, PlayerEvent, Track, TrackKind};
+use crate::jellyfin::{Api, Item, Kind, PlaybackItem, Report, Segment, SegmentKind};
+use crate::mpv::{BenchAction, EndReason, FileEvent, MpvEvent, PlayerEvent, Track};
 
 use super::PlayerView;
 use super::controls::StaticInfo;
 use super::logged;
 use super::sync::SubSync;
+use super::tracks::SubtitleReadiness;
 
 /// Seconds left in an Episode when the next one is offered.
 const UP_NEXT_AT: f64 = 30.;
 /// Seconds before a segment's end at which its skip button hides.
 const SEGMENT_END_MARGIN: f64 = 0.5;
-
-/// When remembered tracks may be applied for one load: once, after every external
-/// subtitle it adds has settled (added or failed).
-#[derive(Default)]
-struct SubtitleReadiness {
-    /// External `sub-add`s sent; a repeat `FileLoaded` must not add them again.
-    queued: bool,
-    pending: usize,
-    applied: bool,
-}
-
-impl SubtitleReadiness {
-    /// Starts `count` additions; `false` when this load already queued its subtitles.
-    fn begin(&mut self, count: usize) -> bool {
-        if self.queued {
-            return false;
-        }
-        self.queued = true;
-        self.pending = count;
-        true
-    }
-
-    fn settle(&mut self) {
-        self.pending = self.pending.saturating_sub(1);
-    }
-
-    /// `expects_external`: the item has external subtitles. The embedded track list can
-    /// arrive before they are even queued; applying then would pick from a list missing them.
-    fn take_ready(&mut self, has_tracks: bool, expects_external: bool) -> bool {
-        let waiting = self.pending > 0 || (!self.queued && expects_external);
-        if !waiting && has_tracks && !self.applied {
-            self.applied = true;
-            true
-        } else {
-            false
-        }
-    }
-}
+/// How long after teardown a never-started encoder is deleted again.
+const LATE_ENCODER: std::time::Duration = std::time::Duration::from_millis(500);
+/// How long the reporter waits for mpv to stop reading a server stream.
+const FILE_END_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Time-driven overlay state; a time update redraws a hidden-controls Player only when it changes.
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -73,7 +43,61 @@ pub(super) enum Queued {
         seconds: f64,
         paused: bool,
     },
-    Played(Arc<PlaybackItem>),
+    Teardown(Teardown),
+}
+
+/// What the server still needs once mpv lets go of a stream: Stopped (or, never
+/// started, just the encoder deleted), and Played when it finished.
+pub(super) struct Teardown {
+    item: Arc<PlaybackItem>,
+    /// A server route's file end: the encoder is deleted only once mpv stops reading,
+    /// else its next request restarts it.
+    ended: Option<oneshot::Receiver<()>>,
+    /// Position and pause state for Stopped; `None`: playback never started.
+    stopped: Option<(f64, bool)>,
+    played: bool,
+}
+
+impl Teardown {
+    /// For a stream mpv never opened.
+    pub(super) fn unopened(item: Arc<PlaybackItem>) -> Self {
+        Self {
+            item,
+            ended: None,
+            stopped: None,
+            played: false,
+        }
+    }
+
+    /// `wait` bounds how long mpv may take to stop reading.
+    pub(super) async fn run(
+        self,
+        api: &Api,
+        executor: &BackgroundExecutor,
+        wait: std::time::Duration,
+    ) -> anyhow::Result<()> {
+        if let Some(ended) = self.ended {
+            let _ = futures::future::select(ended, Box::pin(executor.timer(wait))).await;
+        }
+        let result = match self.stopped {
+            Some((seconds, paused)) => {
+                api.report(Report::Stopped, &self.item, seconds, paused)
+                    .await
+            }
+            None if self.item.stream.route.has_encoder() => {
+                let _ = api.stop_encoder(&self.item).await;
+                // Jellyfin may register a job for a request it accepted before teardown.
+                executor.timer(LATE_ENCODER).await;
+                api.stop_encoder(&self.item).await
+            }
+            None => Ok(()),
+        };
+        // explicit: Stopped near end alone depends on server's resume thresholds
+        if self.played {
+            return result.and(api.set_played(&self.item.id, true).await);
+        }
+        result
+    }
 }
 
 #[derive(Clone)]
@@ -107,7 +131,10 @@ pub(super) struct Playback {
     pub(super) previous: Option<Item>,
     pub(super) next_cancelled: bool,
     pub(super) started: bool,
-    subtitle_readiness: SubtitleReadiness,
+    retried_open: bool,
+    /// Fails a retried open that never starts.
+    retry_timeout: Task<()>,
+    pub(super) subtitle_readiness: SubtitleReadiness,
     pub(super) finished: bool,
     pub(super) time: f64,
     pub(super) duration: f64,
@@ -132,22 +159,14 @@ pub(super) struct Playback {
     pub(super) artwork_url: Option<String>,
     pub(super) artwork: Option<Vec<u8>>,
     pub(super) reports: UnboundedSender<Queued>,
-    /// Session id sent with every report for this item; also used for the
-    /// best-effort report fired from `on_app_quit`.
-    pub(super) play_session_id: String,
-    /// The server refused Original's static file for this item: Original takes the
-    /// server's route instead. Kept across reloads of the same item.
-    pub(super) server_route: bool,
     pub(super) _load: Task<()>,
-    /// Original's PlaybackInfo check, run beside the static stream.
-    pub(super) _check: Task<()>,
 }
 
 impl Playback {
-    pub(super) fn new(item: &Item, api: &Api, cx: &mut Context<PlayerView>) -> Self {
+    /// `reports` is the Player's one queue, so a replaced load's teardown reaches
+    /// the server before the next load's Start.
+    pub(super) fn new(item: &Item, api: &Api, reports: UnboundedSender<Queued>) -> Self {
         let (title, subtitle) = titles(item);
-        let play_session_id = uuid::Uuid::new_v4().simple().to_string();
-        let reports = spawn_reporter(api.clone(), play_session_id.clone(), cx);
         Self {
             source: item.clone(),
             start_at: None,
@@ -159,6 +178,8 @@ impl Playback {
             previous: None,
             next_cancelled: false,
             started: false,
+            retried_open: false,
+            retry_timeout: Task::ready(()),
             subtitle_readiness: SubtitleReadiness::default(),
             finished: false,
             time: 0.,
@@ -176,16 +197,18 @@ impl Playback {
             artwork_url: api.wide_image_url(item).or_else(|| api.poster_url(item)),
             artwork: None,
             reports,
-            play_session_id,
-            server_route: false,
             _load: Task::ready(()),
-            _check: Task::ready(()),
         }
     }
 }
 
 impl PlayerView {
     pub(super) fn report(&self, report: Report) {
+        if matches!(report, Report::Progress)
+            && (!self.playback.started || self.playback.load.is_none())
+        {
+            return;
+        }
         if let Some(item) = &self.playback.item {
             let _ = self.playback.reports.unbounded_send(Queued::Report {
                 report,
@@ -261,9 +284,7 @@ impl PlayerView {
             }
             FileEvent::CoreIdle(idle) => self.core_idle = idle,
             FileEvent::Tracks(tracks) => {
-                self.playback.tracks = tracks;
-                self.playback.info_static = None;
-                self.apply_tracks_if_ready();
+                self.tracks_changed(tracks);
                 self.sync_lines(cx);
             }
             FileEvent::FileLoaded => {
@@ -288,34 +309,30 @@ impl PlayerView {
                     self.playback.started = true;
                     self.report(Report::Start);
                 }
-                // sub-add before FILE_LOADED races the core opening the file (mpv has no
-                // current file to attach the track to yet); deferred to here instead.
-                // Guarded by `begin`: a repeat FILE_LOADED for this item would otherwise
-                // re-add every external subtitle and double up the track menu.
-                if let (Some(mpv), Some(item), Some(load)) =
-                    (&self.mpv, &self.playback.item, self.playback.load)
-                    && let subtitles = self.api.external_subtitles(item)
-                    && self.playback.subtitle_readiness.begin(subtitles.len())
-                {
-                    for sub in subtitles {
-                        if let Err(err) =
-                            mpv.add_subtitle(&sub.url, &sub.title, &sub.lang, sub.is_default, load)
-                        {
-                            crate::log::write(&format!("external subtitle addition failed: {err}"));
-                            self.playback.subtitle_readiness.settle();
-                        }
-                    }
-                    self.apply_tracks_if_ready();
-                }
+                self.add_external_subtitles();
             }
-            FileEvent::SubtitleAdded(result) => {
-                if let Err(err) = result {
-                    crate::log::write(&format!("external subtitle addition failed: {err}"));
+            FileEvent::SubtitleAdded(result) => self.subtitle_added(result),
+            FileEvent::EndFile(EndReason::TransportLost) => {
+                if self.retry_open(cx) {
+                    return;
                 }
-                self.playback.subtitle_readiness.settle();
-                self.apply_tracks_if_ready();
+                self.end_current();
+                self.fail(
+                    STOPPED,
+                    "The connection closed before playback started".into(),
+                );
             }
-            FileEvent::EndFile(Ok(true)) => {
+            FileEvent::EndFile(EndReason::Incomplete)
+                if self.playback.duration <= 0.
+                    || self.playback.duration - self.playback.time > 1. =>
+            {
+                self.end_current();
+                self.fail(
+                    STOPPED,
+                    "The stream ended before the video was complete".into(),
+                );
+            }
+            FileEvent::EndFile(EndReason::Eof | EndReason::Incomplete) => {
                 self.playback.finished = true;
                 self.playback.time = self.playback.duration;
                 match self
@@ -329,10 +346,45 @@ impl PlayerView {
                 }
                 return;
             }
-            FileEvent::EndFile(Ok(false)) => {}
-            FileEvent::EndFile(Err(err)) => self.fail(STOPPED, format!("Playback failed: {err}")),
+            FileEvent::EndFile(EndReason::Stopped) => {}
+            FileEvent::EndFile(EndReason::Failed(err)) => {
+                self.end_current();
+                self.fail(STOPPED, format!("Playback failed: {err}"));
+            }
         }
         cx.notify();
+    }
+
+    /// Opens the same stream once more after the server closed it during open; `false`
+    /// when this load already retried or played.
+    fn retry_open(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.playback.retried_open || self.playback.started {
+            return false;
+        }
+        self.playback.retried_open = true;
+        crate::log::write(
+            "player: retrying the same stream after the connection closed during open",
+        );
+        // The old file already ended: nothing of it to stop.
+        self.playback.load = None;
+        self.playback.tracks.clear();
+        self.playback.info_static = None;
+        if let Some(load) = self.open(self.playback.time) {
+            self.playback.retry_timeout = cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(5))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.playback.load == Some(load) && !this.playback.started {
+                        this.end_current();
+                        this.fail(STOPPED, "Reconnecting timed out".into());
+                        cx.notify();
+                    }
+                });
+            });
+        }
+        cx.notify();
+        true
     }
 
     fn on_player_event(&mut self, event: PlayerEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -349,23 +401,12 @@ impl PlayerView {
             PlayerEvent::RenderFailed(err) => {
                 self.fail(STOPPED, format!("Playback failed: {err}"));
                 // video is gone for good; mpv would otherwise play on, unseen
+                self.end_current();
                 self.mpv = None;
                 self.drop_pip(cx);
             }
         }
         cx.notify();
-    }
-
-    fn apply_tracks_if_ready(&mut self) {
-        let expects_external = (self.playback.item.as_ref())
-            .is_some_and(|item| !self.api.external_subtitles(item).is_empty());
-        if self
-            .playback
-            .subtitle_readiness
-            .take_ready(!self.playback.tracks.is_empty(), expects_external)
-        {
-            self.apply_remembered_tracks();
-        }
     }
 
     /// Segment the playhead is in, while the in-window Player plays without error.
@@ -435,15 +476,15 @@ impl PlayerView {
         if self.mpv.is_none() {
             return;
         }
-        self.end_current();
         if let Some(mpv) = &self.mpv {
             mpv.bench_action(BenchAction::Episode, std::time::Instant::now());
-            // stop old file during fetch; pause would carry over
-            logged("stop", mpv.stop());
+        }
+        self.end_current();
+        if let Some(mpv) = &self.mpv {
             logged("set_pause", mpv.set_pause(false));
         }
         self.paused = false;
-        self.playback = Playback::new(&next, &self.api, cx);
+        self.playback = Playback::new(&next, &self.api, self.playback.reports.clone());
         self.restore_item_preferences();
         self.seek.update(cx, |s, cx| s.set_value(0., window, cx));
         self.load(next.id, None, cx);
@@ -472,64 +513,52 @@ impl PlayerView {
     /// point); also the error panel's Retry.
     pub(super) fn reload_current(&mut self, cx: &mut Context<Self>) {
         let item = self.playback.source.clone();
-        let at = if self.playback.time > 0. {
+        let at = if self.playback.item.is_some() {
             Some(self.playback.time)
         } else {
             self.playback.start_at
         };
-        // Stopped also ends the server's transcode for the old stream
-        self.end_current();
         if let Some(mpv) = &self.mpv {
             mpv.bench_action(BenchAction::Reload, std::time::Instant::now());
-            logged("stop", mpv.stop());
         }
-        let server_route = self.playback.server_route;
-        self.playback = Playback::new(&item, &self.api, cx);
-        self.playback.server_route = server_route;
+        self.end_current();
+        self.playback = Playback::new(&item, &self.api, self.playback.reports.clone());
         self.load(item.id, at, cx);
         cx.notify();
     }
 
-    /// Acts on the server's verdict on Original's static file: carry on, move to the
-    /// server's route, or stop with its reason. Never plays around a refusal.
-    pub(super) fn original_checked(
-        &mut self,
-        check: anyhow::Result<OriginalCheck>,
-        cx: &mut Context<Self>,
-    ) {
-        match check {
-            Ok(OriginalCheck::Allowed) => {}
-            Ok(OriginalCheck::NeedsServerRoute) => {
-                crate::log::write("original: the server requires its own route");
-                self.playback.server_route = true;
-                self.reload_current(cx);
-            }
-            Ok(OriginalCheck::Refused(reason)) => {
-                self.end_current();
-                if let Some(mpv) = &self.mpv {
-                    logged("stop", mpv.stop());
-                }
-                self.playback.load = None;
-                self.fail(STOPPED, reason);
-                cx.notify();
-            }
-            // the static stream itself is authorized; it fails on its own if the server is gone
-            Err(err) => crate::log::write(&format!("original check failed: {err}")),
+    /// Stops the current stream and queues its server teardown.
+    pub(super) fn end_current(&mut self) {
+        if let Some(teardown) = self.release_stream() {
+            self.queue_teardown(teardown);
         }
     }
 
-    /// Reports stop, and played when finished, for the current item.
-    pub(super) fn end_current(&mut self) {
-        if self.playback.started {
-            self.report(Report::Stopped);
-        }
-        // explicit: Stopped near end alone depends on server's resume thresholds
-        if let (true, Some(item)) = (self.playback.finished, &self.playback.item) {
-            let _ = self
-                .playback
-                .reports
-                .unbounded_send(Queued::Played(item.clone()));
-        }
+    pub(super) fn queue_teardown(&self, teardown: Teardown) {
+        let _ = self
+            .playback
+            .reports
+            .unbounded_send(Queued::Teardown(teardown));
+    }
+
+    /// Stops mpv reading the current stream; the one place a load ends. Returns what
+    /// the server still needs to hear, `None` when nothing was loaded.
+    pub(super) fn release_stream(&mut self) -> Option<Teardown> {
+        let load = self.playback.load.take()?;
+        let item = self.playback.item.clone()?;
+        let ended = self.mpv.as_ref().and_then(|mpv| {
+            // subscribe before stop, so this file's end cannot be missed
+            let ended = (item.stream.route.has_encoder()).then(|| mpv.file_ended(load));
+            logged("stop", mpv.stop());
+            ended
+        });
+        let started = std::mem::take(&mut self.playback.started);
+        Some(Teardown {
+            item,
+            ended,
+            stopped: started.then_some((self.playback.time, self.paused)),
+            played: self.playback.finished,
+        })
     }
 
     pub(super) fn restore_item_preferences(&mut self) {
@@ -560,227 +589,6 @@ impl PlayerView {
                 .or_default()
                 .speed = Some(speed);
         }
-    }
-
-    pub(super) fn select_track(&mut self, kind: TrackKind, id: Option<i64>) {
-        if let Some(mpv) = self.mpv.as_ref() {
-            logged("select_track", mpv.select_track(kind, id));
-        }
-        self.remember_track(kind, id);
-    }
-
-    /// Not remembered: track memory only covers the primary subtitle.
-    pub(super) fn select_secondary_subtitle(&mut self, id: Option<i64>) {
-        if let Some(mpv) = self.mpv.as_ref() {
-            logged(
-                "select_secondary_subtitle",
-                mpv.select_secondary_subtitle(id),
-            );
-        }
-    }
-
-    /// Records a manual track pick: this exact item's choice, plus (audio always;
-    /// subtitle only when turning one on) the language -- scoped to the Series for an
-    /// Episode so it can't drag a pick into an unrelated show, else the app-wide
-    /// default (a Movie has no series to scope to). Not called for the automatic apply
-    /// below -- that would just write back what it read.
-    fn remember_track(&mut self, kind: TrackKind, id: Option<i64>) {
-        let Some(item) = self.playback.item.clone() else {
-            return;
-        };
-        let lang = id.and_then(|id| {
-            self.playback
-                .tracks
-                .iter()
-                .find(|t| t.kind == kind && t.id == id)
-                .and_then(|t| t.lang.clone())
-        });
-
-        let entry = self.track_prefs.memory.entry(item.id.clone()).or_default();
-        match kind {
-            TrackKind::Audio => entry.audio = id,
-            TrackKind::Subtitle => {
-                entry.subtitle = id;
-                entry.subtitle_off = id.is_none();
-            }
-        }
-
-        let pref = match &item.series_id {
-            Some(series_id) => self
-                .track_prefs
-                .series
-                .entry(series_id.clone())
-                .or_default(),
-            None => &mut self.track_prefs.global,
-        };
-        match kind {
-            TrackKind::Audio => {
-                if let Some(lang) = lang {
-                    pref.audio_lang = Some(lang);
-                }
-            }
-            TrackKind::Subtitle => {
-                pref.subtitles_enabled = Some(id.is_some());
-                if let Some(lang) = lang {
-                    pref.subtitle_lang = Some(lang);
-                }
-            }
-        }
-    }
-
-    /// Applies this item's exact remembered pick if there is one, else a language:
-    /// this Series' own pick, then Settings' preference, then the app-wide last pick
-    /// (a Movie, or a Series never configured, skips the first). Matches mpv's own
-    /// current selection otherwise, i.e. does nothing.
-    pub(super) fn apply_remembered_tracks(&mut self) {
-        let Some(item) = self.playback.item.clone() else {
-            return;
-        };
-        let remembered = self.track_prefs.memory.get(&item.id).copied();
-        let series_pref = item
-            .series_id
-            .as_ref()
-            .and_then(|id| self.track_prefs.series.get(id))
-            .cloned();
-        let (preferred, global) = (&self.language, &self.track_prefs.global);
-        let audio_lang = series_pref
-            .as_ref()
-            .and_then(|p| p.audio_lang.clone())
-            .or_else(|| preferred.audio_lang.clone())
-            .or_else(|| global.audio_lang.clone());
-        let subtitles_enabled = series_pref
-            .as_ref()
-            .and_then(|p| p.subtitles_enabled)
-            .or(preferred.subtitles_enabled)
-            .or(global.subtitles_enabled)
-            .unwrap_or(false);
-        // language from the same scope that decided subtitles are on
-        let subtitle_lang = series_pref
-            .as_ref()
-            .and_then(|p| p.subtitle_lang.clone())
-            .or_else(|| {
-                preferred
-                    .subtitles_enabled
-                    .and(preferred.subtitle_lang.clone())
-            })
-            .or_else(|| global.subtitle_lang.clone());
-
-        let audio = remembered
-            .and_then(|r| r.audio)
-            .filter(|id| self.has_track(TrackKind::Audio, *id))
-            .or_else(|| self.track_by_lang(TrackKind::Audio, audio_lang.as_deref()));
-        if let Some(mpv) = self.mpv.as_ref()
-            && let Some(id) = audio
-        {
-            logged("select_track", mpv.select_track(TrackKind::Audio, Some(id)));
-        }
-
-        if let Some(r) = remembered {
-            if r.subtitle_off {
-                if let Some(mpv) = self.mpv.as_ref() {
-                    logged("select_track", mpv.select_track(TrackKind::Subtitle, None));
-                }
-                return;
-            }
-            if let Some(id) = r
-                .subtitle
-                .filter(|id| self.has_track(TrackKind::Subtitle, *id))
-            {
-                if let Some(mpv) = self.mpv.as_ref() {
-                    logged(
-                        "select_track",
-                        mpv.select_track(TrackKind::Subtitle, Some(id)),
-                    );
-                }
-                return;
-            }
-        }
-        if subtitles_enabled
-            && let Some(id) = self.track_by_lang(TrackKind::Subtitle, subtitle_lang.as_deref())
-            && let Some(mpv) = self.mpv.as_ref()
-        {
-            logged(
-                "select_track",
-                mpv.select_track(TrackKind::Subtitle, Some(id)),
-            );
-        }
-    }
-
-    fn has_track(&self, kind: TrackKind, id: i64) -> bool {
-        self.playback
-            .tracks
-            .iter()
-            .any(|t| t.kind == kind && t.id == id)
-    }
-
-    fn track_by_lang(&self, kind: TrackKind, lang: Option<&str>) -> Option<i64> {
-        let lang = lang?;
-        self.playback
-            .tracks
-            .iter()
-            .find(|t| {
-                t.kind == kind
-                    && t.lang
-                        .as_deref()
-                        .is_some_and(|l| crate::settings::same_language(l, lang))
-            })
-            .map(|t| t.id)
-    }
-
-    pub(super) fn toggle_subtitle(&mut self) {
-        let tracks: Vec<&Track> = self
-            .playback
-            .tracks
-            .iter()
-            .filter(|t| t.kind == TrackKind::Subtitle)
-            .collect();
-        if let Some(selected) = tracks.iter().find(|t| t.selected) {
-            let id = selected.id;
-            self.select_track(TrackKind::Subtitle, None);
-            if let Some(item) = &self.playback.item
-                && let Some(choice) = self.track_prefs.memory.get_mut(&item.id)
-            {
-                choice.subtitle = Some(id);
-            }
-        } else {
-            let remembered = self
-                .playback
-                .item
-                .as_ref()
-                .and_then(|item| self.track_prefs.memory.get(&item.id))
-                .and_then(|choice| choice.subtitle);
-            let id = remembered
-                .filter(|id| tracks.iter().any(|t| t.id == *id))
-                .or_else(|| tracks.first().map(|t| t.id));
-            if let Some(id) = id {
-                self.select_track(TrackKind::Subtitle, Some(id));
-            }
-        }
-    }
-
-    /// Selects the next track of `kind`, wrapping. Subtitle also cycles through "off".
-    pub(super) fn cycle_track(&mut self, kind: TrackKind) {
-        let tracks: Vec<&Track> = self
-            .playback
-            .tracks
-            .iter()
-            .filter(|t| t.kind == kind)
-            .collect();
-        if tracks.is_empty() {
-            return;
-        }
-        let current = tracks.iter().position(|t| t.selected);
-        let id = match kind {
-            TrackKind::Subtitle => {
-                let next = current.map_or(0, |i| i + 1);
-                tracks.get(next).map(|t| t.id)
-            }
-            TrackKind::Audio => {
-                let next = current.map_or(0, |i| (i + 1) % tracks.len());
-                Some(tracks[next].id)
-            }
-        };
-        self.select_track(kind, id);
     }
 
     /// Jellyfin's own chapter list (not mpv's embedded one -- present on more files,
@@ -844,13 +652,10 @@ fn titles(item: &Item) -> (SharedString, Option<SharedString>) {
     }
 }
 
-/// Sends reports one by one so the server sees them in order.
-fn spawn_reporter(
-    api: Api,
-    play_session_id: String,
-    cx: &mut Context<PlayerView>,
-) -> UnboundedSender<Queued> {
+/// Sends queued reports one by one so the server sees them in order.
+pub(super) fn spawn_reporter(api: Api, cx: &mut Context<PlayerView>) -> UnboundedSender<Queued> {
     let (tx, mut rx) = mpsc::unbounded::<Queued>();
+    let executor = cx.background_executor().clone();
     cx.background_spawn(async move {
         while let Some(queued) = rx.next().await {
             let result = match queued {
@@ -859,11 +664,8 @@ fn spawn_reporter(
                     item,
                     seconds,
                     paused,
-                } => {
-                    api.report(report, &item, &play_session_id, seconds, paused)
-                        .await
-                }
-                Queued::Played(item) => api.set_played(&item.id, true).await,
+                } => api.report(report, &item, seconds, paused).await,
+                Queued::Teardown(teardown) => teardown.run(&api, &executor, FILE_END_WAIT).await,
             };
             if let Err(err) = result {
                 crate::log::write(&format!("playback report failed: {err}"));
@@ -872,90 +674,4 @@ fn spawn_reporter(
     })
     .detach();
     tx
-}
-
-#[cfg(test)]
-mod tests {
-    use super::SubtitleReadiness;
-    use crate::mpv::{FileEvent, MpvEvent};
-
-    #[test]
-    fn selection_waits_until_all_subtitle_additions_settle() {
-        let mut readiness = SubtitleReadiness::default();
-        assert!(readiness.begin(2));
-        assert!(!readiness.take_ready(true, true));
-        readiness.settle();
-        assert!(!readiness.take_ready(true, true));
-        readiness.settle();
-        assert!(readiness.take_ready(true, true));
-        assert!(!readiness.take_ready(true, true));
-    }
-
-    #[test]
-    fn failed_additions_settle_and_no_additions_do_not_wait() {
-        let mut readiness = SubtitleReadiness::default();
-        assert!(readiness.begin(1));
-        readiness.settle();
-        assert!(readiness.take_ready(true, true));
-
-        readiness = SubtitleReadiness::default();
-        assert!(readiness.begin(0));
-        assert!(readiness.take_ready(true, false));
-    }
-
-    #[test]
-    fn track_lists_before_external_subtitles_are_queued_do_not_apply() {
-        let mut readiness = SubtitleReadiness::default();
-        // embedded tracks land before FileLoaded queues the external ones
-        assert!(!readiness.take_ready(true, true));
-        assert!(readiness.begin(1));
-        // tracks change while the download is still in flight
-        assert!(!readiness.take_ready(true, true));
-        readiness.settle();
-        assert!(readiness.take_ready(true, true));
-    }
-
-    #[test]
-    fn without_external_subtitles_the_first_track_list_applies() {
-        let mut readiness = SubtitleReadiness::default();
-        assert!(!readiness.take_ready(false, false));
-        assert!(readiness.take_ready(true, false));
-    }
-
-    #[test]
-    fn a_repeat_file_loaded_queues_nothing_and_keeps_the_count() {
-        let mut readiness = SubtitleReadiness::default();
-        assert!(readiness.begin(2));
-        readiness.settle();
-        assert!(!readiness.begin(2));
-        assert!(!readiness.take_ready(true, true));
-        readiness.settle();
-        assert!(readiness.take_ready(true, true));
-    }
-
-    #[test]
-    fn completions_beyond_the_count_do_not_reapply() {
-        let mut readiness = SubtitleReadiness::default();
-        assert!(readiness.begin(1));
-        readiness.settle();
-        assert!(readiness.take_ready(true, true));
-        readiness.settle();
-        assert!(!readiness.take_ready(true, true));
-    }
-
-    #[test]
-    fn a_superseded_load_cannot_settle_the_current_one() {
-        // Episode switch and bitrate reload start a fresh `Playback` with a new load id;
-        // the old load's replies are dropped before they reach its readiness
-        let late = MpvEvent::File {
-            load: 1,
-            event: FileEvent::SubtitleAdded(Ok(())),
-        };
-        assert!(!late.is_current(Some(2)));
-        let failed = MpvEvent::File {
-            load: 1,
-            event: FileEvent::SubtitleAdded(Err("404".into())),
-        };
-        assert!(!failed.is_current(Some(2)));
-    }
 }

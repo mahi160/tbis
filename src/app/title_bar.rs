@@ -16,8 +16,8 @@ impl AppView {
         // Search, Settings and Watch stats belong to no tab; Movie/Series details stay under theirs
         let off_tab = main.searching(cx)
             || (main.search_open && main.search.read(cx).has_recent())
-            || main.details.last().is_some_and(|d| {
-                let page = d.view.entity_type();
+            || main.details.shown().is_some_and(|view| {
+                let page = view.entity_type();
                 page == std::any::TypeId::of::<SettingsView>()
                     || page == std::any::TypeId::of::<StatsPage>()
             });
