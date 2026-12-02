@@ -247,6 +247,7 @@ unsafe fn tracks(list: &mpv_node) -> Vec<Track> {
                 parts.join(" \u{b7} ")
             };
             let selected = unsafe { node::flag(track, "selected") } == Some(true);
+            let external = unsafe { node::flag(track, "external") } == Some(true);
             Some(Track {
                 id,
                 kind,
@@ -254,6 +255,8 @@ unsafe fn tracks(list: &mpv_node) -> Vec<Track> {
                 selected: selected && !secondary,
                 secondary,
                 lang,
+                external: field("external-filename").filter(|_| external),
+                ff_index: int("ff-index").filter(|_| !external),
             })
         })
         .collect()

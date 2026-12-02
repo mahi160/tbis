@@ -16,6 +16,7 @@ use crate::mpv;
 use crate::nav::Nav;
 use crate::shaders::ShaderProfile;
 use crate::theme;
+use crate::theme_editor::ThemeEditor;
 
 /// Languages offered in Settings: canonical code (ISO 639-2/B, as most containers
 /// tag tracks), label, and the other codes the same language turns up as.
@@ -62,6 +63,8 @@ pub struct Settings {
     pub video_quality: VideoQuality,
     pub seek: SeekSteps,
     pub theme: String,
+    /// JSON of the `theme::CUSTOM` theme; kept by Reset, like mpv.conf.
+    pub custom_theme: Option<String>,
     pub hide_spoilers: HideSpoilers,
     pub backdrops: ShowBackdrops,
     pub home_layout: HomeLayout,
@@ -80,6 +83,7 @@ impl Settings {
             video_quality: config.video_quality,
             seek: config.seek,
             theme: theme::active(config).to_string(),
+            custom_theme: config.custom_theme.clone(),
             hide_spoilers: config.hide_spoilers,
             backdrops: config.backdrops,
             home_layout: config.home_layout,
@@ -97,6 +101,7 @@ impl Settings {
         config.video_quality = self.video_quality;
         config.seek = self.seek;
         config.theme = Some(self.theme.clone());
+        config.custom_theme = self.custom_theme.clone();
         config.hide_spoilers = self.hide_spoilers;
         config.backdrops = self.backdrops;
         config.home_layout = self.home_layout;
@@ -116,6 +121,7 @@ impl Default for Settings {
             video_quality: VideoQuality::default(),
             seek: SeekSteps::default(),
             theme: theme::NAMES[0].into(),
+            custom_theme: None,
             hide_spoilers: HideSpoilers::default(),
             backdrops: ShowBackdrops::default(),
             home_layout: HomeLayout::default(),
@@ -185,11 +191,18 @@ impl SettingsView {
         })
         .detach();
         let _observe = cx.observe(&settings, |this, settings, cx| {
-            let new = settings.read(cx).clone();
-            if new.theme != this.shown.theme {
-                theme::apply(&new.theme, cx);
+            let mut new = settings.read(cx).clone();
+            if new.theme != this.shown.theme || new.custom_theme != this.shown.custom_theme {
+                let applied = theme::apply(&new.theme, new.custom_theme.as_deref(), cx);
+                if applied != new.theme {
+                    // e.g. Custom whose JSON no longer parses: name the theme showing
+                    crate::log::write(&format!("theme {:?} shown as {applied:?}", new.theme));
+                    new.theme = applied.into();
+                    settings.update(cx, |settings, _| settings.theme = applied.into());
+                }
             }
             this.shown = new.clone();
+            cx.notify();
             cx.emit(SettingsChanged(new));
         });
         Self {
@@ -241,7 +254,10 @@ impl SettingsView {
 
     fn reset(&mut self, cx: &mut Context<Self>) {
         self.settings.update(cx, |settings, cx| {
-            *settings = Settings::default();
+            *settings = Settings {
+                custom_theme: settings.custom_theme.take(),
+                ..Settings::default()
+            };
             cx.notify();
         });
     }
@@ -277,12 +293,13 @@ impl SettingsView {
         let view = cx.entity().downgrade();
         let reset = SettingItem::new(
             "Reset all settings",
-            SettingField::action(label, move |cx| {
+            SettingField::action(label, move |_, cx| {
                 view.update(cx, |this, cx| this.reset_clicked(cx)).ok();
             }),
         )
         .description(
-            "Restores everything on these pages. Your sign-in, window size and mpv.conf are kept.",
+            "Restores everything on these pages. Your sign-in, window size, mpv.conf and \
+             custom theme are kept.",
         );
         SettingPage::new("General").group(SettingGroup::new().items([reset]))
     }
@@ -322,18 +339,31 @@ impl SettingsView {
             "Theme",
             SettingField::dropdown(
                 theme::NAMES
-                    .iter()
-                    .map(|n| (SharedString::from(*n), SharedString::from(*n)))
+                    .into_iter()
+                    .chain([theme::CUSTOM])
+                    .map(|n| (SharedString::from(n), SharedString::from(n)))
                     .collect(),
                 move |cx| read.read(cx).theme.clone().into(),
                 move |value, cx| {
-                    write.update(cx, |theme, cx| {
-                        theme.theme = value.to_string();
+                    write.update(cx, |settings, cx| {
+                        // first pick of Custom starts from the theme in use
+                        if value == theme::CUSTOM && settings.custom_theme.is_none() {
+                            settings.custom_theme = Some(theme::export(&settings.theme, None));
+                        }
+                        settings.theme = value.to_string();
                         cx.notify();
                     })
                 },
             ),
         );
+        let settings = self.settings.clone();
+        let custom = SettingItem::new(
+            "Custom theme",
+            SettingField::action("Edit…", move |window, cx| {
+                ThemeEditor::open(settings.clone(), window, cx)
+            }),
+        )
+        .description("Paste or import a theme, or copy it as JSON to share it.");
         let (read, write) = (self.settings.clone(), self.settings.clone());
         let spoilers = SettingItem::new(
             "Hide episode spoilers",
@@ -404,8 +434,9 @@ impl SettingsView {
             ),
         )
         .description("Separate adds a tab for each Library on Movies and Series.");
-        SettingPage::new("Appearance")
-            .group(SettingGroup::new().items([theme, layout, grouping, backdrops, spoilers]))
+        SettingPage::new("Appearance").group(
+            SettingGroup::new().items([theme, custom, layout, grouping, backdrops, spoilers]),
+        )
     }
 
     fn video_group(&self) -> SettingGroup {

@@ -101,6 +101,10 @@ pub struct Track {
     /// Raw language code (container tag, or the `sub-add` lang for an external
     /// subtitle); for matching a remembered language pref, separately from `label`.
     pub lang: Option<String>,
+    /// URL or path an external (`sub-add`) track was loaded from.
+    pub external: Option<String>,
+    /// Stream index within the file mpv opened (`ff-index`), for an embedded track.
+    pub ff_index: Option<i64>,
 }
 
 /// Sets the video's size without borrowing `Mpv`.
@@ -306,12 +310,7 @@ impl Mpv {
             .command_async(load as u64, &["sub-add", url, flag, title, lang])
     }
 
-    /// Nudges subtitle/audio timing by `delta` seconds (mpv's own `add <prop>` idiom).
-    pub fn adjust_sub_delay(&self, delta: f64) -> Result<(), String> {
-        self.handle
-            .command(&["add", "sub-delay", &format!("{delta}")])
-    }
-
+    /// Nudges audio timing by `delta` seconds.
     pub fn adjust_audio_delay(&self, delta: f64) -> Result<(), String> {
         self.handle
             .command(&["add", "audio-delay", &format!("{delta}")])

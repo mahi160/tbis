@@ -88,15 +88,12 @@ impl RenderOnce for PlayScrim {
         };
         let target = if visible { 1. } else { 0. };
 
-        let scrim = div()
+        // Hover lives on this stable host: the animated layer below gets a new id per
+        // fade, and a listener on a vanished element may be told it is unhovered.
+        let host = div()
             .id(ElementId::Name(format!("{group}-scrim").into()))
             .absolute()
             .inset_0()
-            .rounded(radius::base())
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(black(0.35))
             .on_hover(move |hovered, _, cx| {
                 fade.update(cx, |f, cx| {
                     if f.visible != *hovered {
@@ -106,7 +103,15 @@ impl RenderOnce for PlayScrim {
                         cx.notify();
                     }
                 })
-            })
+            });
+        let scrim = div()
+            .absolute()
+            .inset_0()
+            .rounded(radius::base())
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(black(0.35))
             .child(
                 div()
                     .id(ElementId::Name(format!("{group}-play").into()))
@@ -129,17 +134,16 @@ impl RenderOnce for PlayScrim {
             );
 
         if generation == 0 {
-            return scrim.opacity(0.).into_any_element();
+            return host.child(scrim.opacity(0.)).into_any_element();
         }
         let animation =
             Animation::new(if visible { FADE_IN } else { FADE_OUT }).with_easing(ease_out_quint());
-        scrim
-            .with_animation(
-                ElementId::NamedInteger(format!("{group}-fade").into(), generation),
-                animation,
-                move |this, delta| this.opacity(from + (target - from) * delta),
-            )
-            .into_any_element()
+        host.child(scrim.with_animation(
+            ElementId::NamedInteger(format!("{group}-fade").into(), generation),
+            animation,
+            move |this, delta| this.opacity(from + (target - from) * delta),
+        ))
+        .into_any_element()
     }
 }
 

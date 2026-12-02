@@ -6,8 +6,8 @@ use gpui_kit::http_client::{AsyncBody, HttpClient, Method, Request, Response};
 use serde::{Deserialize, de::DeserializeOwned};
 
 use super::types::{
-    ExternalSubtitle, Item, Kind, Library, PlaybackItem, Report, Segment, SegmentKind, Session,
-    Sort, Stream, seconds_to_ticks, ticks_to_seconds,
+    ExternalSubtitle, Item, Kind, Library, MediaStream, PlaybackItem, Report, Segment, SegmentKind,
+    Session, Sort, Stream, seconds_to_ticks, ticks_to_seconds,
 };
 use super::{HttpStatus, SessionExpired, auth_header, read_json, send};
 
@@ -358,22 +358,59 @@ impl Api {
             .iter()
             .filter(|s| s.kind == "Subtitle" && s.is_external)
             .map(|s| ExternalSubtitle {
-                // Not the item's `DeliveryUrl` (often absent outright on this generic
-                // detail endpoint, unlike PlaybackInfo): it also bakes in the resume
-                // position as the subtitle's own zero point, so on a resumed item every
-                // cue would land before mpv's real (absolute-timeline) seek target.
-                url: format!(
-                    "{}/Videos/{}/{}/Subtitles/{}/Stream.srt",
-                    self.server,
-                    item.id,
-                    item.media_source_id(),
-                    s.index
-                ),
+                url: self.subtitle_srt_url(item, s.index),
                 title: s.display_title.clone().unwrap_or_default(),
                 lang: s.language.clone().unwrap_or_default(),
                 is_default: s.is_default,
             })
             .collect()
+    }
+
+    /// Subtitle stream `index` of `item` as SRT, extracted by the server if embedded.
+    // Not the item's `DeliveryUrl` (often absent outright on this generic detail
+    // endpoint, unlike PlaybackInfo): it also bakes in the resume position as the
+    // subtitle's own zero point, so on a resumed item every cue would land before
+    // mpv's real (absolute-timeline) seek target.
+    fn subtitle_srt_url(&self, item: &PlaybackItem, index: i64) -> String {
+        format!(
+            "{}/Videos/{}/{}/Subtitles/{}/Stream.srt",
+            self.server,
+            item.id,
+            item.media_source_id(),
+            index
+        )
+    }
+
+    /// Where to read a subtitle track's lines as SRT: an external track's own URL on
+    /// this server, or an embedded text track by its stream index. `None` for image
+    /// subtitles, external ones from elsewhere (the request carries the token), and
+    /// embedded tracks of a transcode, whose stream indexes are not the file's.
+    pub fn subtitle_lines_url(
+        &self,
+        item: &PlaybackItem,
+        external: Option<&str>,
+        ff_index: Option<i64>,
+        lang: Option<&str>,
+    ) -> Option<String> {
+        if let Some(url) = external {
+            return own_url(&self.server, url).then(|| url.to_owned());
+        }
+        // non-transcodes are `static=true`: the file's own bytes, not a remux
+        if item.stream.transcode.is_some() {
+            return None;
+        }
+        let source = item
+            .media_sources
+            .iter()
+            .find(|m| m.id == item.media_source_id())?;
+        let index = embedded_text_subtitle(&source.media_streams, ff_index?, lang)?;
+        Some(self.subtitle_srt_url(item, index))
+    }
+
+    /// Text at `url` on the server, e.g. a subtitle's SRT.
+    /// `url` must be on this server: the request carries the access token.
+    pub async fn text(&self, url: &str) -> Result<String> {
+        Ok(String::from_utf8_lossy(&self.bytes(url).await?).into_owned())
     }
 
     pub async fn report(
@@ -573,6 +610,31 @@ impl Api {
     }
 }
 
+/// Whether `url` is on `server`, so it may carry the access token.
+fn own_url(server: &str, url: &str) -> bool {
+    url.strip_prefix(server)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Jellyfin's index of the embedded text subtitle mpv calls `ff_index`. Both read the
+/// container's stream order; the track's language, when both sides know it, must
+/// agree too, so a mismatch shows no lines rather than another track's.
+fn embedded_text_subtitle(
+    streams: &[MediaStream],
+    ff_index: i64,
+    lang: Option<&str>,
+) -> Option<i64> {
+    streams
+        .iter()
+        .find(|s| s.kind == "Subtitle" && !s.is_external && s.index == ff_index)
+        .filter(|s| s.is_text_subtitle_stream)
+        .filter(|s| match (s.language.as_deref(), lang) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => true,
+        })
+        .map(|s| s.index)
+}
+
 /// `library`'s filter: `sort`, narrowed to one Library when `within` is set.
 fn library_query(kind: Kind, sort: Sort, within: Option<&Library>) -> String {
     match within {
@@ -583,14 +645,47 @@ fn library_query(kind: Kind, sort: Sort, within: Option<&Library>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Api, UserViewsResult, library_query};
+    use super::{Api, UserViewsResult, embedded_text_subtitle, library_query, own_url};
     use crate::jellyfin::tests::fake_server;
+    use crate::jellyfin::types::MediaStream;
     use crate::jellyfin::{
         Item, Kind, Library, Person, PlaybackItem, Segment, SegmentKind, Session, SessionExpired,
         Sort, TrickplayInfo,
     };
     use gpui_kit::http_client::Method;
     use std::sync::Arc;
+
+    #[test]
+    fn subtitle_lines_come_only_from_this_server() {
+        let server = "https://jf.example";
+        assert!(own_url(
+            server,
+            "https://jf.example/Videos/1/Subtitles/2/Stream.srt"
+        ));
+        assert!(!own_url(server, "https://jf.example.evil/x.srt"));
+        assert!(!own_url(server, "https://other.example/x.srt"));
+        assert!(!own_url(server, "/Users/me/movie.srt"));
+    }
+
+    #[test]
+    fn embedded_subtitle_matches_index_text_and_language() {
+        let streams: Vec<MediaStream> = serde_json::from_value(serde_json::json!([
+            {"Type": "Audio", "Index": 1},
+            {"Type": "Subtitle", "Index": 2, "IsTextSubtitleStream": true, "Language": "eng"},
+            {"Type": "Subtitle", "Index": 3, "IsTextSubtitleStream": false},
+            {"Type": "Subtitle", "Index": 4, "IsTextSubtitleStream": true},
+        ]))
+        .unwrap();
+        assert_eq!(embedded_text_subtitle(&streams, 2, Some("ENG")), Some(2));
+        assert_eq!(embedded_text_subtitle(&streams, 2, None), Some(2));
+        assert_eq!(embedded_text_subtitle(&streams, 4, Some("fre")), Some(4));
+        // the indexes disagree on what this track is
+        assert_eq!(embedded_text_subtitle(&streams, 2, Some("fre")), None);
+        // image subtitles, other kinds and unknown indexes have no lines
+        assert_eq!(embedded_text_subtitle(&streams, 3, None), None);
+        assert_eq!(embedded_text_subtitle(&streams, 1, None), None);
+        assert_eq!(embedded_text_subtitle(&streams, 9, None), None);
+    }
 
     #[test]
     fn libraries_keep_movies_and_series_in_server_order() {

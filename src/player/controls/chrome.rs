@@ -78,10 +78,12 @@ impl PlayerView {
             .into_any_element()
     }
 
-    /// Bottom bar: timeline with scrub preview at `time`, transport, menus.
+    /// Bottom bar: the sync `strip` when open, timeline with scrub preview at `time`,
+    /// transport, menus.
     pub(super) fn bottom_chrome(
         &self,
         time: f64,
+        strip: Option<AnyElement>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -249,7 +251,15 @@ impl PlayerView {
             .on_click(cx.listener(|this, _, window, cx| this.fullscreen_toggle(window, cx))),
         );
 
-        bottom_bar(v_flex().w_full().child(timeline).child(controls)).into_any_element()
+        let strip = strip.map(|strip| div().mb(gap::group()).child(strip));
+        bottom_bar(
+            v_flex()
+                .w_full()
+                .children(strip)
+                .child(timeline)
+                .child(controls),
+        )
+        .into_any_element()
     }
 
     /// Scrub-preview thumbnail for `seconds`, cropped from the server's sprite sheet.
@@ -320,14 +330,13 @@ impl PlayerView {
             round_icon_button(id, icon, tooltip),
             options,
             ("Secondary subtitles".into(), secondary_options),
+            vec!["Sync subtitles…".into()],
             true,
             move |list, ix, cx| {
-                this.update(cx, |this, _| {
-                    if list == 0 {
-                        this.select_track(kind, choices[ix].0)
-                    } else {
-                        this.select_secondary_subtitle(secondary_choices[ix].0)
-                    }
+                this.update(cx, |this, cx| match list {
+                    0 => this.select_track(kind, choices[ix].0),
+                    1 => this.select_secondary_subtitle(secondary_choices[ix].0),
+                    _ => this.toggle_sync(cx),
                 })
                 .ok();
             },
@@ -451,6 +460,8 @@ mod tests {
             selected,
             secondary,
             lang: None,
+            external: None,
+            ff_index: None,
         }
     }
 

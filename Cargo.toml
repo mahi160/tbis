@@ -9,17 +9,17 @@ license = "GPL-3.0-or-later"
 anyhow = "1.0.104"
 dirs = "6"
 futures = "0.3.34"
-gpui-kit = "0.8.0"
-gpui-pre-reqwest-client = "0.3.9"
+# GPUI Fast engine instead of the default gpui-pre; x11 kept for Linux
+gpui-kit = { version = "0.12.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
+gpui-pre-reqwest-client = "0.3.15"
 libc = "0.2"
 libmpv-sys = "3"
 raw-window-handle = "0.6"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
-sha2 = "=0.10.9"
+sha2 = "0.11"
 url = "2"
 uuid = { version = "1.26.1", features = ["v4"] }
-zip = { version = "9.4.2", default-features = false, features = ["deflate-flate2"] }
 
 # mpv video surface (src/platform/macos/video.rs, ADR-0001)
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -54,6 +54,11 @@ windows = { version = "=0.62.2", features = [
     "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_Threading",
     "Win32_System_WinRT", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
 ] }
+# update bundles (src/update/bundle.rs): Windows installs, tests run everywhere
+zip = { version = "9.4.2", default-features = false, features = ["deflate-flate2"] }
+
+[dev-dependencies]
+zip = { version = "9.4.2", default-features = false, features = ["deflate-flate2"] }
 
 [build-dependencies]
 embed-resource = "=3.0.11"

@@ -13,6 +13,7 @@ use crate::mpv::{FileEvent, MpvEvent, PlayerEvent, Track, TrackKind};
 use super::PlayerView;
 use super::controls::StaticInfo;
 use super::logged;
+use super::sync::SubSync;
 
 /// Seconds left in an Episode when the next one is offered.
 const UP_NEXT_AT: f64 = 30.;
@@ -122,6 +123,8 @@ pub(super) struct Playback {
     /// Playback info's file/track values, read once; cleared when the tracks change.
     pub(super) info_static: Option<StaticInfo>,
     pub(super) tracks: Vec<Track>,
+    /// Subtitle sync strip, while open.
+    pub(super) sync: Option<SubSync>,
     pub(super) error: Option<PlayerError>,
     /// Intro/credits ranges; empty until fetched or on servers without media segments.
     pub(super) segments: Vec<Segment>,
@@ -162,6 +165,7 @@ impl Playback {
             overlays: TimeOverlays::default(),
             info_static: None,
             tracks: Vec::new(),
+            sync: None,
             error: None,
             segments: Vec::new(),
             artwork_url: api.wide_image_url(item).or_else(|| api.poster_url(item)),
@@ -225,9 +229,13 @@ impl PlayerView {
                 self.playback.buffered_until = time + ahead;
                 self.sync_seek_bar(window, cx);
                 self.sync_now_playing(window, cx);
-                // with the controls hidden only the skip button and up-next card show time
+                // with the controls hidden only the skip button, up-next card and sync
+                // strip show time
                 let overlays = self.time_overlays();
-                if !self.controls_visible && overlays == self.playback.overlays {
+                if !self.controls_visible
+                    && self.playback.sync.is_none()
+                    && overlays == self.playback.overlays
+                {
                     return;
                 }
                 self.playback.overlays = overlays;
@@ -249,6 +257,7 @@ impl PlayerView {
                 self.playback.tracks = tracks;
                 self.playback.info_static = None;
                 self.apply_tracks_if_ready();
+                self.sync_lines(cx);
             }
             FileEvent::FileLoaded => {
                 if !self.playback.started {

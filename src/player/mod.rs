@@ -2,12 +2,14 @@
 //! the `PlayerView` type itself; [`playback`] is the current item's state and its
 //! server reports; [`controls`] is the actions, overlays and `Render` impl, with the
 //! top and bottom bars and their menus in `controls::chrome`;
-//! [`clock`] is the small pure time-formatting helpers; [`pip`] is Picture-in-Picture.
+//! [`clock`] is the small pure time-formatting helpers; [`pip`] is Picture-in-Picture;
+//! [`sync`] is the subtitle sync strip.
 
 mod clock;
 mod controls;
 mod pip;
 mod playback;
+mod sync;
 
 use std::future::Future;
 use std::time::Duration;
@@ -17,6 +19,9 @@ use futures::channel::mpsc;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::*;
 
+pub use crate::components::subtitle_sync::{
+    SubDelayEarlier, SubDelayLater, SubSyncAlign, SubSyncNext, SubSyncPrevious, ToggleSubSync,
+};
 use crate::components::video::InfoGroup;
 use crate::config::{Config, LanguagePref, TrackPrefs};
 use crate::jellyfin::{Api, Item, PlaybackItem, Report};
@@ -54,8 +59,8 @@ actions!(
         SpeedReset,
         ChapterPrev,
         ChapterNext,
-        SubDelayLater,
-        SubDelayEarlier,
+        SubDelayLaterLong,
+        SubDelayEarlierLong,
         AudioDelayLater,
         AudioDelayEarlier,
         SkipSegment,
@@ -71,7 +76,8 @@ actions!(
 const CONTEXT: &str = "Player";
 const VOLUME_STEP: f64 = 5.;
 const AUDIO_DELAY_STEP: f64 = 0.1;
-const SUB_DELAY_STEP: f64 = 5.;
+const SUB_DELAY_STEP: f64 = 0.1;
+const SUB_DELAY_STEP_LONG: f64 = 1.;
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -101,6 +107,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-right", ChapterNext, Some(CONTEXT)),
         KeyBinding::new("]", SubDelayLater, Some(CONTEXT)),
         KeyBinding::new("[", SubDelayEarlier, Some(CONTEXT)),
+        KeyBinding::new("alt-]", SubDelayLaterLong, Some(CONTEXT)),
+        KeyBinding::new("alt-[", SubDelayEarlierLong, Some(CONTEXT)),
+        KeyBinding::new("t", ToggleSubSync, Some(CONTEXT)),
         KeyBinding::new("shift-]", AudioDelayLater, Some(CONTEXT)),
         KeyBinding::new("shift-[", AudioDelayEarlier, Some(CONTEXT)),
         KeyBinding::new("s", SkipSegment, Some(CONTEXT)),
@@ -109,6 +118,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("i", TogglePlaybackInfo, Some(CONTEXT)),
         KeyBinding::new("shift-s", Screenshot, Some(CONTEXT)),
         KeyBinding::new("u", CycleShaders, Some(CONTEXT)),
+        // bound last: at the same depth, later bindings win over the Player's own
+        KeyBinding::new("enter", SubSyncAlign, Some("Player && SubSync")),
+        KeyBinding::new("escape", ToggleSubSync, Some("Player && SubSync")),
+        KeyBinding::new("shift-,", SubSyncPrevious, Some("Player && SubSync")),
+        KeyBinding::new("shift-.", SubSyncNext, Some("Player && SubSync")),
     ]);
     if SUPPORTS_PIP {
         cx.bind_keys([KeyBinding::new("p", TogglePip, Some(CONTEXT))]);
@@ -392,7 +406,7 @@ impl PlayerView {
             let Some(url) = artwork_url else {
                 return;
             };
-            match api.image_bytes(&url).await {
+            match api.bytes(&url).await {
                 Ok(bytes) => {
                     this.update(cx, |this, _| {
                         if let Some(now_playing) = &this.now_playing {
