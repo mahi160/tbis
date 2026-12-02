@@ -8,6 +8,9 @@ on:
 permissions:
   contents: write
 
+# prepare tags the version and creates the release; each platform then attaches its own
+# download when its build finishes, so one failing platform doesn't hold back the others.
+
 concurrency:
   group: release
   cancel-in-progress: false
@@ -44,6 +47,16 @@ jobs:
             release.bundle
             notes.md
           if-no-files-found: error
+      - name: Push, tag and create the release
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git tag "v$VERSION"
+          git push origin HEAD:prod "v$VERSION"
+          gh release create "v$VERSION" --verify-tag \
+            --title "tbis $VERSION" \
+            --notes-file notes.md
 
   macos:
     needs: prepare
@@ -70,49 +83,14 @@ jobs:
         run: |
           ditto -c -k --keepParent target/tbis.app "tbis-$VERSION-macos-arm64.zip"
           sh scripts/gpl-sources.sh "tbis-$VERSION-sources.tar"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: macos-release
-          path: |
-            tbis-*-macos-arm64.zip
-            tbis-*-sources.tar
-          if-no-files-found: error
-
-  windows:
-    needs: prepare
-    uses: ./.github/workflows/windows.yml
-    with:
-      prepared: true
-
-  publish:
-    needs: [prepare, macos, windows]
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: ./.github/actions/setup
-        with:
-          prepared: true
-      - uses: actions/download-artifact@v4
-        with:
-          name: macos-release
-      - uses: actions/download-artifact@v4
-        with:
-          name: windows-release
-      - name: Push and release
+      - name: Attach to the release
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          git tag "v$VERSION"
-          git push origin HEAD:prod "v$VERSION"
-          gh release create "v$VERSION" \
+          gh release upload "v$VERSION" --repo "$GITHUB_REPOSITORY" \
             "tbis-$VERSION-macos-arm64.zip" \
-            "tbis-$VERSION-sources.tar" \
-            "tbis-$VERSION-windows-x86_64.zip" \
-            --title "tbis $VERSION" \
-            --notes-file prepared/notes.md
+            "tbis-$VERSION-sources.tar"
 
       # mahi160/homebrew-tbis: deploy key with write access to the tap only
       - name: Update Homebrew cask
@@ -141,3 +119,55 @@ jobs:
             "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -am "tbis $VERSION"
           git push origin main
+
+  windows:
+    needs: prepare
+    uses: ./.github/workflows/windows.yml
+    with:
+      prepared: true
+
+  windows-publish:
+    needs: [prepare, windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-release
+      - name: Attach to the release
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "v$VERSION" --repo "$GITHUB_REPOSITORY" \
+            "tbis-$VERSION-windows-x86_64.zip"
+
+  linux:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          prepared: true
+      - name: Install Flatpak tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder
+      - name: Install Freedesktop runtime and SDK
+        run: |
+          flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user --noninteractive -y flathub \
+            org.freedesktop.Platform/x86_64/26.08 \
+            org.freedesktop.Sdk/x86_64/26.08 \
+            org.freedesktop.Sdk.Extension.rust-stable/x86_64/26.08
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Flatpak
+        run: sh scripts/build-flatpak-candidate.sh HEAD "$RUNNER_TEMP/flatpak"
+      - name: Attach to the release
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bundle="$RUNNER_TEMP/tbis-$VERSION-linux-x86_64.flatpak"
+          cp "$RUNNER_TEMP/flatpak/tbis-linux-x86_64.flatpak" "$bundle"
+          gh release upload "v$VERSION" --repo "$GITHUB_REPOSITORY" "$bundle"

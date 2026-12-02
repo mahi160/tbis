@@ -82,8 +82,9 @@ fn sha256_digest<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<St
     Ok(digest.map(|d| d.strip_prefix("sha256:").map(str::to_owned).unwrap_or(d)))
 }
 
-/// Newest non-prerelease with downloads, from GitHub's newest-first release list.
-async fn latest_release(http: &Arc<dyn HttpClient>) -> Result<GithubRelease> {
+/// Newest non-prerelease with a download ending in `suffix`, from GitHub's newest-first
+/// release list.
+async fn latest_release(http: &Arc<dyn HttpClient>, suffix: &str) -> Result<GithubRelease> {
     let request = Request::get(format!("https://api.github.com/repos/{REPO}/releases"))
         .follow_redirects(RedirectPolicy::FollowAll)
         .timeout(Duration::from_secs(10))
@@ -101,23 +102,29 @@ async fn latest_release(http: &Arc<dyn HttpClient>) -> Result<GithubRelease> {
     response.body_mut().read_to_end(&mut body).await?;
     let releases: Vec<GithubRelease> =
         serde_json::from_slice(&body).context("error reading latest release")?;
-    newest_published(releases).context("no published release found")
+    newest_published(releases, suffix).context("no published release found")
 }
 
-fn newest_published(releases: Vec<GithubRelease>) -> Option<GithubRelease> {
-    releases
-        .into_iter()
-        .find(|release| !release.prerelease && !release.assets.is_empty())
+// Each platform uploads its download when its build finishes, so the newest release
+// may not have this platform's yet.
+fn newest_published(releases: Vec<GithubRelease>, suffix: &str) -> Option<GithubRelease> {
+    releases.into_iter().find(|release| {
+        !release.prerelease
+            && release
+                .assets
+                .iter()
+                .any(|asset| asset.name.ends_with(suffix))
+    })
 }
 
-/// Newest non-prerelease, if it is newer than this build.
+/// Newest release for this platform, if it is newer than this build.
 pub async fn check(http: Arc<dyn HttpClient>) -> Result<Option<Update>> {
-    let release = latest_release(&http).await?;
+    let suffix = installed().ok_or_else(unavailable)?.asset_suffix();
+    let release = latest_release(&http, suffix).await?;
     let version = release.tag_name.trim_start_matches('v').to_string();
     if !newer(&version, CURRENT) {
         return Ok(None);
     }
-    let suffix = installed().ok_or_else(unavailable)?.asset_suffix();
     let asset = select_asset(release.assets, suffix)?;
     let sha256 = parse_checksum(&asset.digest.context("release has no SHA-256 checksum")?)?;
     Ok(Some(Update {
@@ -222,12 +229,15 @@ mod tests {
     }
 
     #[test]
-    fn newest_published_release_skips_prereleases_and_empty_ones() {
+    fn newest_published_release_skips_prereleases_and_ones_without_this_platform() {
         // trimmed from GitHub's /releases response, newest first
         let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
         let releases: Vec<GithubRelease> = serde_json::from_value(serde_json::json!([
             {"tag_name": "v0.8.0-beta", "prerelease": true, "body": null, "assets": [
                 {"name": "a.zip", "browser_download_url": "u", "digest": null}]},
+            {"tag_name": "v0.7.2", "prerelease": false, "body": "wip", "assets": [
+                {"name": "tbis-0.7.2-windows-x86_64.zip", "browser_download_url": "u",
+                 "digest": null}]},
             {"tag_name": "v0.7.1", "prerelease": false, "body": "wip", "assets": []},
             {"tag_name": "v0.7.0", "prerelease": false, "body": "Notes", "draft": false,
              "assets": [{"name": "tbis-0.7.0-macos-arm64.zip",
@@ -235,11 +245,11 @@ mod tests {
                          "digest": format!("sha256:{digest}"), "size": 1}]},
         ]))
         .unwrap();
-        let release = newest_published(releases).unwrap();
+        let release = newest_published(releases, "-macos-arm64.zip").unwrap();
         assert_eq!(release.tag_name, "v0.7.0");
         assert_eq!(release.body.as_deref(), Some("Notes"));
         assert_eq!(release.assets[0].digest.as_deref(), Some(digest));
-        assert!(newest_published(Vec::new()).is_none());
+        assert!(newest_published(Vec::new(), "-macos-arm64.zip").is_none());
     }
 
     #[test]

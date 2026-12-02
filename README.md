@@ -29,6 +29,19 @@ You only need to do this once. The app bundles everything it needs, including mp
 1. Download `tbis-*-windows-x86_64.zip` from [Releases](https://github.com/mahi160/tbis/releases).
 2. Extract the whole zip into a folder you can write to, and run `tbis.exe`.
 
+### Linux (x86_64, Wayland)
+
+1. Download `tbis-*-linux-x86_64.flatpak` from [Releases](https://github.com/mahi160/tbis/releases).
+2. Install and run it:
+
+   ```sh
+   flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+   flatpak install --user ./tbis-*-linux-x86_64.flatpak
+   flatpak run io.github.mahi160.tbis
+   ```
+
+The Linux build is untested on real desktops and needs a native Wayland session; X11 is not supported yet. It doesn't update itself: install a newer Flatpak the same way. See [the Flatpak notes](docs/linux-flatpak-candidate.md).
+
 The `*-sources.tar` files contain the macOS build's GPL sources; Windows includes its source offer in `components/sources.txt`. You don't need these to run the app. Windows playback has been reported working; broader GPU and codec coverage remains unverified. When a video fails, the log is at `%APPDATA%\tbis\tbis.log`. See [Windows builds and releases](docs/windows-build.md) for installation details and status.
 
 ## Updates
@@ -141,11 +154,11 @@ cargo test --release --locked
 
 The Linux CI job uses the same Ubuntu version, native dependencies, and Rust toolchain. The setup installs the native compiler, CMake for AWS-LC, Fontconfig and XCB/XKB for GPUI, and libmpv for playback. Ubuntu's `libmpv-dev` also pulls in the Wayland and EGL development packages. The current Cargo build does not use `vendor/libtailscale`, so submodule initialization and Go are not required.
 
-This is a build and test check, not verification of playback on a Linux desktop. See the [unpublished Flatpak candidate instructions](docs/linux-flatpak-candidate.md) for native Wayland testing.
+This is a build and test check, not verification of playback on a Linux desktop. See the [Flatpak instructions](docs/linux-flatpak-candidate.md) for native Wayland testing.
 
 ## Releases
 
-Pushing to the `prod` branch (or deliberately dispatching Release on `prod`) builds both platforms and publishes one release only after both application bundles and the macOS GPL source archive succeed through GitHub Actions (`.github/workflows/release.yml`). The macOS and Windows builds use the same prepared version and Git revision. The version is bumped from the commit messages since the last release:
+Pushing to the `prod` branch (or deliberately dispatching Release on `prod`) runs `.github/workflows/release.yml`. It first tags the next version and creates the GitHub release, then builds macOS, Windows and Linux in parallel from that same revision. Each platform attaches its download (macOS also its GPL source archive) as soon as its own build succeeds, so a failing platform doesn't hold back the others; rerun its job to attach it later. The updater skips any release that doesn't have its platform's download yet. The version is bumped from the commit messages since the last release:
 
 - a breaking change (`feat!:` or `BREAKING CHANGE`) bumps the major version
 - any `feat:` commit bumps the minor version

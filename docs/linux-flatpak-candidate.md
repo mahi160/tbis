@@ -1,6 +1,6 @@
 # Unpublished Linux Flatpak candidate
 
-This is a Wayland test candidate, not a Linux release. X11 video attachment is not implemented, so the manifest does not grant X11 access. The candidate has not been built or tested on Linux. The existing release workflows do not publish it.
+This is a Wayland build that has not been tested on a Linux desktop. X11 video attachment is not implemented, so the manifest does not grant X11 access. `release.yml` builds it from each prepared release revision and attaches it to the release as `tbis-<version>-linux-x86_64.flatpak`, by the maintainer's decision to publish it before the testing below is done.
 
 ## Build or download
 
