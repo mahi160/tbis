@@ -1,13 +1,13 @@
 use std::sync::Arc;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use futures::channel::mpsc::UnboundedSender;
 use gpui_kit::http_client::{AsyncBody, HttpClient, Method, Request, Response};
 use serde::{Deserialize, de::DeserializeOwned};
 
 use super::types::{
-    ExternalSubtitle, Item, Kind, Library, MediaStream, PlaybackItem, Report, Segment, SegmentKind,
-    Session, Sort, Stream, seconds_to_ticks, ticks_to_seconds,
+    ExternalSubtitle, Item, Kind, Library, MediaStream, OriginalCheck, PlaybackItem, Report,
+    Segment, SegmentKind, Session, Sort, Stream, StreamChoice, seconds_to_ticks, ticks_to_seconds,
 };
 use super::{HttpStatus, SessionExpired, auth_header, read_json, send};
 
@@ -26,6 +26,21 @@ struct PlaybackInfoResult {
     #[serde(default)]
     media_sources: Vec<NegotiatedSource>,
     play_session_id: Option<String>,
+    /// Set when the server refuses: `NotAllowed`, `NoCompatibleStream`, ...
+    error_code: Option<String>,
+}
+
+impl PlaybackInfoResult {
+    /// The offer for source `id` only, never another version; `Err` is the server's
+    /// refusal, worded for the Player's error panel.
+    fn offer(self, id: &str) -> std::result::Result<(NegotiatedSource, Option<String>), String> {
+        if let Some(code) = self.error_code {
+            return Err(format!("The server refused playback ({code})"));
+        }
+        let source = self.media_sources.into_iter().find(|s| s.id == id);
+        let source = source.ok_or("The server did not offer this version of the item")?;
+        Ok((source, self.play_session_id))
+    }
 }
 
 #[derive(Deserialize)]
@@ -42,7 +57,8 @@ struct NegotiatedSource {
 /// What mpv can play, for PlaybackInfo negotiation (ported from Photon's profile):
 /// anything direct, every HDR range (else the server tonemaps needlessly), subtitles
 /// kept as-is, and h264/aac HLS as the transcode target.
-fn device_profile(max_bitrate: u64) -> serde_json::Value {
+fn device_profile(max_bitrate: Option<u64>) -> serde_json::Value {
+    let mut profile = original_profile(max_bitrate);
     let ranges = "SDR|HDR10|HDR10Plus|HLG|DOVI|DOVIWithHDR10|DOVIWithHLG|DOVIWithSDR|DOVIWithEL|DOVIWithHDR10Plus|DOVIWithELHDR10Plus";
     let codecs = [
         "h264",
@@ -54,19 +70,29 @@ fn device_profile(max_bitrate: u64) -> serde_json::Value {
         "mpeg4",
         "vc1",
     ];
+    profile["CodecProfiles"] = codecs
+        .map(|codec| {
+            serde_json::json!({
+                "Type": "Video",
+                "Codec": codec,
+                "Conditions": [{
+                    "Condition": "EqualsAny",
+                    "Property": "VideoRangeType",
+                    "Value": ranges,
+                    "IsRequired": false,
+                }],
+            })
+        })
+        .into();
+    profile
+}
+
+/// Original's profile: every file direct, so only the server's limits and policy can
+/// refuse it.
+fn original_profile(max_bitrate: Option<u64>) -> serde_json::Value {
     serde_json::json!({
         "Name": "tbis",
         "MaxStreamingBitrate": max_bitrate,
-        "CodecProfiles": codecs.map(|codec| serde_json::json!({
-            "Type": "Video",
-            "Codec": codec,
-            "Conditions": [{
-                "Condition": "EqualsAny",
-                "Property": "VideoRangeType",
-                "Value": ranges,
-                "IsRequired": false,
-            }],
-        })),
         "DirectPlayProfiles": [{ "Type": "Video" }, { "Type": "Audio" }],
         "TranscodingProfiles": [{
             "Container": "mp4",
@@ -234,24 +260,81 @@ impl Api {
         auth_header(&self.device_id, Some(&self.session.token))
     }
 
-    /// Play details plus how to stream them: direct play unless `max_mbps` caps the
-    /// bitrate, in which case the server decides (and may hand back a transcode).
-    pub async fn playback_item(
-        &self,
-        item_id: &str,
-        max_mbps: Option<u32>,
-    ) -> Result<PlaybackItem> {
+    /// Play details plus how to stream them: the original file for `Original`, else
+    /// whatever the server decides (possibly a transcode).
+    pub async fn playback_item(&self, item_id: &str, choice: StreamChoice) -> Result<PlaybackItem> {
         let mut item: PlaybackItem = self
             .get(&format!(
                 "/Items/{item_id}?userId={}&Fields=Chapters,Trickplay",
                 self.session.user_id
             ))
             .await?;
-        item.stream = match max_mbps {
-            None => self.direct_stream(&item),
-            Some(mbps) => self.negotiate_stream(&item, mbps).await?,
+        if item.source().is_none() {
+            bail!("This item has no playable file");
+        }
+        // Jellyfin's chapters describe the item's own file, not another version
+        if !item.is_own_file() {
+            item.chapters.clear();
+        }
+        item.stream = match choice {
+            StreamChoice::Original => self.direct_stream(&item),
+            StreamChoice::ServerLimits => self.negotiate_stream(&item, None).await?,
+            StreamChoice::MaxMbps(mbps) => {
+                let bitrate = u64::from(mbps) * 1_000_000;
+                self.negotiate_stream(&item, Some(bitrate)).await?
+            }
         };
         Ok(item)
+    }
+
+    /// Asks the server whether this user may play `item`'s original file the way
+    /// Original does, under the server's own limits. Run beside the static stream, so
+    /// it never delays the start. `Err`: the server could not be asked.
+    pub async fn check_original(&self, item: &PlaybackItem) -> Result<OriginalCheck> {
+        let mut body = self.playback_info_body(item, None, original_profile(None));
+        // mpv shows every subtitle itself: none may turn into a server burn-in
+        body["SubtitleStreamIndex"] = (-1).into();
+        let info = match self.playback_info(item, body).await {
+            Err(err) if matches!(err.downcast_ref(), Some(HttpStatus(403))) => {
+                return Ok(OriginalCheck::Refused("The server denied access".into()));
+            }
+            info => info?,
+        };
+        Ok(match info.offer(item.media_source_id()) {
+            Err(reason) => OriginalCheck::Refused(reason),
+            Ok((source, _)) if source.supports_direct_play => OriginalCheck::Allowed,
+            Ok((source, _)) if source.transcoding_url.is_some() => OriginalCheck::NeedsServerRoute,
+            Ok(_) => OriginalCheck::Refused("The server offered no way to play this item".into()),
+        })
+    }
+
+    fn playback_info_body(
+        &self,
+        item: &PlaybackItem,
+        max_bitrate: Option<u64>,
+        profile: serde_json::Value,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "UserId": self.session.user_id,
+            "MaxStreamingBitrate": max_bitrate,
+            "DeviceProfile": profile,
+            // 0, not the resume point: keeps the transcode on the file's own timeline,
+            // so mpv's resume seek, progress reports, and sidecar subtitles line up
+            "StartTimeTicks": 0,
+            "IsPlayback": true,
+            "AutoOpenLiveStream": false,
+            "MediaSourceId": item.media_source_id(),
+        })
+    }
+
+    async fn playback_info(
+        &self,
+        item: &PlaybackItem,
+        body: serde_json::Value,
+    ) -> Result<PlaybackInfoResult> {
+        let path = format!("/Items/{}/PlaybackInfo", item.id);
+        let request = self.json_request(Method::POST, &path, body)?;
+        read_json(self.send(request).await?).await
     }
 
     fn direct_stream(&self, item: &PlaybackItem) -> Stream {
@@ -266,43 +349,25 @@ impl Api {
         }
     }
 
-    /// Asks the server (PlaybackInfo) how to play `item` under `mbps`: direct when
-    /// the source fits, else its HLS transcode.
-    async fn negotiate_stream(&self, item: &PlaybackItem, mbps: u32) -> Result<Stream> {
-        let bitrate = u64::from(mbps) * 1_000_000;
-        let body = serde_json::json!({
-            "UserId": self.session.user_id,
-            "MaxStreamingBitrate": bitrate,
-            "DeviceProfile": device_profile(bitrate),
-            // 0, not the resume point: keeps the transcode on the file's own timeline,
-            // so mpv's resume seek, progress reports, and sidecar subtitles line up
-            "StartTimeTicks": 0,
-            "IsPlayback": true,
-            "AutoOpenLiveStream": false,
-            "MediaSourceId": item.media_source_id(),
-        });
-        let request = self.json_request(
-            Method::POST,
-            &format!("/Items/{}/PlaybackInfo", item.id),
-            body,
-        )?;
-        let info: PlaybackInfoResult = read_json(self.send(request).await?).await?;
-        let source = info
-            .media_sources
-            .iter()
-            .find(|s| s.id == item.media_source_id())
-            .or(info.media_sources.first())
-            .ok_or_else(|| anyhow!("Server offered no way to play this item"))?;
+    /// Asks the server (PlaybackInfo) how to play `item` under `max_bitrate` (`None`:
+    /// only its own limits): direct when the source fits, else its HLS transcode.
+    async fn negotiate_stream(
+        &self,
+        item: &PlaybackItem,
+        max_bitrate: Option<u64>,
+    ) -> Result<Stream> {
+        let body = self.playback_info_body(item, max_bitrate, device_profile(max_bitrate));
+        let info = self.playback_info(item, body).await?;
+        let (source, session) = info.offer(item.media_source_id()).map_err(|e| anyhow!(e))?;
         if source.supports_direct_play || source.supports_direct_stream {
             return Ok(self.direct_stream(item));
         }
-        let url = source
-            .transcoding_url
-            .as_ref()
-            .ok_or_else(|| anyhow!("Server can't stream this item under the bitrate cap"))?;
+        let Some(url) = source.transcoding_url else {
+            bail!("Server can't stream this item under the bitrate cap");
+        };
         Ok(Stream {
             url: format!("{}{url}", self.server),
-            transcode: Some(info.play_session_id.unwrap_or_default()),
+            transcode: Some(session.unwrap_or_default()),
         })
     }
 
@@ -346,11 +411,7 @@ impl Api {
     /// Sidecar text subtitles mpv can't see in the stream mpv opens (not muxed into
     /// the container), each needing its own `sub-add` once that file is loaded.
     pub fn external_subtitles(&self, item: &PlaybackItem) -> Vec<ExternalSubtitle> {
-        let Some(source) = item
-            .media_sources
-            .iter()
-            .find(|m| m.id == item.media_source_id())
-        else {
+        let Some(source) = item.source() else {
             return Vec::new();
         };
         source
@@ -399,10 +460,7 @@ impl Api {
         if item.stream.transcode.is_some() {
             return None;
         }
-        let source = item
-            .media_sources
-            .iter()
-            .find(|m| m.id == item.media_source_id())?;
+        let source = item.source()?;
         let index = embedded_text_subtitle(&source.media_streams, ff_index?, lang)?;
         Some(self.subtitle_srt_url(item, index))
     }
@@ -649,8 +707,8 @@ mod tests {
     use crate::jellyfin::tests::fake_server;
     use crate::jellyfin::types::MediaStream;
     use crate::jellyfin::{
-        Item, Kind, Library, Person, PlaybackItem, Segment, SegmentKind, Session, SessionExpired,
-        Sort, TrickplayInfo,
+        Item, Kind, Library, OriginalCheck, Person, PlaybackItem, Segment, SegmentKind, Session,
+        SessionExpired, Sort, StreamChoice, TrickplayInfo,
     };
     use gpui_kit::http_client::Method;
     use std::sync::Arc;
@@ -727,49 +785,220 @@ mod tests {
         );
     }
 
-    #[test]
-    fn stopped_transcodes_are_deleted_even_when_the_report_fails() {
+    /// A server answering each request with the next of `responses` (status, JSON
+    /// body), and the requests it got (first line, then body).
+    fn scripted_api(
+        responses: Vec<(u16, serde_json::Value)>,
+    ) -> (Api, std::sync::mpsc::Receiver<(String, String)>) {
         use std::io::{Read as _, Write as _};
         use std::net::TcpListener;
         use std::time::Duration;
 
-        for (reported, stopped) in [(500, 204), (204, 500), (204, 204)] {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let server = format!("http://{}", listener.local_addr().unwrap());
-            let (requests_tx, requests_rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                for status in [reported, stopped] {
-                    let (mut stream, _) = listener.accept().unwrap();
-                    stream
-                        .set_read_timeout(Some(Duration::from_secs(5)))
-                        .unwrap();
-                    let mut buf = [0; 4096];
-                    let n = stream.read(&mut buf).unwrap();
-                    let request = String::from_utf8_lossy(&buf[..n]);
-                    requests_tx
-                        .send(request.lines().next().unwrap().to_string())
-                        .unwrap();
-                    write!(
-                        stream,
-                        "HTTP/1.1 {status} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    )
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let (requests_tx, requests_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
                     .unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0; 65536];
+                // headers, then as much body as Content-Length announces
+                let (head, body_len) = loop {
+                    let n = stream.read(&mut buf).unwrap();
+                    request.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&request).to_string();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let len = text[..end]
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap_or(0);
+                        break (end + 4, len);
+                    }
+                };
+                while request.len() < head + body_len {
+                    let n = stream.read(&mut buf).unwrap();
+                    request.extend_from_slice(&buf[..n]);
                 }
-            });
-            let (tx, _rx) = futures::channel::mpsc::unbounded();
-            let session = Session {
-                server: server.clone(),
-                user_id: "user".into(),
-                user_name: "test".into(),
-                token: "test-token".into(),
-            };
-            let api = Api::new(
-                Arc::new(reqwest_client::ReqwestClient::new()),
-                session,
-                server,
-                "device".into(),
-                tx,
+                let text = String::from_utf8_lossy(&request);
+                let line = text.lines().next().unwrap().to_string();
+                requests_tx.send((line, text[head..].to_string())).unwrap();
+                let body = if body.is_null() {
+                    String::new()
+                } else {
+                    body.to_string()
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let (tx, _rx) = futures::channel::mpsc::unbounded();
+        let session = Session {
+            server: server.clone(),
+            user_id: "user".into(),
+            user_name: "test".into(),
+            token: "test-token".into(),
+        };
+        let api = Api::new(
+            Arc::new(reqwest_client::ReqwestClient::new()),
+            session,
+            server,
+            "device".into(),
+            tx,
+        );
+        (api, requests_rx)
+    }
+
+    fn next_request(requests: &std::sync::mpsc::Receiver<(String, String)>) -> (String, String) {
+        requests
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+    }
+
+    /// `/Items` answer for item `i` with these source ids and one chapter.
+    fn item_json(sources: &[&str]) -> serde_json::Value {
+        let sources: Vec<_> = sources
+            .iter()
+            .map(|id| serde_json::json!({"Id": id, "MediaStreams": [{"Type": "Subtitle", "Index": 3, "IsExternal": true}]}))
+            .collect();
+        serde_json::json!({
+            "Id": "i",
+            "MediaSources": sources,
+            "Chapters": [{"Name": "Start", "StartPositionTicks": 0}],
+        })
+    }
+
+    #[test]
+    fn original_streams_the_items_own_file_with_no_playback_info() {
+        // the server lists another version first; the item's own file still plays
+        let (api, requests) = scripted_api(vec![(200, item_json(&["other", "i"]))]);
+        let item =
+            futures::executor::block_on(api.playback_item("i", StreamChoice::Original)).unwrap();
+        assert!(next_request(&requests).0.starts_with("GET /Items/i?"));
+        assert!(requests.try_recv().is_err(), "one request: no PlaybackInfo");
+        assert!(
+            item.stream
+                .url
+                .ends_with("/Videos/i/stream?static=true&mediaSourceId=i")
+        );
+        assert_eq!(item.stream.transcode, None);
+        assert_eq!(item.chapters.len(), 1);
+        assert!(
+            api.external_subtitles(&item)[0]
+                .url
+                .contains("/Videos/i/i/Subtitles/3/")
+        );
+    }
+
+    #[test]
+    fn another_version_plays_without_the_items_chapters_and_no_version_does_not_play() {
+        let (api, _requests) = scripted_api(vec![(200, item_json(&["v2"])), (200, item_json(&[]))]);
+        let item =
+            futures::executor::block_on(api.playback_item("i", StreamChoice::Original)).unwrap();
+        assert_eq!(item.media_source_id(), "v2");
+        assert!(item.stream.url.ends_with("mediaSourceId=v2"));
+        assert!(
+            item.chapters.is_empty(),
+            "chapters belong to the item's own file"
+        );
+
+        let none = futures::executor::block_on(api.playback_item("i", StreamChoice::Original));
+        assert!(none.is_err());
+    }
+
+    #[test]
+    fn a_cap_plays_only_what_the_server_offers_for_the_chosen_version() {
+        let offer = |id: &str| serde_json::json!({"MediaSources": [{"Id": id, "TranscodingUrl": "/videos/x/master.m3u8"}], "PlaySessionId": "ps"});
+        let (api, requests) = scripted_api(vec![
+            (200, item_json(&["i"])),
+            (200, offer("other")),
+            (200, item_json(&["i"])),
+            (200, offer("i")),
+        ]);
+        let cap = StreamChoice::MaxMbps(8);
+        assert!(futures::executor::block_on(api.playback_item("i", cap)).is_err());
+        next_request(&requests);
+        let (line, body) = next_request(&requests);
+        assert_eq!(line, "POST /Items/i/PlaybackInfo HTTP/1.1");
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["MediaSourceId"], "i");
+        assert_eq!(body["MaxStreamingBitrate"], 8_000_000);
+
+        let item = futures::executor::block_on(api.playback_item("i", cap)).unwrap();
+        assert!(item.stream.url.ends_with("/videos/x/master.m3u8"));
+        assert_eq!(item.stream.transcode.as_deref(), Some("ps"));
+    }
+
+    #[test]
+    fn original_check_reports_the_servers_verdict_on_the_chosen_version() {
+        let offer = |source: serde_json::Value| serde_json::json!({"MediaSources": [source]});
+        let cases = [
+            (
+                200,
+                offer(serde_json::json!({"Id": "i", "SupportsDirectPlay": true})),
+                OriginalCheck::Allowed,
+            ),
+            (
+                200,
+                offer(serde_json::json!({"Id": "i", "TranscodingUrl": "/t.m3u8"})),
+                OriginalCheck::NeedsServerRoute,
+            ),
+            (
+                200,
+                offer(serde_json::json!({"Id": "other", "SupportsDirectPlay": true})),
+                OriginalCheck::Refused("The server did not offer this version of the item".into()),
+            ),
+            (
+                200,
+                serde_json::json!({"MediaSources": [], "ErrorCode": "NotAllowed"}),
+                OriginalCheck::Refused("The server refused playback (NotAllowed)".into()),
+            ),
+            (
+                403,
+                serde_json::Value::Null,
+                OriginalCheck::Refused("The server denied access".into()),
+            ),
+            (
+                200,
+                offer(serde_json::json!({"Id": "i"})),
+                OriginalCheck::Refused("The server offered no way to play this item".into()),
+            ),
+        ];
+        let item: PlaybackItem = serde_json::from_value(item_json(&["other", "i"])).unwrap();
+        let (api, requests) = scripted_api(cases.iter().map(|(s, b, _)| (*s, b.clone())).collect());
+        for (_, _, expected) in cases {
+            let check = futures::executor::block_on(api.check_original(&item)).unwrap();
+            assert_eq!(check, expected);
+            let (line, body) = next_request(&requests);
+            assert_eq!(line, "POST /Items/i/PlaybackInfo HTTP/1.1");
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["MediaSourceId"], "i");
+            assert_eq!(body["MaxStreamingBitrate"], serde_json::Value::Null);
+            // only limits and policy may refuse: no codec or HDR conditions
+            assert_eq!(
+                body["DeviceProfile"]["CodecProfiles"],
+                serde_json::Value::Null
             );
+        }
+    }
+
+    #[test]
+    fn stopped_transcodes_are_deleted_even_when_the_report_fails() {
+        for (reported, stopped) in [(500, 204), (204, 500), (204, 204)] {
+            let (api, requests) = scripted_api(vec![
+                (reported, serde_json::Value::Null),
+                (stopped, serde_json::Value::Null),
+            ]);
             let mut item: PlaybackItem =
                 serde_json::from_value(serde_json::json!({"Id": "item"})).unwrap();
             item.stream.transcode = Some("transcode-session".into());
@@ -782,11 +1011,11 @@ mod tests {
             ));
             assert_eq!(result.is_ok(), reported == 204 && stopped == 204);
             assert_eq!(
-                requests_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                next_request(&requests).0,
                 "POST /Sessions/Playing/Stopped HTTP/1.1"
             );
             assert_eq!(
-                requests_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                next_request(&requests).0,
                 "DELETE /Videos/ActiveEncodings?deviceId=device&playSessionId=transcode-session HTTP/1.1"
             );
             if reported == 500 {

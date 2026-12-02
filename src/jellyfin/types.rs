@@ -322,6 +322,28 @@ pub struct PlaybackItem {
     pub stream: Stream,
 }
 
+/// How `Api::playback_item` picks the stream.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StreamChoice {
+    /// The original file, statically, with no PlaybackInfo before it starts.
+    Original,
+    /// The server's route under only its own limits (remote bitrate limit, forced
+    /// transcoding): what Original becomes once the server refused the static file.
+    ServerLimits,
+    /// The server's route under the user's cap.
+    MaxMbps(u32),
+}
+
+/// What the server says about Original's static file for this user and connection.
+#[derive(Debug, PartialEq)]
+pub enum OriginalCheck {
+    Allowed,
+    /// Its own limits or policy want another route; the server can provide one.
+    NeedsServerRoute,
+    /// No route at all, with the server's reason.
+    Refused(String),
+}
+
 /// URL mpv plays, and whether it is a server transcode.
 #[derive(Clone, Debug, Default)]
 pub struct Stream {
@@ -429,8 +451,22 @@ pub struct ExternalSubtitle {
 }
 
 impl PlaybackItem {
+    /// The version that plays: the item's own file, else the server's first. `None`
+    /// fails `Api::playback_item`: given an unknown source, the server's stream
+    /// endpoint falls back to its first version.
+    pub(super) fn source(&self) -> Option<&MediaSource> {
+        let own = self.media_sources.iter().find(|m| m.id == self.id);
+        own.or(self.media_sources.first())
+    }
+
+    /// Whether `source` is the item's own file, which its chapters and media segments describe.
+    pub fn is_own_file(&self) -> bool {
+        self.media_source_id() == self.id
+    }
+
+    /// Id of `source`; empty only for an item `Api::playback_item` refused.
     pub fn media_source_id(&self) -> &str {
-        self.media_sources.first().map_or(&self.id, |m| &m.id)
+        self.source().map_or("", |m| &m.id)
     }
 
     pub fn resume_seconds(&self) -> f64 {

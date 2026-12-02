@@ -24,7 +24,7 @@ pub use crate::components::subtitle_sync::{
 };
 use crate::components::video::InfoGroup;
 use crate::config::{Config, LanguagePref, TrackPrefs};
-use crate::jellyfin::{Api, Item, PlaybackItem, Report};
+use crate::jellyfin::{Api, Item, PlaybackItem, Report, StreamChoice};
 use crate::mpv::{BenchAction, Mpv, VideoSize};
 use crate::now_playing::{NowPlaying, RemoteCommand};
 use crate::platform::cursor::hide as hide_cursor;
@@ -365,18 +365,28 @@ impl PlayerView {
         self.playback.start_at = start_at;
         let api = self.api.clone();
         let artwork_url = self.playback.artwork_url.clone();
-        let max_mbps = self.max_bitrate_mbps;
+        let choice = match (self.max_bitrate_mbps, self.playback.server_route) {
+            (Some(mbps), _) => StreamChoice::MaxMbps(mbps),
+            (None, true) => StreamChoice::ServerLimits,
+            (None, false) => StreamChoice::Original,
+        };
         self.playback._load = cx.spawn(async move |this, cx| {
-            let result = api.playback_item(&item_id, max_mbps).await;
-            let loaded = result.is_ok();
-            let series_id = result.as_ref().ok().and_then(|i| i.series_id.clone());
-            if this
-                .update(cx, |this, cx| this.start(result, start_at, cx))
-                .is_err()
-                || !loaded
-            {
+            let result = api.playback_item(&item_id, choice).await;
+            let Ok(item) = &result else {
+                this.update(cx, |this, cx| this.start(result, start_at, cx))
+                    .ok();
                 return;
-            }
+            };
+            let series_id = item.series_id.clone();
+            let own_file = item.is_own_file();
+            let Ok(()) = this.update(cx, |this, cx| {
+                this.start(result, start_at, cx);
+                if choice == StreamChoice::Original {
+                    this.check_original(cx);
+                }
+            }) else {
+                return;
+            };
             // Skip and Autoplay metadata must not wait for artwork.
             let episodes = async {
                 match &series_id {
@@ -384,7 +394,14 @@ impl PlayerView {
                     None => None,
                 }
             };
-            let (segments, episodes) = futures::join!(api.segments(&item_id), episodes);
+            let segments = async {
+                if own_file {
+                    api.segments(&item_id).await
+                } else {
+                    Ok(Vec::new())
+                }
+            };
+            let (segments, episodes) = futures::join!(segments, episodes);
             let Ok(()) = this.update(cx, |this, cx| {
                 match segments {
                     Ok(segments) => this.playback.segments = segments,
@@ -444,6 +461,23 @@ impl PlayerView {
         }
         self.playback.item = result.ok().map(std::sync::Arc::new);
         cx.notify();
+    }
+
+    /// Asks the server about Original's static file while it already streams.
+    fn check_original(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self.playback.item.clone() else {
+            return;
+        };
+        // the static load failed: nothing streams to check
+        if self.playback.load.is_none() {
+            return;
+        }
+        let api = self.api.clone();
+        self.playback._check = cx.spawn(async move |this, cx| {
+            let check = api.check_original(&item).await;
+            this.update(cx, |this, cx| this.original_checked(check, cx))
+                .ok();
+        });
     }
 
     /// Best-effort final report for `cx.on_app_quit`: cmd-Q skips `close`/`end_current`,

@@ -7,7 +7,7 @@ use futures::channel::mpsc::{self, UnboundedSender};
 use gpui_kit::*;
 
 use crate::config::AutoSkip;
-use crate::jellyfin::{Api, Item, Kind, PlaybackItem, Report, Segment, SegmentKind};
+use crate::jellyfin::{Api, Item, Kind, OriginalCheck, PlaybackItem, Report, Segment, SegmentKind};
 use crate::mpv::{BenchAction, FileEvent, MpvEvent, PlayerEvent, Track, TrackKind};
 
 use super::PlayerView;
@@ -135,7 +135,12 @@ pub(super) struct Playback {
     /// Session id sent with every report for this item; also used for the
     /// best-effort report fired from `on_app_quit`.
     pub(super) play_session_id: String,
+    /// The server refused Original's static file for this item: Original takes the
+    /// server's route instead. Kept across reloads of the same item.
+    pub(super) server_route: bool,
     pub(super) _load: Task<()>,
+    /// Original's PlaybackInfo check, run beside the static stream.
+    pub(super) _check: Task<()>,
 }
 
 impl Playback {
@@ -172,7 +177,9 @@ impl Playback {
             artwork: None,
             reports,
             play_session_id,
+            server_route: false,
             _load: Task::ready(()),
+            _check: Task::ready(()),
         }
     }
 }
@@ -476,9 +483,39 @@ impl PlayerView {
             mpv.bench_action(BenchAction::Reload, std::time::Instant::now());
             logged("stop", mpv.stop());
         }
+        let server_route = self.playback.server_route;
         self.playback = Playback::new(&item, &self.api, cx);
+        self.playback.server_route = server_route;
         self.load(item.id, at, cx);
         cx.notify();
+    }
+
+    /// Acts on the server's verdict on Original's static file: carry on, move to the
+    /// server's route, or stop with its reason. Never plays around a refusal.
+    pub(super) fn original_checked(
+        &mut self,
+        check: anyhow::Result<OriginalCheck>,
+        cx: &mut Context<Self>,
+    ) {
+        match check {
+            Ok(OriginalCheck::Allowed) => {}
+            Ok(OriginalCheck::NeedsServerRoute) => {
+                crate::log::write("original: the server requires its own route");
+                self.playback.server_route = true;
+                self.reload_current(cx);
+            }
+            Ok(OriginalCheck::Refused(reason)) => {
+                self.end_current();
+                if let Some(mpv) = &self.mpv {
+                    logged("stop", mpv.stop());
+                }
+                self.playback.load = None;
+                self.fail(STOPPED, reason);
+                cx.notify();
+            }
+            // the static stream itself is authorized; it fails on its own if the server is gone
+            Err(err) => crate::log::write(&format!("original check failed: {err}")),
+        }
     }
 
     /// Reports stop, and played when finished, for the current item.
