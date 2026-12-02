@@ -1,5 +1,6 @@
 //! mpv's event thread: forwards property changes, file events and log lines to the UI.
 
+use super::bench::FileBench;
 use super::{FileEvent, Handle, MpvEvent, PlayerEvent, Track, TrackKind, get_string, node};
 
 use std::ffi::CStr;
@@ -65,6 +66,7 @@ pub(super) fn event_thread(
     stop: Arc<AtomicBool>,
     tx: UnboundedSender<MpvEvent>,
     secrets: Vec<String>,
+    mut bench: Option<FileBench>,
 ) {
     let send = |event| {
         let _ = tx.unbounded_send(event);
@@ -91,6 +93,9 @@ pub(super) fn event_thread(
                 time.reset();
                 let start = unsafe { &*(event.data as *const mpv_event_start_file) };
                 load = Some(start.playlist_entry_id);
+                if let Some(bench) = &mut bench {
+                    bench.start_file(mpv);
+                }
                 if let Some(paused) = get_string(mpv, "pause") {
                     send_file(load, FileEvent::Pause(paused == "yes"));
                 }
@@ -125,7 +130,28 @@ pub(super) fn event_thread(
                     b"duration" => send_file(load, FileEvent::Duration(double())),
                     b"pause" => send_file(load, FileEvent::Pause(flag())),
                     b"core-idle" => send_file(load, FileEvent::CoreIdle(flag())),
-                    _ => {}
+                    _ => {
+                        // observed only while benchmarking
+                        if let Some(bench) = &mut bench {
+                            let int = || unsafe { *(prop.data as *const i64) };
+                            match name {
+                                b"paused-for-cache" => bench.buffering(flag()),
+                                b"frame-drop-count" => bench.vo_dropped(int()),
+                                b"decoder-frame-drop-count" => bench.decoder_dropped(int()),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            mpv_event_id_MPV_EVENT_SEEK => {
+                if let Some(bench) = &mut bench {
+                    bench.seek();
+                }
+            }
+            mpv_event_id_MPV_EVENT_PLAYBACK_RESTART => {
+                if let Some(bench) = &mut bench {
+                    bench.restart(mpv);
                 }
             }
             mpv_event_id_MPV_EVENT_COMMAND_REPLY => {
@@ -156,6 +182,9 @@ pub(super) fn event_thread(
                     event: FileEvent::EndFile(result),
                 });
                 if load == Some(end.playlist_entry_id) {
+                    if let Some(bench) = &mut bench {
+                        bench.end_file();
+                    }
                     time.reset();
                     load = None;
                 }

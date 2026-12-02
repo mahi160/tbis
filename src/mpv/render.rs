@@ -1,7 +1,8 @@
 //! mpv's render thread: drives the render loop and, with `TBIS_FRAME_STATS=1`, logs
 //! frame pacing and render pass timings.
 
-use super::{Extent, Handle, MpvEvent, PlayerEvent, get_string, node, skip_frame};
+use super::bench::Bench;
+use super::{Extent, Handle, MpvEvent, PlayerEvent, VideoSize, get_string, node, skip_frame};
 use crate::platform::video;
 
 use std::ffi::c_void;
@@ -254,12 +255,13 @@ unsafe extern "C" fn on_render_update(ctx: *mut c_void) {
 pub(super) fn render_thread(
     mpv: Handle,
     mut renderer: video::Renderer,
-    size: Arc<Mutex<Extent>>,
-    waker: Arc<Waker>,
+    video: VideoSize,
     stop: Arc<AtomicBool>,
     ready: mpsc::Sender<Result<(), String>>,
     events: UnboundedSender<MpvEvent>,
+    bench: Option<Arc<Bench>>,
 ) {
+    let VideoSize { size, waker } = video;
     let ctx = match renderer.init(mpv) {
         Ok(ctx) => ctx,
         Err(err) => {
@@ -319,6 +321,9 @@ pub(super) fn render_thread(
         if drawn {
             drawn_size = extent;
             unsafe { mpv_render_context_report_swap(ctx) };
+            if new_frame && let Some(bench) = &bench {
+                bench.presented(Instant::now());
+            }
             if let (Some(stats), Some(start)) = (&mut stats, start) {
                 stats.frame(start, &phases);
             }

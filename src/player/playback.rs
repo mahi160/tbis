@@ -8,7 +8,7 @@ use gpui_kit::*;
 
 use crate::config::AutoSkip;
 use crate::jellyfin::{Api, Item, Kind, PlaybackItem, Report, Segment, SegmentKind};
-use crate::mpv::{FileEvent, MpvEvent, PlayerEvent, Track, TrackKind};
+use crate::mpv::{BenchAction, FileEvent, MpvEvent, PlayerEvent, Track, TrackKind};
 
 use super::PlayerView;
 use super::controls::StaticInfo;
@@ -430,6 +430,7 @@ impl PlayerView {
         }
         self.end_current();
         if let Some(mpv) = &self.mpv {
+            mpv.bench_action(BenchAction::Episode, std::time::Instant::now());
             // stop old file during fetch; pause would carry over
             logged("stop", mpv.stop());
             logged("set_pause", mpv.set_pause(false));
@@ -472,6 +473,7 @@ impl PlayerView {
         // Stopped also ends the server's transcode for the old stream
         self.end_current();
         if let Some(mpv) = &self.mpv {
+            mpv.bench_action(BenchAction::Reload, std::time::Instant::now());
             logged("stop", mpv.stop());
         }
         self.playback = Playback::new(&item, &self.api, cx);

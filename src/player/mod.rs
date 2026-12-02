@@ -25,7 +25,7 @@ pub use crate::components::subtitle_sync::{
 use crate::components::video::InfoGroup;
 use crate::config::{Config, LanguagePref, TrackPrefs};
 use crate::jellyfin::{Api, Item, PlaybackItem, Report};
-use crate::mpv::{Mpv, VideoSize};
+use crate::mpv::{BenchAction, Mpv, VideoSize};
 use crate::now_playing::{NowPlaying, RemoteCommand};
 use crate::platform::cursor::hide as hide_cursor;
 use crate::platform::power::Awake;
@@ -200,6 +200,7 @@ impl PlayerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let pressed = std::time::Instant::now();
         let (volume, muted) = (config.volume, config.muted);
         let seek = cx.new(|_| SliderState::new().min(0.).max(1.).step(0.0001));
         let volume_slider = cx.new(|_| {
@@ -240,6 +241,7 @@ impl PlayerView {
             .collect();
         let (mpv, mpv_error) = match Mpv::new(window, &api.auth_header(), &defaults, events_tx) {
             Ok(mpv) => {
+                mpv.bench_action(BenchAction::Play, pressed);
                 logged("set_volume", mpv.set_volume(volume));
                 logged("set_mute", mpv.set_mute(muted));
                 (Some(mpv), None)
@@ -435,6 +437,7 @@ impl PlayerView {
             return;
         };
         let start = start_at.unwrap_or_else(|| item.resume_seconds());
+        mpv.bench_route(item.stream.transcode.is_some());
         match mpv.load(&item.stream.url, start) {
             Ok(load) => self.playback.load = Some(load),
             Err(err) => self.fail(STOPPED, err),

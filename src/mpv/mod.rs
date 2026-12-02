@@ -4,11 +4,14 @@
 //! GL/present side of a frame; it calls back into `create_gl_render_context` and
 //! `render_gl` here.
 
+mod bench;
 mod events;
 mod node;
 mod render;
 
 use crate::platform::video;
+pub use bench::Action as BenchAction;
+use bench::{Bench, FileBench};
 use events::event_thread;
 pub use render::Phases;
 use render::{Waker, frame_stats_enabled, render_thread};
@@ -18,6 +21,7 @@ use std::os::raw::{c_char, c_int};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use futures::channel::mpsc::UnboundedSender;
 use libmpv_sys::*;
@@ -141,6 +145,8 @@ pub struct Mpv {
     stop: Arc<AtomicBool>,
     events: Option<JoinHandle<()>>,
     render: Option<JoinHandle<()>>,
+    /// `TBIS_PLAYBACK_BENCH` only.
+    bench: Option<Arc<Bench>>,
 }
 
 impl Mpv {
@@ -157,7 +163,8 @@ impl Mpv {
         if handle.0.is_null() {
             return Err("mpv_create failed".into());
         }
-        if let Err(err) = handle.init(auth_header, defaults) {
+        let bench = Bench::from_env();
+        if let Err(err) = handle.init(auth_header, defaults, bench.is_some()) {
             unsafe { mpv_terminate_destroy(handle.0) };
             return Err(err);
         }
@@ -176,16 +183,19 @@ impl Mpv {
 
         let (ready_tx, ready_rx) = mpsc::channel();
         let render = {
-            let (size, waker, stop, events) =
-                (size.clone(), waker.clone(), stop.clone(), events.clone());
+            let video = VideoSize {
+                size: size.clone(),
+                waker: waker.clone(),
+            };
+            let (stop, events, bench) = (stop.clone(), events.clone(), bench.clone());
             std::thread::spawn(move || {
-                render_thread(handle, renderer, size, waker, stop, ready_tx, events)
+                render_thread(handle, renderer, video, stop, ready_tx, events, bench)
             })
         };
         let events = {
-            let stop = stop.clone();
+            let (stop, bench) = (stop.clone(), bench.clone().map(FileBench::new));
             let secrets = crate::log::header_secrets(auth_header);
-            std::thread::spawn(move || event_thread(handle, stop, events, secrets))
+            std::thread::spawn(move || event_thread(handle, stop, events, secrets, bench))
         };
 
         let this = Self {
@@ -196,6 +206,7 @@ impl Mpv {
             stop,
             events: Some(events),
             render: Some(render),
+            bench,
         };
         // on Err, drop tears everything down in order
         ready_rx
@@ -227,14 +238,35 @@ impl Mpv {
         self.handle.set_property("pause", yes_no(pause))
     }
 
+    /// Starts timing `action`, pressed `at`, to its first presented frame; benchmark only.
+    pub fn bench_action(&self, action: BenchAction, at: Instant) {
+        if let Some(bench) = &self.bench {
+            bench.action(action, at);
+        }
+    }
+
+    /// Logs the server's route for the item about to load; benchmark only.
+    pub fn bench_route(&self, transcode: bool) {
+        if self.bench.is_some() {
+            bench::log_route(transcode);
+        }
+    }
+
     pub fn seek(&self, seconds: f64) -> Result<(), String> {
-        self.handle
-            .command(&["seek", &format!("{seconds}"), "absolute"])
+        self.timed_seek(seconds, "absolute")
     }
 
     pub fn seek_by(&self, seconds: f64) -> Result<(), String> {
-        self.handle
-            .command(&["seek", &format!("{seconds}"), "relative"])
+        self.timed_seek(seconds, "relative")
+    }
+
+    fn timed_seek(&self, seconds: f64, mode: &str) -> Result<(), String> {
+        self.bench_action(BenchAction::Seek, Instant::now());
+        let result = self.handle.command(&["seek", &format!("{seconds}"), mode]);
+        if let (Err(_), Some(bench)) = (&result, &self.bench) {
+            bench.cancel();
+        }
+        result
     }
 
     pub fn frame_step(&self, forward: bool) -> Result<(), String> {
@@ -461,7 +493,12 @@ pub(crate) struct Handle(*mut mpv_handle);
 unsafe impl Send for Handle {}
 
 impl Handle {
-    fn init(self, auth_header: &str, defaults: &[(&str, String)]) -> Result<(), String> {
+    fn init(
+        self,
+        auth_header: &str,
+        defaults: &[(&str, String)],
+        bench: bool,
+    ) -> Result<(), String> {
         let user_config = user_config_dir();
         let mut options: Vec<(&str, String)> = EMBEDDING
             .iter()
@@ -510,6 +547,12 @@ impl Handle {
         // no payload for track-list: tracks are re-read as one node on change.
         // hwdec-current is known only once the decoder is up; first thing any stutter
         // report needs.
+        let bench_properties = [
+            ("paused-for-cache", mpv_format_MPV_FORMAT_FLAG),
+            ("frame-drop-count", mpv_format_MPV_FORMAT_INT64),
+            ("decoder-frame-drop-count", mpv_format_MPV_FORMAT_INT64),
+        ];
+        let bench_properties = bench_properties.iter().filter(|_| bench).copied();
         for (name, format) in [
             ("time-pos", mpv_format_MPV_FORMAT_DOUBLE),
             ("duration", mpv_format_MPV_FORMAT_DOUBLE),
@@ -519,7 +562,10 @@ impl Handle {
             ("mute", mpv_format_MPV_FORMAT_FLAG),
             ("track-list", mpv_format_MPV_FORMAT_NONE),
             ("hwdec-current", mpv_format_MPV_FORMAT_STRING),
-        ] {
+        ]
+        .into_iter()
+        .chain(bench_properties)
+        {
             let name = CString::new(name).map_err(|e| e.to_string())?;
             unsafe { mpv_observe_property(self.0, 0, name.as_ptr(), format) };
         }
