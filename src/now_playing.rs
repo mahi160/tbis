@@ -11,7 +11,13 @@ use crate::platform::now_playing::System;
 /// Seconds the system's extrapolated position may drift before republishing.
 const DRIFT: f64 = 1.;
 
+/// Linux has no media-key backend yet, so it cannot produce remote commands.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug)]
+pub enum RemoteCommand {}
+
 /// Media-key / Control Center request, forwarded to the Player.
+#[cfg(not(target_os = "linux"))]
 #[derive(Clone, Copy, Debug)]
 pub enum RemoteCommand {
     Play,

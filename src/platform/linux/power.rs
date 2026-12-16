@@ -13,7 +13,10 @@ const NAME: &str = "org.freedesktop.ScreenSaver";
 const PATH: &str = "/org/freedesktop/ScreenSaver";
 
 /// Dropping it releases the inhibit.
-pub struct Awake(mpsc::Sender<()>);
+pub struct Awake {
+    // Kept alive for the guard's lifetime; dropping it wakes the release worker.
+    _release: mpsc::Sender<()>,
+}
 
 impl Awake {
     pub fn new() -> Self {
@@ -37,6 +40,21 @@ impl Awake {
             let _ = released.recv(); // Err once `Awake` is dropped
             let _ = bus.call_method(Some(NAME), PATH, Some(NAME), "UnInhibit", &(cookie,));
         });
-        Self(release)
+        Self { _release: release }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guard_keeps_release_channel_alive_until_drop() {
+        let (release, released) = mpsc::channel();
+        let guard = Awake { _release: release };
+        assert_eq!(released.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+        drop(guard);
+        assert_eq!(released.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     }
 }

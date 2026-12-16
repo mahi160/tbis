@@ -20,7 +20,7 @@ pub const SUPPORTS_PIP: bool = true;
 
 /// Main-thread side: owns the on-screen video surface.
 pub enum Surface {
-    Wayland(wayland::Surface),
+    Wayland(Box<wayland::Surface>),
     X11(x11::Surface),
 }
 
@@ -37,7 +37,10 @@ impl Surface {
         match window.window_handle().map_err(|e| e.to_string())?.as_raw() {
             RawWindowHandle::Wayland(_) => {
                 let (surface, renderer) = wayland::Surface::attach(window)?;
-                Ok((Self::Wayland(surface), Renderer::Wayland(renderer)))
+                Ok((
+                    Self::Wayland(Box::new(surface)),
+                    Renderer::Wayland(renderer),
+                ))
             }
             RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_) => {
                 let (surface, renderer) = x11::Surface::attach(window)?;
