@@ -333,6 +333,17 @@ impl PlayerView {
         self.show_controls(window, cx);
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn on_remote(
+        &mut self,
+        command: RemoteCommand,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        match command {}
+    }
+
+    #[cfg(not(target_os = "linux"))]
     pub(super) fn on_remote(
         &mut self,
         command: RemoteCommand,

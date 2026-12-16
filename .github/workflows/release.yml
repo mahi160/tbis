@@ -59,9 +59,13 @@ jobs:
           # mpv.pc requires libarchive, which Homebrew does not link into its prefix.
           echo "PKG_CONFIG_PATH=$(brew --prefix libarchive)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Test
         run: cargo test --release --locked
+      - name: Clippy
+        run: cargo clippy --release --all-targets --locked -- -D warnings
       - name: Bundle
         run: sh scripts/bundle.sh
       - name: Package and GPL sources
@@ -106,7 +110,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           git tag "v$VERSION"
-          git push origin HEAD:prod "v$VERSION"
+          git push --atomic origin HEAD:prod "v$VERSION"
           gh release create "v$VERSION" \
             "tbis-$VERSION-macos-arm64.zip" \
             "tbis-$VERSION-sources.tar" \
