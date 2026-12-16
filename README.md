@@ -145,7 +145,7 @@ cd tbis
 sudo sh scripts/setup-linux-deps.sh
 installer=$(mktemp)
 curl --proto '=https' --tlsv1.2 -fsSLo "$installer" https://sh.rustup.rs &&
-    sh "$installer" -y --profile minimal --default-toolchain 1.99.1
+    sh "$installer" -y --profile minimal --default-toolchain 1.100.1
 rm -f "$installer"
 . "$HOME/.cargo/env"
 cargo build --release --locked
