@@ -8,9 +8,6 @@ on:
 permissions:
   contents: write
 
-# prepare tags the version and creates the release; each platform then attaches its own
-# download when its build finishes, so one failing platform doesn't hold back the others.
-
 concurrency:
   group: release
   cancel-in-progress: false
@@ -37,7 +34,7 @@ jobs:
           sed -i '' "s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
           sed -i '' "/^name = \"tbis\"$/{n;s/^version = \".*\"/version = \"$VERSION\"/;}" Cargo.lock
           git config user.name "$BOT"
-          git config user.email "41898282+$BOT@users.noreply.github.com"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git diff --quiet || git commit -am "chore(release): v$VERSION"
           git bundle create release.bundle HEAD
       - uses: actions/upload-artifact@v4
@@ -47,16 +44,6 @@ jobs:
             release.bundle
             notes.md
           if-no-files-found: error
-      - name: Push, tag and create the release
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          git tag "v$VERSION"
-          git push origin HEAD:prod "v$VERSION"
-          gh release create "v$VERSION" --verify-tag \
-            --title "tbis $VERSION" \
-            --notes-file notes.md
 
   macos:
     needs: prepare
@@ -72,9 +59,13 @@ jobs:
           # mpv.pc requires libarchive, which Homebrew does not link into its prefix.
           echo "PKG_CONFIG_PATH=$(brew --prefix libarchive)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Test
         run: cargo test --release --locked
+      - name: Clippy
+        run: cargo clippy --release --all-targets --locked -- -D warnings
       - name: Bundle
         run: sh scripts/bundle.sh
       - name: Package and GPL sources
@@ -83,14 +74,97 @@ jobs:
         run: |
           ditto -c -k --keepParent target/tbis.app "tbis-$VERSION-macos-arm64.zip"
           sh scripts/gpl-sources.sh "tbis-$VERSION-sources.tar"
-      - name: Attach to the release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-release
+          path: |
+            tbis-*-macos-arm64.zip
+            tbis-*-sources.tar
+          if-no-files-found: error
+
+  windows:
+    needs: prepare
+    uses: ./.github/workflows/windows.yml
+    with:
+      prepared: true
+
+  linux:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          prepared: true
+      - name: Install native dependencies
+        run: sudo sh scripts/setup-linux-deps.sh
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --component clippy
+          rustup default 1.99.1
+          rustc -Vv
+      - name: Build
+        run: cargo build --release --locked
+      - name: Test
+        run: cargo test --release --locked
+      - name: Clippy
+        run: cargo clippy --release --all-targets --locked -- -D warnings
+      - name: Install Flatpak tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder
+      - name: Install Freedesktop runtime and SDK
+        run: |
+          flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user --noninteractive -y flathub \
+            org.freedesktop.Platform/x86_64/26.08 \
+            org.freedesktop.Sdk/x86_64/26.08 \
+            org.freedesktop.Sdk.Extension.rust-stable/x86_64/26.08
+      - name: Build Flatpak
+        run: sh scripts/build-flatpak-candidate.sh HEAD "$RUNNER_TEMP/flatpak"
+      - name: Stage Flatpak
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: cp "$RUNNER_TEMP/flatpak/tbis-linux-x86_64.flatpak" "tbis-$VERSION-linux-x86_64.flatpak"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-release
+          path: tbis-*-linux-x86_64.flatpak
+          if-no-files-found: error
+
+  publish:
+    needs: [prepare, macos, windows, linux]
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup
+        with:
+          prepared: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-release
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-release
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-release
+      - name: Push and release
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release upload "v$VERSION" --repo "$GITHUB_REPOSITORY" \
+          git tag "v$VERSION"
+          git push --atomic origin HEAD:prod "v$VERSION"
+          gh release create "v$VERSION" --verify-tag \
             "tbis-$VERSION-macos-arm64.zip" \
-            "tbis-$VERSION-sources.tar"
+            "tbis-$VERSION-sources.tar" \
+            "tbis-$VERSION-windows-x86_64.zip" \
+            "tbis-$VERSION-linux-x86_64.flatpak" \
+            --title "tbis $VERSION" \
+            --notes-file prepared/notes.md
 
       # mahi160/homebrew-tbis: deploy key with write access to the tap only
       - name: Update Homebrew cask
@@ -119,55 +193,3 @@ jobs:
             "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -am "tbis $VERSION"
           git push origin main
-
-  windows:
-    needs: prepare
-    uses: ./.github/workflows/windows.yml
-    with:
-      prepared: true
-
-  windows-publish:
-    needs: [prepare, windows]
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: windows-release
-      - name: Attach to the release
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release upload "v$VERSION" --repo "$GITHUB_REPOSITORY" \
-            "tbis-$VERSION-windows-x86_64.zip"
-
-  linux:
-    needs: prepare
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/setup
-        with:
-          prepared: true
-      - name: Install Flatpak tooling
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y flatpak flatpak-builder
-      - name: Install Freedesktop runtime and SDK
-        run: |
-          flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
-          flatpak install --user --noninteractive -y flathub \
-            org.freedesktop.Platform/x86_64/26.08 \
-            org.freedesktop.Sdk/x86_64/26.08 \
-            org.freedesktop.Sdk.Extension.rust-stable/x86_64/26.08
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Build Flatpak
-        run: sh scripts/build-flatpak-candidate.sh HEAD "$RUNNER_TEMP/flatpak"
-      - name: Attach to the release
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          bundle="$RUNNER_TEMP/tbis-$VERSION-linux-x86_64.flatpak"
-          cp "$RUNNER_TEMP/flatpak/tbis-linux-x86_64.flatpak" "$bundle"
-          gh release upload "v$VERSION" --repo "$GITHUB_REPOSITORY" "$bundle"
