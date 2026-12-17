@@ -118,8 +118,7 @@ jobs:
           flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
           flatpak install --user --noninteractive -y flathub \
             org.freedesktop.Platform/x86_64/26.08 \
-            org.freedesktop.Sdk/x86_64/26.08 \
-            org.freedesktop.Sdk.Extension.rust-stable/x86_64/26.08
+            org.freedesktop.Sdk/x86_64/26.08
       - name: Build Flatpak
         run: sh scripts/build-flatpak-candidate.sh HEAD "$RUNNER_TEMP/flatpak"
       - name: Stage Flatpak

@@ -2,8 +2,6 @@ id: io.github.mahi160.tbis
 runtime: org.freedesktop.Platform
 runtime-version: '26.08'
 sdk: org.freedesktop.Sdk
-sdk-extensions:
-  - org.freedesktop.Sdk.Extension.rust-stable
 command: tbis
 build-options:
   # Meson otherwise installs to /app/lib64, outside Flatpak's pkg-config search path.
@@ -20,6 +18,21 @@ cleanup:
   - '*.a'
   - '*.la'
 modules:
+  # The SDK's moving Rust extension can lag behind GPUI's compiler requirements.
+  # Install only build components; none of this module ships in the Flatpak.
+  - name: rust-toolchain
+    buildsystem: simple
+    build-commands:
+      - ./install.sh --prefix=/app/rust-toolchain --components=rustc,cargo,rust-std-x86_64-unknown-linux-gnu --disable-ldconfig
+      - test "$(/app/rust-toolchain/bin/rustc --version | cut -d' ' -f2)" = 1.100.1
+    cleanup:
+      - '*'
+    sources:
+      - type: archive
+        url: https://static.rust-lang.org/dist/rust-1.100.1-x86_64-unknown-linux-gnu.tar.xz
+        sha256: cf0d1dc00dbccc0bc63ec0bdb3da8bafe3e969cb3fbfa36dc5e6205467a50fea
+        only-arches:
+          - x86_64
   - name: libass
     buildsystem: autotools
     config-opts:
@@ -65,7 +78,7 @@ modules:
   - name: tbis
     buildsystem: simple
     build-options:
-      prepend-path: /usr/lib/sdk/rust-stable/bin
+      prepend-path: /app/rust-toolchain/bin
     build-commands:
       - rustc -Vv
       - cargo build --release --locked --offline
