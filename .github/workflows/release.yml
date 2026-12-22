@@ -112,7 +112,8 @@ jobs:
       - name: Install Flatpak tooling
         run: |
           sudo apt-get update
-          sudo apt-get install -y flatpak flatpak-builder
+          # AppStream uses the GdkPixbuf SVG loader to render the installed icon.
+          sudo apt-get install -y flatpak flatpak-builder librsvg2-common
       - name: Install Freedesktop runtime and SDK
         run: |
           flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
