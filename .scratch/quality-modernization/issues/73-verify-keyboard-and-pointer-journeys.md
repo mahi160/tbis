@@ -5,7 +5,7 @@
 **Phase:** 6 — Keyboard, pointer and player interaction  
 **Model:** V — Phase verifier, with native tester where required  
 **Type:** Verification gate  
-**Status:** ready-for-agent
+**Status:** hold (owner exception, not run live)
 
 **Blocked by:**
 - [60: Make the Settings sidebar keyboard accessible](60-make-the-settings-sidebar-keyboard-accessible.md)
@@ -38,4 +38,4 @@ Review the combined phase diff and the acceptance lists of all phase tickets. Ad
 
 ## Evidence and decision
 
-Pending. No checks recorded yet.
+HOLD. See [the gate record](../evidence/73-phase6-gate.md).

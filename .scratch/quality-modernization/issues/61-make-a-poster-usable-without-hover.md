@@ -5,7 +5,7 @@
 **Phase:** 6 — Keyboard, pointer and player interaction  
 **Model:** M — Sonnet or equivalent  
 **Type:** Implementation  
-**Status:** ready-for-agent
+**Status:** done
 
 **Blocked by:** [59: Verify progressive browsing and recovery](59-verify-progressive-browsing-and-recovery.md)
 
@@ -21,3 +21,9 @@ Establish one card interaction contract using existing design and button primiti
 ## Handoff
 
 Read the [working agreement](../PLAN.md#working-agreement) and only the relevant callers. Make this slice only. Hand off the changed behavior and any uncertainty to [73: Verify keyboard and pointer journeys](73-verify-keyboard-and-pointer-journeys.md). Do not run a build, test suite, lint or screenshot pass for this ticket.
+
+## Implementation
+
+A grid, row or result section is one Tab stop (`components/browse.rs`). The keyboard's card shows the play button, a highlighted title and a ring. Enter opens, Space plays.
+
+Not yet tried in the running app; see the Phase 6 gate (ticket 73).
