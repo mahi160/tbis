@@ -25,6 +25,8 @@ mod search_focus;
 mod title_bar;
 mod updates;
 
+use search_focus::SearchLayer;
+
 actions!(
     tbis,
     [FocusSearch, GoBack, ShowHome, ShowMovies, ShowSeries]
@@ -58,9 +60,7 @@ struct Main {
     backdrops: Entity<Backdrops>,
     /// Search input expanded in title bar; collapses to an icon on blur.
     search_open: bool,
-    /// How many of `details` lie under Search. Pages above it were opened from its
-    /// results, which suspends it until Back returns there.
-    search_depth: usize,
+    search_layer: SearchLayer,
     /// Detail pages over the current tab, innermost last; Back pops one
     /// (e.g. Episode back to its Series).
     details: Vec<Detail>,
@@ -170,7 +170,7 @@ impl Main {
     fn visible(&self, cx: &App) -> Visible<'_> {
         if let Some((player, _)) = &self.player {
             Visible::Player(player)
-        } else if self.details.len() <= self.search_depth
+        } else if self.details.len() <= self.search_layer.depth
             // focused and empty, the search view shows recent searches
             && (self.searching(cx) || (self.search_open && self.search.read(cx).has_recent()))
         {
@@ -470,7 +470,7 @@ impl AppView {
             search,
             backdrops,
             search_open: false,
-            search_depth: 0,
+            search_layer: SearchLayer::default(),
             details: Vec::new(),
             player: None,
             _subscriptions,
@@ -501,7 +501,8 @@ impl AppView {
         cx.notify();
     }
 
-    fn clear_search(main: &Main, window: &mut Window, cx: &mut App) {
+    fn clear_search(main: &mut Main, window: &mut Window, cx: &mut App) {
+        main.search_layer.forget();
         main.search_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         main.search
@@ -562,7 +563,10 @@ impl AppView {
             Visible::Player(_) => {}
             Visible::Search | Visible::Tab(_) => {
                 main.search_open = false;
-                Self::clear_search(main, window, cx);
+                // raised over a result's page, it only goes back under it
+                if !main.search_layer.lower() {
+                    Self::clear_search(main, window, cx);
+                }
                 // a Play still being looked up from these results must not start now
                 self.invalidate_navigation();
                 // a focused result leaves with the results; keep the next Back reachable
@@ -689,7 +693,8 @@ impl AppView {
         {
             main.search_open = true;
             // brings a suspended search, query and results intact, to the top
-            main.search_depth = main.details.len();
+            let has_query = main.searching(cx);
+            main.search_layer.raise(main.details.len(), has_query);
             cx.notify();
             main.search_input
                 .update(cx, |input, cx| input.focus(window, cx));

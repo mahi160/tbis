@@ -42,3 +42,7 @@ Gate 45 scenarios: search, open a Movie, Series and Episode result, then Back by
 ### Gate 45 — 2026-12-23
 
 PASS. Open choice: after `cmd-F` on a result's page, Back no longer returns to the results. Recommended: change it. [Evidence](../evidence/45-phase4-gate.md).
+
+### Follow-up — `cmd-F` on a result's page
+
+Changed as recommended (`src/app.rs`, `src/app/search_focus.rs`): dismissing a raised Search returns to the page and keeps the results for a later Back. Editing or clearing the query while it is raised dismisses it as before. Unit tests, strict Clippy and the format check pass on macOS; not yet checked in the running app.
