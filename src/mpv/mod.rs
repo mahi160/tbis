@@ -798,6 +798,36 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Another program holding mpv.conf open: the save succeeds or the original stays whole.
+    #[cfg(windows)]
+    #[test]
+    fn user_config_held_by_another_program_is_saved_or_kept() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // FILE_SHARE_* masks: nothing, read, read+write, read+write+delete
+        for share in [0, 1, 3, 7] {
+            let dir = temp_dir();
+            let path = dir.join("mpv.conf");
+            std::fs::write(&path, "old=1").unwrap();
+            let holder = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(share)
+                .open(&path)
+                .unwrap();
+
+            let saved = save_user_config_to(path.clone(), "new=2");
+            drop(holder);
+
+            println!("share mode {share}: {saved:?}");
+            let expected = if saved.is_ok() { "new=2" } else { "old=1" };
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), expected, "{share}");
+            // once released, the next save works and leaves no temporary file
+            save_user_config_to(path.clone(), "new=3").unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "new=3");
+            assert!(!path.with_extension("tbis-tmp").exists());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     /// The Player passes the Quality setting as a `profile` option before init (so the
     /// user's mpv.conf, loaded during init, still overrides it).
     #[test]

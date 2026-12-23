@@ -42,6 +42,15 @@ jobs:
           if ($LASTEXITCODE) { throw 'clippy failed' }
       - name: Bundle, import gate and self-test
         run: ./scripts/bundle-windows.ps1
+      # Ticket 20 verification branch only
+      - name: Phase 2 native scenarios
+        run: ./scripts/verify-phase2-windows.ps1
+      - name: Phase 2 evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase2-evidence
+          path: ${{ runner.temp }}/phase2/evidence
       - uses: actions/upload-artifact@v4
         with:
           name: windows-release
