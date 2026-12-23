@@ -412,7 +412,7 @@ impl AppView {
         });
         let reports = Reporter::new(api.clone(), cx);
         let home = cx.new(|cx| {
-            let mut home = HomeView::new(api.clone(), config.home_layout);
+            let mut home = HomeView::new(api.clone(), config.home_layout, cx);
             home.refresh(cx);
             home
         });
@@ -847,6 +847,8 @@ impl Render for AppView {
             Screen::Login { view, .. } => (view.clone().into_any_element(), None),
             Screen::Main(main) => {
                 let visible = main.visible(cx);
+                let home_shown = matches!(visible, Visible::Tab(Tab::Home));
+                main.home.update(cx, |home, _| home.set_shown(home_shown));
                 // only a tab page sits on the Library backdrop
                 let backdrop = (self.config.backdrops.0 && matches!(visible, Visible::Tab(_)))
                     .then(|| main.backdrops.clone());

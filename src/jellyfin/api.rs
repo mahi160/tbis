@@ -568,8 +568,10 @@ impl Api {
 
     /// Unplayed items of one kind, newest first (Series by newest Episode).
     pub async fn latest_unplayed(&self, kind: Kind, limit: usize) -> Result<Vec<Item>> {
-        self.items(
+        self.items_with(
             kind,
+            // the hero shows these before their full details arrive
+            HERO_IMAGES,
             &format!(
                 "isPlayed=false&Limit={limit}&{}",
                 Sort::DateAdded.query(kind)
