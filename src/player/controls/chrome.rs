@@ -92,7 +92,8 @@ impl PlayerView {
             .scrubbing
             .or(self.playback.hover_time)
             .map(|seconds| {
-                let preview = scrub_preview(self.trickplay_preview(seconds), format_time(seconds));
+                let preview =
+                    scrub_preview(self.trickplay_preview(seconds, cx), format_time(seconds));
                 (
                     (seconds / duration.max(1.)) as f32,
                     preview.into_any_element(),
@@ -253,7 +254,7 @@ impl PlayerView {
     }
 
     /// Scrub-preview thumbnail for `seconds`, cropped from the server's sprite sheet.
-    fn trickplay_preview(&self, seconds: f64) -> Option<AnyElement> {
+    fn trickplay_preview(&self, seconds: f64, cx: &mut Context<Self>) -> Option<AnyElement> {
         let item = self.playback.item.as_ref()?;
         let info = item.trickplay().filter(|i| i.width > 0 && i.height > 0)?;
         let (tile, x, y) = info.thumbnail_at(seconds);
@@ -263,9 +264,13 @@ impl PlayerView {
         let sprite_w = tile_w * info.tile_width as f32;
         let sprite_h = tile_h * info.tile_height as f32;
         let url = self.api.trickplay_tile_url(item, &info, tile);
+        let image = self
+            .playback
+            .scrub_tiles
+            .update(cx, |tiles, cx| tiles.get(url, &self.api, cx));
         Some(
             sprite_thumb(
-                url,
+                image,
                 size(tile_w, tile_h),
                 size(sprite_w, sprite_h),
                 point(x as f32 * scale, y as f32 * scale),

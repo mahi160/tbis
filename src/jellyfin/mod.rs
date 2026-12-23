@@ -61,8 +61,16 @@ pub fn is_unencrypted_remote(server: &str) -> bool {
 }
 
 fn auth_header(device_id: &str, token: Option<&str>) -> String {
+    // `platform` builds for these three only
+    let device = if cfg!(target_os = "macos") {
+        "Mac"
+    } else if cfg!(windows) {
+        "Windows"
+    } else {
+        "Linux"
+    };
     let mut header = format!(
-        r#"MediaBrowser Client="tbis", Device="Mac", DeviceId="{device_id}", Version="{}""#,
+        r#"MediaBrowser Client="tbis", Device="{device}", DeviceId="{device_id}", Version="{}""#,
         env!("CARGO_PKG_VERSION")
     );
     if let Some(token) = token {
@@ -172,6 +180,20 @@ mod tests {
             }
         });
         format!("{addr}/")
+    }
+
+    #[test]
+    fn client_header_names_this_platform_and_keeps_the_device_id() {
+        let device = match std::env::consts::OS {
+            "macos" => "Mac",
+            "windows" => "Windows",
+            _ => "Linux",
+        };
+        for token in [None, Some("fake-token")] {
+            let header = super::auth_header("stable-id", token);
+            assert!(header.contains(&format!(r#"Device="{device}", DeviceId="stable-id""#)));
+            assert_eq!(header.contains(r#"Token="fake-token""#), token.is_some());
+        }
     }
 
     #[test]

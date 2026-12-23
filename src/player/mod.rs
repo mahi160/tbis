@@ -2,12 +2,14 @@
 //! the `PlayerView` type itself; [`playback`] is the current item's state and its
 //! server reports; [`controls`] is the actions, overlays and `Render` impl, with the
 //! top and bottom bars and their menus in `controls::chrome`;
-//! [`clock`] is the small pure time-formatting helpers; [`pip`] is Picture-in-Picture.
+//! [`clock`] is the small pure time-formatting helpers; [`pip`] is Picture-in-Picture;
+//! [`scrub`] holds the scrub-preview sprite sheets.
 
 mod clock;
 mod controls;
 mod pip;
 mod playback;
+mod scrub;
 
 use std::future::Future;
 use std::time::Duration;
@@ -314,7 +316,7 @@ impl PlayerView {
             wheel: 0.,
             hud: None,
             menu_open: false,
-            track_prefs: config.track_prefs.clone(),
+            track_prefs: config.track_prefs(),
             language: config.language.clone(),
             max_bitrate_mbps: config.max_bitrate_mbps,
             default_bitrate_mbps: config.max_bitrate_mbps,

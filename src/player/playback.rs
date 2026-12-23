@@ -13,6 +13,7 @@ use crate::mpv::{FileEvent, MpvEvent, PlayerEvent, Track, TrackKind};
 use super::PlayerView;
 use super::controls::StaticInfo;
 use super::logged;
+use super::scrub::ScrubTiles;
 
 /// Seconds left in an Episode when the next one is offered.
 const UP_NEXT_AT: f64 = 30.;
@@ -115,6 +116,7 @@ pub(super) struct Playback {
     pub(super) scrubbing: Option<f64>,
     /// Time under the pointer while it hovers the timeline.
     pub(super) hover_time: Option<f64>,
+    pub(super) scrub_tiles: Entity<ScrubTiles>,
     /// `start` of the last segment skipped automatically, so seeking back into it plays it.
     pub(super) auto_skipped: Option<f64>,
     /// Time-driven overlays last drawn; see `PlayerView::time_overlays`.
@@ -140,6 +142,9 @@ impl Playback {
         let (title, subtitle) = titles(item);
         let play_session_id = uuid::Uuid::new_v4().simple().to_string();
         let reports = spawn_reporter(api.clone(), play_session_id.clone(), cx);
+        let scrub_tiles = cx.new(ScrubTiles::new);
+        // redraws when a sheet arrives
+        cx.observe(&scrub_tiles, |_, _, cx| cx.notify()).detach();
         Self {
             source: item.clone(),
             start_at: None,
@@ -158,6 +163,7 @@ impl Playback {
             buffered_until: 0.,
             scrubbing: None,
             hover_time: None,
+            scrub_tiles,
             auto_skipped: None,
             overlays: TimeOverlays::default(),
             info_static: None,

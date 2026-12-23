@@ -4,7 +4,9 @@ use gpui_kit::component::{Root, WindowExt as _};
 use gpui_kit::*;
 
 use crate::backdrops::Backdrops;
+use crate::components::dialog::unsaved_mpv_dialog;
 use crate::components::layout::{grow, screen};
+use crate::components::status::error_banner;
 use crate::config::{self, Config, WindowState};
 use crate::design;
 use crate::home::HomeView;
@@ -16,7 +18,7 @@ use crate::nav::Nav;
 use crate::player::{Closed, PlayerView};
 use crate::search::{SearchEvent, SearchView};
 use crate::series::SeriesView;
-use crate::settings::{Settings, SettingsChanged, SettingsView};
+use crate::settings::{MpvConfigDraft, Settings, SettingsChanged, SettingsView};
 use crate::shortcuts::{self, ShowShortcuts};
 use crate::stats::StatsPage;
 mod title_bar;
@@ -77,6 +79,40 @@ impl Detail {
 }
 
 impl AppView {
+    fn allow_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.confirming_quit {
+            return false;
+        }
+        if self.mpv_conf.update(cx, MpvConfigDraft::flush) {
+            return true;
+        }
+
+        self.confirming_quit = true;
+        window.activate_window();
+        let this = cx.weak_entity();
+        window.open_alert_dialog(cx, move |alert, _, cx| {
+            let (discard, close) = (this.clone(), this.clone());
+            unsaved_mpv_dialog(
+                alert,
+                Box::new(move |_, _, cx| {
+                    discard
+                        .update(cx, |this, cx| {
+                            this.mpv_conf.update(cx, MpvConfigDraft::clear_pending);
+                            cx.quit();
+                        })
+                        .ok();
+                }),
+                Box::new(move |_, _, cx| {
+                    close
+                        .update(cx, |this, _| this.confirming_quit = false)
+                        .ok();
+                }),
+                cx,
+            )
+        });
+        false
+    }
+
     /// Saves volume/track prefs and snapshots a final playback report, if any Player is
     /// open. Called from both quit paths (see the two `on_app_quit`/`on_window_should_close`
     /// registrations in `new`) since either one may run while the other silently no-ops.
@@ -88,7 +124,7 @@ impl AppView {
             let (volume, muted) = player.read(cx).volume_state();
             self.config.volume = volume;
             self.config.muted = muted;
-            self.config.track_prefs = player.read(cx).track_prefs();
+            self.config.set_track_prefs(player.read(cx).track_prefs());
             report = player.read(cx).quit_report();
         }
         save_config(&self.config, "volume/window");
@@ -153,7 +189,12 @@ enum Screen {
 
 pub struct AppView {
     config: Config,
+    /// Show one notification per streak of failed preference saves.
+    preference_save_failed: bool,
     screen: Screen,
+    mpv_conf: Entity<MpvConfigDraft>,
+    _mpv_conf_observer: Subscription,
+    confirming_quit: bool,
     /// Keeps app-wide shortcuts (⌘F) reachable when nothing else has focus.
     focus: FocusHandle,
     /// Tracks size/position into `config.window`; saved with the rest on quit.
@@ -186,9 +227,37 @@ impl AppView {
         if matches!(screen, Screen::Main(_)) {
             focus.focus(window, cx);
         }
+        let mpv_conf = cx.new(|_| MpvConfigDraft::default());
+        let _mpv_conf_observer = cx.observe(&mpv_conf, |_, _, cx| cx.notify());
+        let main_window = window.window_handle();
+        let weak = cx.weak_entity();
+        let request_quit = move |cx: &mut App| {
+            let weak = weak.clone();
+            // The window may still be borrowed by the key dispatch, including from PiP.
+            cx.defer(move |cx| {
+                main_window
+                    .update(cx, |_, window, cx| {
+                        if weak
+                            .update(cx, |this, cx| this.allow_quit(window, cx))
+                            .unwrap_or(false)
+                        {
+                            cx.quit();
+                        }
+                    })
+                    .ok();
+            });
+        };
+        let request_close = request_quit.clone();
+        // `App`'s global handlers, not `Context::on_action`, which shadows it
+        App::on_action(cx, move |_: &crate::Quit, cx| request_quit(cx));
+        // PiP consumes CloseWindow itself before it reaches the global handler.
+        App::on_action(cx, move |_: &crate::CloseWindow, cx| request_close(cx));
+
         // cmd-Q: entity's still alive when this runs (shutdown() awaits quit_observers
         // before dropping windows), so the weak-entity update below succeeds directly.
         cx.on_app_quit(|this, cx| {
+            // Best effort for OS shutdown paths that cannot be interrupted here.
+            this.mpv_conf.update(cx, MpvConfigDraft::flush);
             let report = this.prepare_quit(cx);
             async move {
                 if let Some(report) = report {
@@ -202,7 +271,13 @@ impl AppView {
         // report now, while still alive, and hand it to a plain, entity-free `on_app_quit`
         // so it still gets the shutdown budget regardless of teardown order.
         let weak = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |_window, cx| {
+        window.on_window_should_close(cx, move |window, cx| {
+            if !weak
+                .update(cx, |this, cx| this.allow_quit(window, cx))
+                .unwrap_or(true)
+            {
+                return false;
+            }
             if let Some(report) = weak
                 .update(cx, |this, cx| this.prepare_quit(cx))
                 .ok()
@@ -226,7 +301,11 @@ impl AppView {
         });
         let mut this = Self {
             config,
+            preference_save_failed: false,
             screen,
+            mpv_conf,
+            _mpv_conf_observer,
+            confirming_quit: false,
             focus,
             _window_bounds,
             _update: Task::ready(()),
@@ -295,13 +374,13 @@ impl AppView {
         });
         let backdrops = cx.new(|cx| Backdrops::new(api.clone(), cx));
         let _subscriptions = [
-            cx.subscribe(&movies, |this, _, SortChanged(sort), _| {
+            cx.subscribe_in(&movies, window, |this, _, SortChanged(sort), window, cx| {
                 this.config.movies_sort = *sort;
-                save_config(&this.config, "sort");
+                this.save_preferences("sort", window, cx);
             }),
-            cx.subscribe(&series, |this, _, SortChanged(sort), _| {
+            cx.subscribe_in(&series, window, |this, _, SortChanged(sort), window, cx| {
                 this.config.series_sort = *sort;
-                save_config(&this.config, "sort");
+                this.save_preferences("sort", window, cx);
             }),
             cx.subscribe_in(&home, window, |this, _, nav, window, cx| {
                 this.on_nav(nav, window, cx)
@@ -337,7 +416,7 @@ impl AppView {
                         }
                         SearchEvent::RecentChanged(recent) => {
                             this.config.recent_searches = recent.clone();
-                            save_config(&this.config, "recent searches");
+                            this.save_preferences("recent searches", window, cx);
                             cx.notify();
                         }
                     }
@@ -506,30 +585,33 @@ impl AppView {
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let view = cx.new(|cx| SettingsView::new(&self.config, window, cx));
-        let changed = cx.subscribe(&view, |this, _, changed: &SettingsChanged, cx| {
-            let new = &changed.0;
-            let old = Settings::from_config(&this.config);
-            new.write_to(&mut this.config);
-            cx.set_global(new.seek);
-            cx.set_global(new.hide_spoilers);
-            cx.set_global(new.auto_skip);
-            if let Screen::Main(main) = &this.screen {
-                if new.backdrops != old.backdrops {
-                    main.sync_backdrops(new.backdrops.0, cx);
-                }
-                if new.home_layout != old.home_layout {
-                    main.home
-                        .update(cx, |view, cx| view.set_layout(new.home_layout, cx));
-                }
-                if new.library_grouping != old.library_grouping {
-                    for view in [&main.movies, &main.series] {
-                        view.update(cx, |view, cx| view.set_grouping(new.library_grouping, cx));
+        let view = cx.new(|cx| SettingsView::new(&self.config, &self.mpv_conf, window, cx));
+        let changed = cx.subscribe_in(
+            &view,
+            window,
+            |this, _, SettingsChanged(new), window, cx| {
+                let old = Settings::from_config(&this.config);
+                new.write_to(&mut this.config);
+                cx.set_global(new.seek);
+                cx.set_global(new.hide_spoilers);
+                cx.set_global(new.auto_skip);
+                if let Screen::Main(main) = &this.screen {
+                    if new.backdrops != old.backdrops {
+                        main.sync_backdrops(new.backdrops.0, cx);
+                    }
+                    if new.home_layout != old.home_layout {
+                        main.home
+                            .update(cx, |view, cx| view.set_layout(new.home_layout, cx));
+                    }
+                    if new.library_grouping != old.library_grouping {
+                        for view in [&main.movies, &main.series] {
+                            view.update(cx, |view, cx| view.set_grouping(new.library_grouping, cx));
+                        }
                     }
                 }
-            }
-            save_config(&this.config, "settings");
-        });
+                this.save_preferences("settings", window, cx);
+            },
+        );
         self.set_detail(view, |_| {}, window, cx);
         if let Screen::Main(main) = &mut self.screen
             && let Some(detail) = main.details.last_mut()
@@ -587,8 +669,8 @@ impl AppView {
             cx.subscribe_in(&player, window, |this, _, closed: &Closed, window, cx| {
                 this.config.volume = closed.volume;
                 this.config.muted = closed.muted;
-                this.config.track_prefs = closed.track_prefs.clone();
-                save_config(&this.config, "volume");
+                this.config.set_track_prefs(closed.track_prefs.clone());
+                this.save_preferences("volume/track preferences", window, cx);
                 this.close_player(window, cx)
             });
         main.player = Some((player, subscription));
@@ -617,7 +699,7 @@ impl AppView {
         if let Some((player, _)) = &main.player {
             let player = player.read(cx);
             (self.config.volume, self.config.muted) = player.volume_state();
-            self.config.track_prefs = player.track_prefs();
+            self.config.set_track_prefs(player.track_prefs());
             if window.is_fullscreen() {
                 window.toggle_fullscreen();
             }
@@ -626,6 +708,18 @@ impl AppView {
         self.log_out(window, cx);
         if let Screen::Login { view, .. } = &self.screen {
             view.update(cx, |login, cx| login.expired(&server, window, cx));
+        }
+    }
+
+    fn save_preferences(&mut self, what: &'static str, window: &mut Window, cx: &mut App) {
+        if save_config(&self.config, what) {
+            self.preference_save_failed = false;
+        } else if !self.preference_save_failed {
+            self.preference_save_failed = true;
+            window.push_notification(
+                Notification::error("Couldn't save preferences. Changes may not survive restart."),
+                cx,
+            );
         }
     }
 
@@ -670,10 +764,14 @@ fn series_play<E>(
     }
 }
 
-/// Saves `config`, logging (not surfacing) a failure; `what` names the field for the log line.
-fn save_config(config: &Config, what: &str) {
-    if let Err(err) = config::save(config) {
-        crate::log::write(&format!("failed to save {what}: {err}"));
+/// Logs only the operation and error kind, never the configuration or raw error.
+fn save_config(config: &Config, what: &'static str) -> bool {
+    match config::save(config) {
+        Ok(()) => true,
+        Err(err) => {
+            crate::log::write(&format!("failed to save {what}: {}", err.kind()));
+            false
+        }
     }
 }
 
@@ -742,6 +840,18 @@ impl Render for AppView {
             Screen::Main(Main { home, .. }) => home.clone().into_any_element(),
         };
 
+        let warning = self.mpv_conf.read(cx).error().map(|error| {
+            let draft = self.mpv_conf.clone();
+            error_banner(
+                error,
+                Box::new(move |_, _, cx| {
+                    draft.update(cx, MpvConfigDraft::flush);
+                }),
+                false,
+                cx,
+            )
+            .px(design::page())
+        });
         screen(cx)
             .font_features(tabular_figures())
             .track_focus(&self.focus)
@@ -760,6 +870,7 @@ impl Render for AppView {
             )
             .on_action(|_: &ShowShortcuts, window, cx| shortcuts::open(window, cx))
             .child(self.render_title_bar(cx))
+            .children(warning)
             .child(grow().relative().children(backdrop).child(content))
             .into_any_element()
     }

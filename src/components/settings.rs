@@ -36,6 +36,8 @@ pub enum SettingField {
     Code(Entity<TextareaState>),
     /// A button with `label` that calls `run`.
     Action(SharedString, Rc<dyn Fn(&mut App)>),
+    /// No control: the row only tells the user something.
+    Note,
 }
 
 impl SettingField {
@@ -98,6 +100,7 @@ impl SettingField {
                     .on_click(move |_, _, cx| run(cx))
                     .into_any_element()
             }
+            Self::Note => div().into_any_element(),
         }
     }
 }

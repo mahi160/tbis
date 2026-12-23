@@ -1,10 +1,12 @@
 //! Installing a downloaded Windows bundle zip over the install folder, in process.
 //! Windows lets a running exe or loaded DLL be renamed but not overwritten, so each
-//! replaced file is renamed aside to `<name>.old` and the new one moved in; the next
-//! launch deletes the `.old` files. The rules live here, not in `platform/windows`,
-//! so their tests run on every OS.
+//! replaced file is renamed aside to `<name><staging folder name>.old` and the new one
+//! moved in; the next launch deletes the backups of completed updates only. Anything
+//! else, including an interrupted update's backups, is left alone. The rules live here,
+//! not in `platform/windows`, so their tests run on every OS.
 
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
@@ -13,7 +15,9 @@ use anyhow::{Context as _, Result, anyhow, ensure};
 use zip::ZipArchive;
 
 const STAGE_PREFIX: &str = ".tbis-update-";
-const ASIDE_SUFFIX: &str = ".old";
+/// Written into a staging folder once its whole swap has succeeded. It is the updater's
+/// only evidence that the folder, and the backups named after it, may be deleted.
+const COMPLETE_MARKER: &str = "swap-complete";
 
 fn managed_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
@@ -119,8 +123,18 @@ fn extract(archive: &mut ZipArchive<impl Read + Seek>, stage: &Path) -> Result<(
     Ok(())
 }
 
-fn aside_path(bundle: &Path, name: &str) -> PathBuf {
-    bundle.join(format!("{name}{ASIDE_SUFFIX}"))
+/// Ending of the backups made by the update staged in the folder `stage_name`.
+fn aside_suffix(stage_name: &OsStr) -> OsString {
+    let mut suffix = stage_name.to_os_string();
+    suffix.push(".old");
+    suffix
+}
+
+/// Unique per update, so a swap never touches an existing file.
+fn aside_path(bundle: &Path, stage: &Path, name: &str) -> PathBuf {
+    let mut file_name = OsString::from(name);
+    file_name.push(aside_suffix(stage.file_name().unwrap_or_default()));
+    bundle.join(file_name)
 }
 
 fn remove_any(path: &Path) -> io::Result<()> {
@@ -135,12 +149,9 @@ fn remove_any(path: &Path) -> io::Result<()> {
 /// there was a current version. On failure the current version is back in place.
 fn swap_one(bundle: &Path, stage: &Path, name: &str) -> Result<bool> {
     let live = bundle.join(name);
-    let aside = aside_path(bundle, name);
+    let aside = aside_path(bundle, stage, name);
     let had_old = live.exists();
     if had_old {
-        if aside.exists() {
-            remove_any(&aside).with_context(|| format!("can't clear {}", aside.display()))?;
-        }
         fs::rename(&live, &aside).with_context(|| format!("can't move {name} aside"))?;
     }
     if let Err(err) = fs::rename(stage.join(name), &live) {
@@ -180,7 +191,7 @@ fn roll_back(
         let live = bundle.join(name);
         if let Err(err) = fs::rename(&live, stage.join(name)) {
             failures.push(format!("{name}: {err}"));
-        } else if *had_old && let Err(err) = fs::rename(aside_path(bundle, name), &live) {
+        } else if *had_old && let Err(err) = fs::rename(aside_path(bundle, stage, name), &live) {
             failures.push(format!("{name}: {err}"));
         }
     }
@@ -203,27 +214,52 @@ pub fn install(bundle: &Path, zip: &[u8]) -> Result<()> {
     let stage = bundle.join(format!("{STAGE_PREFIX}{}", uuid::Uuid::new_v4()));
     fs::create_dir(&stage).context("can't stage an update beside the executable")?;
     let result = extract(&mut archive, &stage).and_then(|()| swap(bundle, &stage, &names));
-    if let Err(err) = fs::remove_dir_all(&stage) {
+    if result.is_ok() {
+        // the next launch deletes the folder and its backups; without the marker both stay
+        if let Err(err) = fs::File::create(stage.join(COMPLETE_MARKER)) {
+            crate::log::write(&format!("update cleanup {}: {err}", stage.display()));
+        }
+    } else if let Err(err) = fs::remove_dir_all(&stage) {
+        // holds only unpacked new files; backups a failed rollback left are beside it
         crate::log::write(&format!("update cleanup {}: {err}", stage.display()));
     }
     result
 }
 
-/// Deletes what a previous update left behind: renamed-aside files and staging folders.
-/// Returns whether everything was removed.
+/// Deletes what completed updates left behind: their staging folders and the backups
+/// named after them. Returns whether all of that was removed.
 pub fn clean_up(bundle: &Path) -> bool {
     let Ok(entries) = fs::read_dir(bundle) else {
         return true;
     };
+    let entries: Vec<_> = entries.flatten().collect();
     let mut clean = true;
-    for entry in entries.flatten() {
-        let file_name = entry.file_name();
-        let Some(name) = file_name.to_str() else {
+    for stage in &entries {
+        let stage_name = stage.file_name();
+        let Some(stage_name) = stage_name.to_str() else {
             continue;
         };
-        let leftover = name.starts_with(STAGE_PREFIX)
-            || name.strip_suffix(ASIDE_SUFFIX).is_some_and(managed_name);
-        if leftover && remove_any(&entry.path()).is_err() {
+        let completed = stage_name.starts_with(STAGE_PREFIX)
+            && stage.file_type().is_ok_and(|kind| kind.is_dir())
+            && stage.path().join(COMPLETE_MARKER).is_file();
+        if !completed {
+            continue;
+        }
+        let suffix = aside_suffix(stage_name.as_ref());
+        let mut removed = true;
+        for entry in &entries {
+            let backup = entry
+                .file_name()
+                .to_str()
+                .zip(suffix.to_str())
+                .and_then(|(name, suffix)| name.strip_suffix(suffix))
+                .is_some_and(managed_name);
+            if backup && remove_any(&entry.path()).is_err() {
+                removed = false;
+            }
+        }
+        // the folder goes last: without it the remaining backups have no owner
+        if !removed || fs::remove_dir_all(stage.path()).is_err() {
             clean = false;
         }
     }
@@ -339,21 +375,86 @@ mod tests {
         fs::remove_dir_all(bundle).unwrap();
     }
 
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn cleanup_leaves_interrupted_and_legacy_leftovers() {
+        let bundle = temp_dir();
+        let kept = [
+            ".tbis-update-interrupted",
+            "libmpv-2.dll.old",
+            "libmpv-2.dll.tbis-update-interrupted.old",
+            "tbis.exe.old",
+            "tbis.exe.tbis-update-interrupted.old",
+        ];
+        fs::create_dir(bundle.join(kept[0])).unwrap();
+        for name in &kept[1..] {
+            fs::write(bundle.join(name), "backup").unwrap();
+        }
+        // a completed update beside them
+        let done = bundle.join(".tbis-update-done");
+        fs::create_dir(&done).unwrap();
+        fs::write(done.join(COMPLETE_MARKER), "").unwrap();
+        fs::write(bundle.join("tbis.exe.tbis-update-done.old"), "backup").unwrap();
+
+        assert!(clean_up(&bundle));
+        assert_eq!(names_in(&bundle), kept);
+        fs::remove_dir_all(bundle).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_backup_that_cannot_be_removed_keeps_its_marker_for_a_retry() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let bundle = temp_dir();
+        let done = bundle.join(".tbis-update-done");
+        fs::create_dir(&done).unwrap();
+        fs::write(done.join(COMPLETE_MARKER), "").unwrap();
+        let locked = bundle.join("licenses.tbis-update-done.old");
+        fs::create_dir(&locked).unwrap();
+        fs::write(locked.join("COPYING"), "backup").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+
+        assert!(!clean_up(&bundle));
+        assert!(done.join(COMPLETE_MARKER).is_file() && locked.exists());
+
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(clean_up(&bundle));
+        assert!(names_in(&bundle).is_empty());
+        fs::remove_dir_all(bundle).unwrap();
+    }
+
     #[test]
     fn installs_new_files_and_cleans_up_old_ones_later() {
         let bundle = temp_dir();
         fs::write(bundle.join("tbis.exe"), "old").unwrap();
         fs::write(bundle.join("config.json"), "mine").unwrap();
+        fs::write(bundle.join("other.dll.old"), "mine").unwrap();
+        fs::create_dir(bundle.join(".tbis-update-mine")).unwrap();
         install(&bundle, &zip_of(&BASE, &[])).unwrap();
         assert_eq!(fs::read(bundle.join("tbis.exe")).unwrap(), b"new");
-        assert_eq!(fs::read(bundle.join("tbis.exe.old")).unwrap(), b"old");
+        let backup = names_in(&bundle)
+            .into_iter()
+            .find(|name| name.starts_with("tbis.exe.tbis-update-"))
+            .unwrap();
+        assert_eq!(fs::read(bundle.join(&backup)).unwrap(), b"old");
         assert_eq!(
             fs::read(bundle.join("licenses/mpv/COPYING")).unwrap(),
             b"new"
         );
         assert_eq!(fs::read(bundle.join("config.json")).unwrap(), b"mine");
-        clean_up(&bundle);
-        assert!(!bundle.join("tbis.exe.old").exists());
+        assert!(clean_up(&bundle));
+        assert!(!bundle.join(&backup).exists());
+        assert_eq!(fs::read(bundle.join("other.dll.old")).unwrap(), b"mine");
+        assert!(bundle.join(".tbis-update-mine").is_dir());
         assert_eq!(fs::read(bundle.join("tbis.exe")).unwrap(), b"new");
         fs::remove_dir_all(bundle).unwrap();
     }
@@ -371,8 +472,10 @@ mod tests {
         assert!(swap(&bundle, &stage, &names).is_err());
         assert_eq!(fs::read(bundle.join("tbis.exe")).unwrap(), b"old exe");
         assert_eq!(fs::read(bundle.join("libmpv-2.dll")).unwrap(), b"old dll");
-        assert!(!bundle.join("tbis.exe.old").exists());
-        assert!(!bundle.join("libmpv-2.dll.old").exists());
+        assert_eq!(
+            names_in(&bundle),
+            [".tbis-update-test", "libmpv-2.dll", "tbis.exe"]
+        );
         fs::remove_dir_all(bundle).unwrap();
     }
 }
