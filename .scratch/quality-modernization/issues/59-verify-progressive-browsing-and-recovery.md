@@ -5,7 +5,7 @@
 **Phase:** 5 — Home, Library and Series recovery  
 **Model:** V — Phase verifier, with native tester where required  
 **Type:** Verification gate  
-**Status:** ready-for-agent
+**Status:** done — PASS (macOS)
 
 **Blocked by:**
 - [46: Show Continue Watching without waiting for Home](46-show-continue-watching-without-waiting-for-home.md)
@@ -28,9 +28,9 @@ Use the baseline fixture. Delay each row in turn, invert response order, fail di
 
 ## Acceptance criteria
 
-- [ ] Record first actionable Continue Watching times, partial content, deduplication, retry scope, sort rollback, season positioning and stale-response handling.
-- [ ] Check Hero pause, reduced motion, inactive windows, one-slide and missing-art cases on a freshly compiled build. Include default and Modern layouts.
-- [ ] Record a pass or hold decision against every phase ticket, including unavailable native checks and the owner of each open risk.
+- [x] Record first actionable Continue Watching times, partial content, deduplication, retry scope, sort rollback, season positioning and stale-response handling.
+- [x] Check Hero pause, reduced motion, inactive windows, one-slide and missing-art cases on a freshly compiled build. Include default and Modern layouts.
+- [x] Record a pass or hold decision against every phase ticket, including unavailable native checks and the owner of each open risk.
 
 ## Verification protocol
 
@@ -38,4 +38,4 @@ Review the combined phase diff and the acceptance lists of all phase tickets. Ad
 
 ## Evidence and decision
 
-Pending. No checks recorded yet.
+PASS on macOS with recorded gaps (2026-12-23). [Evidence](../evidence/59-phase5-gate.md).

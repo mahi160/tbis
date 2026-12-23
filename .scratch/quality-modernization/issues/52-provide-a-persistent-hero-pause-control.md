@@ -5,7 +5,7 @@
 **Phase:** 5 — Home, Library and Series recovery  
 **Model:** S — Luna / Haiku  
 **Type:** Implementation  
-**Status:** ready-for-agent
+**Status:** done
 
 **Blocked by:** [45: Verify navigation and search restoration](45-verify-navigation-and-search-restoration.md)
 
@@ -21,3 +21,7 @@ Use the shared button family. Keep manual pause distinct from temporary hover; p
 ## Handoff
 
 Read the [working agreement](../PLAN.md#working-agreement) and only the relevant callers. Make this slice only. Hand off the changed behavior and any uncertainty to [59: Verify progressive browsing and recovery](59-verify-progressive-browsing-and-recovery.md). Do not run a build, test suite, lint or screenshot pass for this ticket.
+
+### Implementation
+
+A pause/resume button (icon-only, through `components/button.rs`) sits beside the dots. Not offered for one slide or with reduced motion. Behavior is for gate 59 to verify.
