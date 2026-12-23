@@ -4,6 +4,8 @@ status: superseded by ADR-0007
 
 # Reach a Jellyfin server over a tailnet using the `tailscale` crate, not the Tailscale app
 
+> Historical experiment: superseded by ADR-0007, [Reach a Jellyfin server over a tailnet by embedding libtailscale](0007-embed-libtailscale-for-tailnet-access.md), which was later withdrawn. Neither embedded Tailscale experiment is active; the text below records the original decision.
+
 Some users run Jellyfin behind Tailscale instead of exposing it publicly. Today that means installing the separate Tailscale app before tbis can reach the server. Instead, tbis links the official `tailscale` crate (`tailscale/tailscale-rs`, BSD-3-Clause) directly. At login, an "Connect to Tailscale" option starts a `Device` with no auth key, polls `Device::is_authorized()` for the resulting login URL, and shows it as a QR code and a clickable link. Once the user finishes the browser login, the device is authorized and its keys are persisted to a file in the app's data directory, so this only happens once.
 
 Because `tailscale-rs` runs an entirely userspace network stack (no TUN interface, no root, nothing installed system-wide), only code that calls `Device::tcp_connect` directly can reach the tailnet. tbis therefore runs a small local HTTP proxy (`127.0.0.1:<port>`) inside the app that bridges each request to `Device::tcp_connect`, and points both the `reqwest` client (Jellyfin API) and libmpv's `--http-proxy` option (ADR-0001: mpv does its own networking in-process) at it.

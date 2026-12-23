@@ -85,19 +85,28 @@ impl AppView {
             let installed = cx
                 .background_spawn(async move { update::install(http, &update).await })
                 .await;
-            let result = installed.map(|()| update::relaunch());
-            this.update_in(cx, |_, window, cx| match result {
-                Ok(Ok(())) => cx.quit(),
-                Ok(Err(err)) => {
-                    crate::log::write(&format!("relaunch after update failed: {err}"));
-                    let note = Notification::info(
-                        "The update is installed. Quit and reopen tbis to finish.",
-                    );
-                    window.push_notification(note, cx);
-                }
-                Err(err) => {
+            this.update_in(cx, |this, window, cx| {
+                if let Err(err) = installed {
                     let note = Notification::error(format!("Update failed: {err}"));
                     window.push_notification(note, cx);
+                    return;
+                }
+                if !this.mpv_conf.update(cx, MpvConfigDraft::flush) {
+                    let note = Notification::info(
+                        "The update is installed. Recover your mpv.conf edits, then quit and reopen tbis.",
+                    );
+                    window.push_notification(note, cx);
+                    return;
+                }
+                match update::relaunch() {
+                    Ok(()) => cx.quit(),
+                    Err(err) => {
+                        crate::log::write(&format!("relaunch after update failed: {err}"));
+                        let note = Notification::info(
+                            "The update is installed. Quit and reopen tbis to finish.",
+                        );
+                        window.push_notification(note, cx);
+                    }
                 }
             })
             .ok();

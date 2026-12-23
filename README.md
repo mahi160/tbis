@@ -106,12 +106,18 @@ These numbers are rough. Energy Impact is an estimate from macOS, not a measurem
 
 ## Build from source
 
-On macOS, you need Rust and Homebrew's mpv (`brew install mpv`).
+On macOS, you need stable Rust and Homebrew. From the repository root, use the same native prerequisites and libarchive discovery path as Release CI:
 
 ```sh
+brew install mpv pkgconf
+export PKG_CONFIG_PATH="$(brew --prefix libarchive)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+cargo build --release --locked
+cargo test --release --locked
 cargo run --release         # run straight from the build
 sh scripts/bundle.sh        # build a self-contained target/tbis.app
 ```
+
+Homebrew does not link libarchive into its prefix, but mpv's pkg-config metadata requires it. The export makes it discoverable in the current shell while preserving any existing `PKG_CONFIG_PATH`; no global linking or hardcoded Homebrew path is needed.
 
 On Windows, run this in PowerShell 7 from an x64 Visual Studio developer environment. See [Windows builds and releases](docs/windows-build.md) for prerequisites:
 
@@ -142,6 +148,13 @@ cargo test --release --locked
 The Linux CI job uses the same Ubuntu version, native dependencies, and Rust toolchain. The setup installs the native compiler, CMake for AWS-LC, Fontconfig and XCB/XKB for GPUI, and libmpv for playback. Ubuntu's `libmpv-dev` also pulls in the Wayland and EGL development packages. The current Cargo build does not use `vendor/libtailscale`, so submodule initialization and Go are not required.
 
 This is a build and test check, not verification of playback on a Linux desktop. See the [unpublished Flatpak candidate instructions](docs/linux-flatpak-candidate.md) for native Wayland testing.
+
+### Platform development notes
+
+The two ADRs numbered 0007 describe different work; refer to them by title:
+
+- [Render Windows video beneath gpui with D3D11 and DirectComposition](docs/adr/0007-windows-video-surface.md) is proposed pending native hardware evidence. Use [Windows builds and releases](docs/windows-build.md) for current native build requirements.
+- [Reach a Jellyfin server over a tailnet by embedding libtailscale](docs/adr/0007-embed-libtailscale-for-tailnet-access.md) is withdrawn; the earlier [tailscale-rs experiment](docs/adr/0005-embed-tailscale-rs-for-tailnet-access.md) is superseded. Neither embedded Tailscale experiment is active. The retained `vendor/libtailscale` submodule is not used by the current Cargo build on any platform; its historical Go and submodule setup is not a native build prerequisite.
 
 ## Releases
 

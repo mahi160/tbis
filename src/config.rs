@@ -46,10 +46,10 @@ pub struct ItemPlaybackPrefs {
     pub subtitle_delay: Option<f64>,
 }
 
-/// Audio/subtitle memory across the whole app: exact per-item picks, a per-series
+/// One account's audio/subtitle and playback memory: exact per-item picks, a per-series
 /// language (an Episode never played before still comes up in the language the rest
 /// of its Series was watched in, without dragging that pick into an unrelated Series
-/// or Movie), and an app-wide language of last resort for content with no series
+/// or Movie), and an account-wide language of last resort for content with no series
 /// (Movies) or no pick yet.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct TrackPrefs {
@@ -78,8 +78,21 @@ pub struct Config {
     pub series_sort: Sort,
     #[serde(default = "full_volume")]
     pub volume: f64,
-    #[serde(default)]
-    pub track_prefs: TrackPrefs,
+    /// Track memory per server URL, then Jellyfin user id (never the token).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    account_track_prefs: HashMap<String, HashMap<String, TrackPrefs>>,
+    /// The one shared memory of older versions. `load` moves it to the saved session's
+    /// account, or to `unowned_track_prefs` without one.
+    #[serde(
+        default,
+        rename = "track_prefs",
+        skip_serializing_if = "Option::is_none"
+    )]
+    legacy_track_prefs: Option<TrackPrefs>,
+    /// Older memory saved with no session: its owner is unknown, so it is kept on disk
+    /// but never applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unowned_track_prefs: Option<TrackPrefs>,
     #[serde(default)]
     pub muted: bool,
     /// Settings' preferred languages; below per-item/per-Series memory, above the
@@ -394,6 +407,40 @@ impl WindowState {
     }
 }
 
+impl Config {
+    /// The signed-in account's track memory; empty for a new account or signed out.
+    pub fn track_prefs(&self) -> TrackPrefs {
+        self.session
+            .as_ref()
+            .and_then(|s| self.account_track_prefs.get(&s.server)?.get(&s.user_id))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Remembers `prefs` for the signed-in account; dropped when signed out.
+    pub fn set_track_prefs(&mut self, prefs: TrackPrefs) {
+        if let Some(session) = &self.session {
+            self.account_track_prefs
+                .entry(session.server.clone())
+                .or_default()
+                .insert(session.user_id.clone(), prefs);
+        }
+    }
+
+    /// Older versions recorded no owner and kept the memory across logouts, so it may
+    /// mix several accounts' picks; all of it goes to the saved session's account.
+    fn claim_legacy_track_prefs(&mut self) {
+        let Some(legacy) = self.legacy_track_prefs.take() else {
+            return;
+        };
+        if self.session.is_some() {
+            self.set_track_prefs(legacy);
+        } else {
+            self.unowned_track_prefs = Some(legacy);
+        }
+    }
+}
+
 fn full_volume() -> f64 {
     100.
 }
@@ -409,7 +456,10 @@ pub fn load() -> Config {
 fn load_from(path: &Path) -> Config {
     match fs::read(path) {
         Ok(bytes) => match serde_json::from_slice::<Config>(&bytes) {
-            Ok(config) if !config.device_id.is_empty() => config,
+            Ok(mut config) if !config.device_id.is_empty() => {
+                config.claim_legacy_track_prefs();
+                config
+            }
             Ok(_) => failed_config("configuration has an empty device identity"),
             Err(_) => failed_config("configuration is invalid JSON"),
         },
@@ -427,7 +477,9 @@ fn defaults() -> Config {
         movies_sort: Sort::default(),
         series_sort: Sort::default(),
         volume: full_volume(),
-        track_prefs: TrackPrefs::default(),
+        account_track_prefs: HashMap::new(),
+        legacy_track_prefs: None,
+        unowned_track_prefs: None,
         muted: false,
         language: LanguagePref::default(),
         window: None,
@@ -464,14 +516,15 @@ pub fn save(config: &Config) -> io::Result<()> {
     save_to(config, &path())
 }
 
-/// Drops the session in memory and on disk. `Err` is the user-facing reason logout is
-/// not durably complete: the saved session may remain on disk.
+/// Drops the session and its recent searches in memory and on disk. `Err` is the
+/// user-facing reason logout is not durably complete: the saved session may remain on disk.
 pub fn forget_session(config: &mut Config) -> Result<(), String> {
     forget_session_at(config, &path())
 }
 
 fn forget_session_at(config: &mut Config, path: &Path) -> Result<(), String> {
     config.session = None;
+    config.recent_searches.clear();
     save_to(config, path).map_err(|err| {
         format!("Logout is not durably complete: the saved session may remain on disk ({err}).")
     })
@@ -709,6 +762,113 @@ mod tests {
             "leaves the user's mpv.conf in charge"
         );
         assert_eq!(exclusive(true).as_deref(), Some("yes"));
+    }
+
+    fn account(server: &str, user_id: &str) -> Option<Session> {
+        Some(Session {
+            server: server.into(),
+            user_id: user_id.into(),
+            user_name: "Me".into(),
+            token: TOKEN.into(),
+        })
+    }
+
+    fn prefs_with_pick(audio: i64) -> super::TrackPrefs {
+        serde_json::from_value(serde_json::json!({
+            "memory": {"item": {"audio": audio, "subtitle": null}},
+            "series": {"show": {"audio": "jpn", "subtitle": null}},
+            "global": {}
+        }))
+        .unwrap()
+    }
+
+    fn picked(config: &Config) -> Option<i64> {
+        config.track_prefs().memory.get("item")?.audio
+    }
+
+    #[test]
+    fn logout_clears_recent_searches_and_keeps_device_settings() {
+        let path = temp_path();
+        let mut config = signed_in();
+        config.recent_searches = vec!["private title".into()];
+        config.theme = Some("picked theme".into());
+        config.window = Some(WindowState {
+            bounds: Bounds::new(point(px(1.), px(2.)), size(px(900.), px(600.))),
+            maximized: true,
+        });
+        let device_id = config.device_id.clone();
+        save_to(&config, &path).unwrap();
+
+        forget_session_at(&mut config, &path).unwrap();
+
+        assert!(config.recent_searches.is_empty());
+        let restarted = load_from(&path);
+        assert!(restarted.recent_searches.is_empty());
+        assert_eq!(restarted.theme.as_deref(), Some("picked theme"));
+        assert_eq!(restarted.device_id, device_id);
+        assert!(restarted.window.is_some_and(|w| w.maximized));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn track_memory_belongs_to_one_server_and_user() {
+        let path = temp_path();
+        let mut config = defaults();
+        config.session = account("http://one", "a");
+        config.set_track_prefs(prefs_with_pick(1));
+        for (server, user) in [("http://one", "b"), ("http://two", "a")] {
+            config.session = account(server, user);
+            assert_eq!(picked(&config), None, "{server} {user}");
+            assert!(config.track_prefs().series.is_empty());
+        }
+        config.set_track_prefs(prefs_with_pick(2));
+
+        forget_session_at(&mut config, &path).unwrap();
+        assert_eq!(picked(&config), None, "signed out");
+        config.set_track_prefs(prefs_with_pick(9));
+
+        let mut restarted = load_from(&path);
+        restarted.session = account("http://one", "a");
+        assert_eq!(picked(&restarted), Some(1));
+        restarted.session = account("http://two", "a");
+        assert_eq!(picked(&restarted), Some(2));
+        fs::remove_file(path).unwrap();
+    }
+
+    /// A config file as older versions wrote it: one shared `track_prefs` map.
+    fn legacy_file(session: Option<Session>) -> PathBuf {
+        let path = temp_path();
+        let mut json = serde_json::to_value(defaults()).unwrap();
+        json["session"] = serde_json::to_value(session).unwrap();
+        json["track_prefs"] = serde_json::to_value(prefs_with_pick(7)).unwrap();
+        fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        path
+    }
+
+    #[test]
+    fn legacy_track_memory_goes_to_the_saved_account_only() {
+        let path = legacy_file(account("http://one", "a"));
+        let mut config = load_from(&path);
+        assert_eq!(picked(&config), Some(7));
+        save_to(&config, &path).unwrap();
+        config = load_from(&path);
+        assert_eq!(picked(&config), Some(7));
+        config.session = account("http://one", "b");
+        assert_eq!(picked(&config), None);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn unowned_legacy_track_memory_is_kept_but_never_applied() {
+        let path = legacy_file(None);
+        let mut config = load_from(&path);
+        config.session = account("http://one", "a");
+        assert_eq!(picked(&config), None);
+        save_to(&config, &path).unwrap();
+        assert_eq!(picked(&load_from(&path)), None);
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["unowned_track_prefs"]["memory"]["item"]["audio"], 7);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

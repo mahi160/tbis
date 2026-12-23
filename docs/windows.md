@@ -1,12 +1,12 @@
 # Windows validation status
 
-The owner reports that Windows playback is working. The tested app version, GPU, driver and codecs have not been recorded, so this confirms a working playback report, not the acceptance matrix below. Detailed UI, login, network playback, GPU interoperability, SMTC/power/cursor checks and screenshots remain **unverified**. The Windows video architecture remains [proposed in ADR-0007](adr/0007-windows-video-surface.md) until those results are recorded; the CI self-test is GPU-free.
+The owner reports that Windows playback is working. The tested app version, GPU, driver and codecs have not been recorded, so this confirms a working playback report, not the acceptance matrix below. Detailed UI, login, network playback, GPU interoperability, SMTC/power/cursor checks and screenshots remain **unverified**. The Windows video architecture remains [proposed in ADR-0007: Render Windows video beneath gpui with D3D11 and DirectComposition](adr/0007-windows-video-surface.md) until those results are recorded; the CI self-test is GPU-free.
 
 Build steps, toolchain and CI status are in [Windows builds and releases](windows-build.md). Application release cross-building from macOS remains blocked by gpui's Windows-host-only HLSL generation (`shaders_bytes.rs` is not produced there).
 
 ## Logs
 
-tbis has no console on Windows; it writes its log to `%APPDATA%\tbis\tbis.log` (`%APPDATA%\tbis-dev\` for an unbundled `cargo run`), so a read-only install folder still gets one. Each launch moves the previous run's log to `tbis.previous.log` beside it, so the log of a crashed or failed run survives one relaunch. Attach both to a bug report.
+tbis has no console on Windows; it writes its log to `%APPDATA%\tbis\tbis.log` (`%APPDATA%\tbis-dev\` for an unbundled `cargo run`), so a read-only install folder still gets one. Each launch moves the previous run's log to `tbis.previous.log` beside it, so the log of a crashed or failed run survives one relaunch. Attach both to a bug report. Only one instance runs per data folder: a second launch waits up to 5 seconds for the first to exit, then quits without a window and leaves both logs alone.
 
 ## Portability audit
 

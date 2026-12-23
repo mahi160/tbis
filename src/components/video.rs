@@ -4,6 +4,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::spinner::Spinner;
@@ -353,8 +354,14 @@ pub fn hover_reveal(
     )
 }
 
-/// Scrub-preview tile cropped from a sprite sheet at `offset` px, already scaled.
-pub fn sprite_thumb(url: String, tile: Size<f32>, sprite: Size<f32>, offset: Point<f32>) -> Div {
+/// Scrub-preview tile cropped from a sprite sheet at `offset` px, already scaled;
+/// empty while `image` is missing.
+pub fn sprite_thumb(
+    image: Option<Arc<RenderImage>>,
+    tile: Size<f32>,
+    sprite: Size<f32>,
+    offset: Point<f32>,
+) -> Div {
     div()
         .w(px(tile.width))
         .h(px(tile.height))
@@ -362,12 +369,12 @@ pub fn sprite_thumb(url: String, tile: Size<f32>, sprite: Size<f32>, offset: Poi
         .overflow_hidden()
         .relative()
         .shadow(shadow::lg())
-        .child(
-            img(url)
+        .children(image.map(|image| {
+            img(image)
                 .absolute()
                 .top(px(-offset.y))
                 .left(px(-offset.x))
                 .w(px(sprite.width))
-                .h(px(sprite.height)),
-        )
+                .h(px(sprite.height))
+        }))
 }

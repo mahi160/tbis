@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use gpui_kit::http_client::{AsyncBody, HttpClient, Method, Request, Url};
+use gpui_kit::http_client::{
+    AsyncBody, HttpClient, HttpRequestExt as _, Method, RedirectPolicy, Request, Url,
+};
 use serde::Deserialize;
 
 use super::types::{PublicUser, Session};
@@ -80,10 +82,18 @@ pub async fn login(
         .uri(format!("{server}/Users/AuthenticateByName"))
         .header("Content-Type", "application/json")
         .header("Authorization", auth_header(device_id, None))
+        // a 307/308 would replay the password at whatever address the server names
+        .follow_redirects(RedirectPolicy::NoFollow)
         .body(AsyncBody::from(body))
         .map_err(|_| not_jellyfin())?;
     let response = http.send(request).await.map_err(unreachable)?;
     let status = response.status();
+    if status.is_redirection() {
+        return Err(format!(
+            "The server redirected sign-in, so your password was not sent on. \
+             Open {server} in a browser, then enter the address it ends up at, up to /web."
+        ));
+    }
     if status.as_u16() == 401 {
         return Err("Incorrect username or password.".into());
     }
@@ -110,6 +120,14 @@ struct QuickConnectResult {
     code: String,
 }
 
+/// Quick Connect requests don't follow redirects; this never names the secret.
+fn quick_connect_redirected(server: &str) -> String {
+    format!(
+        "The server redirected Quick Connect, so sign-in was stopped. \
+         Open {server} in a browser, then enter the address it ends up at, up to /web."
+    )
+}
+
 /// Requests a fresh Quick Connect code; `(server, secret, code)`, `server` normalized
 /// so callers don't redo it for the poll/login calls that follow.
 pub async fn quick_connect_initiate(
@@ -126,10 +144,14 @@ pub async fn quick_connect_initiate(
         .method(Method::POST)
         .uri(format!("{server}/QuickConnect/Initiate"))
         .header("Authorization", auth_header(device_id, None))
+        .follow_redirects(RedirectPolicy::NoFollow)
         .body(AsyncBody::empty())
         .map_err(|_| "Quick Connect request failed.".to_string())?;
     let response = http.send(request).await.map_err(unreachable)?;
     let status = response.status();
+    if status.is_redirection() {
+        return Err(quick_connect_redirected(&server));
+    }
     if status.as_u16() == 401 {
         return Err("Quick Connect is turned off on this server.".into());
     }
@@ -151,6 +173,7 @@ pub async fn quick_connect_poll(
 ) -> Result<bool, String> {
     let request = Request::builder()
         .uri(format!("{server}/QuickConnect/Connect?secret={secret}"))
+        .follow_redirects(RedirectPolicy::NoFollow)
         .body(AsyncBody::empty())
         .map_err(|_| "Quick Connect request failed.".to_string())?;
     let response = http
@@ -158,6 +181,9 @@ pub async fn quick_connect_poll(
         .await
         .map_err(|_| "Cannot reach server.".to_string())?;
     let status = response.status();
+    if status.is_redirection() {
+        return Err(quick_connect_redirected(server));
+    }
     if status.as_u16() == 404 {
         return Err("Quick Connect code expired.".into());
     }
@@ -183,6 +209,8 @@ pub async fn quick_connect_login(
         .uri(format!("{server}/Users/AuthenticateWithQuickConnect"))
         .header("Content-Type", "application/json")
         .header("Authorization", auth_header(device_id, None))
+        // a 307/308 would replay the secret at whatever address the server names
+        .follow_redirects(RedirectPolicy::NoFollow)
         .body(AsyncBody::from(body))
         .map_err(|_| "Quick Connect failed.".to_string())?;
     let response = http
@@ -190,6 +218,9 @@ pub async fn quick_connect_login(
         .await
         .map_err(|_| "Cannot reach server.".to_string())?;
     let status = response.status();
+    if status.is_redirection() {
+        return Err(quick_connect_redirected(server));
+    }
     if !status.is_success() {
         return Err(format!(
             "Quick Connect sign-in failed (HTTP {}).",
@@ -209,9 +240,97 @@ pub async fn quick_connect_login(
 
 #[cfg(test)]
 mod tests {
-    use super::login;
+    use super::{login, quick_connect_initiate, quick_connect_login, quick_connect_poll};
     use crate::jellyfin::tests::fake_server;
+    use gpui_kit::http_client::{AsyncBody, HttpClient as _, Request};
+    use std::io::{BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
+    use std::net::TcpListener;
     use std::sync::Arc;
+
+    /// Answers the public-info probe and redirects everything else to `target`.
+    fn redirecting_server(status: u16, target: String) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut reader = BufReader::new(stream.unwrap());
+                let (mut head, mut line, mut length) = (String::new(), String::new(), 0);
+                while reader.read_line(&mut line).unwrap() > 2 {
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse().unwrap();
+                    }
+                    head.push_str(&line);
+                    line.clear();
+                }
+                reader.read_exact(&mut vec![0; length]).unwrap();
+                let response = if head.starts_with("GET /System/Info/Public") {
+                    let body = r#"{"Version":"10.10.0"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 {status} Redirect\r\nLocation: {target}/x\r\n\
+                         Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                };
+                reader.get_mut().write_all(response.as_bytes()).unwrap();
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// A second origin that nothing may reach; `untouched` checks for a pending connection.
+    fn second_origin() -> (TcpListener, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        (listener, url)
+    }
+
+    fn untouched(listener: &TcpListener) -> bool {
+        matches!(listener.accept(), Err(err) if err.kind() == ErrorKind::WouldBlock)
+    }
+
+    #[test]
+    fn credentials_are_never_sent_to_a_redirect_target() {
+        const SECRET: &str = "fake-quick-connect-secret";
+        let http = Arc::new(crate::http_client());
+        for status in [301, 302, 303, 307, 308] {
+            let (other, target) = second_origin();
+            let server = redirecting_server(status, target);
+            use futures::executor::block_on;
+
+            let errors = [
+                block_on(login(http.clone(), &server, "mahi", "fake-password", "dev")).unwrap_err(),
+                block_on(quick_connect_initiate(http.clone(), &server, "dev")).unwrap_err(),
+                block_on(quick_connect_poll(http.clone(), &server, SECRET)).unwrap_err(),
+                block_on(quick_connect_login(http.clone(), &server, SECRET, "dev")).unwrap_err(),
+            ];
+
+            assert!(untouched(&other), "{status} was followed");
+            for error in errors {
+                assert!(error.contains("redirected"), "{status}: {error}");
+                assert!(error.contains("up to /web"), "{status}: {error}");
+                assert!(!error.contains(SECRET) && !error.contains("fake-password"));
+            }
+        }
+
+        // control: without the policy the same client does follow, so the check can fail
+        let (other, target) = second_origin();
+        other.set_nonblocking(false).unwrap();
+        let server = redirecting_server(307, target);
+        let reached = std::thread::spawn(move || other.accept().is_ok());
+        let request = Request::builder()
+            .uri(format!("{server}/control"))
+            .body(AsyncBody::empty())
+            .unwrap();
+        let _ = futures::executor::block_on(http.send(request));
+        assert!(reached.join().unwrap());
+    }
 
     #[test]
     fn login_paths() {

@@ -235,11 +235,13 @@ impl Api {
     }
 
     /// Play details plus how to stream them: direct play unless `max_mbps` caps the
-    /// bitrate, in which case the server decides (and may hand back a transcode).
+    /// bitrate, in which case the server decides (and may hand back its own stream).
+    /// `burn` names the subtitle stream a conversion should draw into the picture.
     pub async fn playback_item(
         &self,
         item_id: &str,
         max_mbps: Option<u32>,
+        burn: impl FnOnce(&PlaybackItem) -> Option<i64>,
     ) -> Result<PlaybackItem> {
         let mut item: PlaybackItem = self
             .get(&format!(
@@ -249,7 +251,10 @@ impl Api {
             .await?;
         item.stream = match max_mbps {
             None => self.direct_stream(&item),
-            Some(mbps) => self.negotiate_stream(&item, mbps).await?,
+            Some(mbps) => {
+                let burn = burn(&item);
+                self.negotiate_stream(&mut item, mbps, burn).await?
+            }
         };
         Ok(item)
     }
@@ -263,12 +268,21 @@ impl Api {
                 item.media_source_id()
             ),
             transcode: None,
+            remux: false,
+            burned: None,
         }
     }
 
-    /// Asks the server (PlaybackInfo) how to play `item` under `mbps`: direct when
-    /// the source fits, else its HLS transcode.
-    async fn negotiate_stream(&self, item: &PlaybackItem, mbps: u32) -> Result<Stream> {
+    /// Asks the server (PlaybackInfo) how to play `item` under `mbps`: the file when
+    /// it may direct play, else the server's remux or transcode URL. Selects the media
+    /// source on `item` that the answer is for.
+    async fn negotiate_stream(
+        &self,
+        item: &mut PlaybackItem,
+        mbps: u32,
+        burn: Option<i64>,
+    ) -> Result<Stream> {
+        let requested = item.media_source_id().to_owned();
         let bitrate = u64::from(mbps) * 1_000_000;
         let body = serde_json::json!({
             "UserId": self.session.user_id,
@@ -279,7 +293,10 @@ impl Api {
             "StartTimeTicks": 0,
             "IsPlayback": true,
             "AutoOpenLiveStream": false,
-            "MediaSourceId": item.media_source_id(),
+            "MediaSourceId": requested,
+            "SubtitleStreamIndex": burn.unwrap_or(-1),
+            // text tracks too: a conversion carries no subtitle tracks of its own
+            "AlwaysBurnInSubtitleWhenTranscoding": true,
         });
         let request = self.json_request(
             Method::POST,
@@ -287,27 +304,45 @@ impl Api {
             body,
         )?;
         let info: PlaybackInfoResult = read_json(self.send(request).await?).await?;
-        let source = info
-            .media_sources
+        let offered = &info.media_sources;
+        // another source only when the item describes it: its ID, subtitles, tiles and
+        // tags must all come from the one that plays
+        let source = offered
             .iter()
-            .find(|s| s.id == item.media_source_id())
-            .or(info.media_sources.first())
+            .find(|s| s.id == requested)
+            .or_else(|| {
+                offered
+                    .iter()
+                    .find(|s| item.source_position(&s.id).is_some())
+            })
             .ok_or_else(|| anyhow!("Server offered no way to play this item"))?;
-        if source.supports_direct_play || source.supports_direct_stream {
+        // no position: the item lists no sources and `requested` is its own ID
+        item.selected_source = item.source_position(&source.id).unwrap_or_default();
+        // Direct Stream alone never opens the file: that would bypass the cap
+        if source.supports_direct_play {
             return Ok(self.direct_stream(item));
         }
         let url = source
             .transcoding_url
             .as_ref()
             .ok_or_else(|| anyhow!("Server can't stream this item under the bitrate cap"))?;
+        // reports and encoder cleanup can't reach the server's job without its ID
+        let session = info
+            .play_session_id
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| {
+                anyhow!("Server sent no playback session. Retry, or pick Original quality")
+            })?;
         Ok(Stream {
             url: format!("{}{url}", self.server),
-            transcode: Some(info.play_session_id.unwrap_or_default()),
+            transcode: Some(session),
+            remux: source.supports_direct_stream,
+            burned: burn,
         })
     }
 
     /// Ends the server's ffmpeg job for a transcode; Stopped alone may leave it running.
-    async fn stop_transcode(&self, play_session_id: &str) -> Result<()> {
+    pub async fn stop_transcode(&self, play_session_id: &str) -> Result<()> {
         let path = format!(
             "/Videos/ActiveEncodings?deviceId={}&playSessionId={play_session_id}",
             self.device_id
@@ -346,11 +381,7 @@ impl Api {
     /// Sidecar text subtitles mpv can't see in the stream mpv opens (not muxed into
     /// the container), each needing its own `sub-add` once that file is loaded.
     pub fn external_subtitles(&self, item: &PlaybackItem) -> Vec<ExternalSubtitle> {
-        let Some(source) = item
-            .media_sources
-            .iter()
-            .find(|m| m.id == item.media_source_id())
-        else {
+        let Some(source) = item.source() else {
             return Vec::new();
         };
         source
@@ -390,23 +421,25 @@ impl Api {
             Report::Stopped => "/Sessions/Playing/Stopped",
         };
         // a transcode's reports must carry the server's own session to reach its job
-        let session = item.stream.transcode.as_deref().unwrap_or(play_session_id);
+        let transcode = item.stream.transcode.as_deref();
+        let session = transcode.unwrap_or(play_session_id);
         let body = serde_json::json!({
             "ItemId": item.id,
             "MediaSourceId": item.media_source_id(),
             "PlaySessionId": session,
             "PositionTicks": seconds_to_ticks(seconds),
             "IsPaused": paused,
-            "PlayMethod": if item.stream.transcode.is_some() { "Transcode" } else { "DirectPlay" },
+            "PlayMethod": item.stream.play_method(),
             "CanSeek": true,
         });
-        let reported = self.request(Method::POST, path, body).await;
-        if let (Report::Stopped, Some(session)) = (report, &item.stream.transcode) {
+        let reported = self.request(Method::POST, path, body);
+        if let (Report::Stopped, Some(session)) = (report, transcode) {
             // Stopped alone does not end the server's ffmpeg job, even when it fails.
-            let stopped = self.stop_transcode(session).await;
+            // Sent together: Stopped can take seconds, and a quit doesn't wait that long.
+            let (reported, stopped) = futures::join!(reported, self.stop_transcode(session));
             return reported.and(stopped);
         }
-        reported
+        reported.await
     }
 
     /// Marks played (a Series: every Episode) or unplayed; either way the server
@@ -584,7 +617,7 @@ fn library_query(kind: Kind, sort: Sort, within: Option<&Library>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{Api, UserViewsResult, library_query};
-    use crate::jellyfin::tests::fake_server;
+    use crate::jellyfin::tests::{api_for, fake_server, scripted_server};
     use crate::jellyfin::{
         Item, Kind, Library, Person, PlaybackItem, Segment, SegmentKind, Session, SessionExpired,
         Sort, TrickplayInfo,
@@ -633,67 +666,64 @@ mod tests {
     }
 
     #[test]
-    fn stopped_transcodes_are_deleted_even_when_the_report_fails() {
+    fn stopped_and_the_encoder_delete_go_together_and_either_may_fail() {
         use std::io::{Read as _, Write as _};
         use std::net::TcpListener;
+        use std::sync::mpsc::channel;
         use std::time::Duration;
+
+        const STOPPED: &str = "POST /Sessions/Playing/Stopped HTTP/1.1";
+        const DELETE: &str = "DELETE /Videos/ActiveEncodings?deviceId=device&playSessionId=transcode-session HTTP/1.1";
+        let wait = Duration::from_secs(5);
 
         for (reported, stopped) in [(500, 204), (204, 500), (204, 204)] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let server = format!("http://{}", listener.local_addr().unwrap());
-            let (requests_tx, requests_rx) = std::sync::mpsc::channel();
+            let (requests_tx, requests) = channel();
+            // answers neither request until the test has seen both arrive
             std::thread::spawn(move || {
-                for status in [reported, stopped] {
-                    let (mut stream, _) = listener.accept().unwrap();
-                    stream
-                        .set_read_timeout(Some(Duration::from_secs(5)))
+                for stream in listener.incoming() {
+                    let mut stream = stream.unwrap();
+                    let requests_tx = requests_tx.clone();
+                    std::thread::spawn(move || {
+                        let mut buf = [0; 4096];
+                        let n = stream.read(&mut buf).unwrap();
+                        let request = String::from_utf8_lossy(&buf[..n]);
+                        let line = request.lines().next().unwrap().to_string();
+                        let status = if line == DELETE { stopped } else { reported };
+                        let (release, held) = channel::<()>();
+                        requests_tx.send((line, release)).unwrap();
+                        let _ = held.recv_timeout(Duration::from_secs(10));
+                        write!(
+                            stream,
+                            "HTTP/1.1 {status} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
                         .unwrap();
-                    let mut buf = [0; 4096];
-                    let n = stream.read(&mut buf).unwrap();
-                    let request = String::from_utf8_lossy(&buf[..n]);
-                    requests_tx
-                        .send(request.lines().next().unwrap().to_string())
-                        .unwrap();
-                    write!(
-                        stream,
-                        "HTTP/1.1 {status} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    )
-                    .unwrap();
+                    });
                 }
             });
-            let (tx, _rx) = futures::channel::mpsc::unbounded();
-            let session = Session {
-                server: server.clone(),
-                user_id: "user".into(),
-                user_name: "test".into(),
-                token: "test-token".into(),
-            };
-            let api = Api::new(
-                Arc::new(reqwest_client::ReqwestClient::new()),
-                session,
-                server,
-                "device".into(),
-                tx,
-            );
+            let (api, _expired) = api_for(&server);
             let mut item: PlaybackItem =
                 serde_json::from_value(serde_json::json!({"Id": "item"})).unwrap();
             item.stream.transcode = Some("transcode-session".into());
-            let result = futures::executor::block_on(api.report(
-                crate::jellyfin::Report::Stopped,
-                &item,
-                "fallback-session",
-                12.,
-                false,
-            ));
+            let report = std::thread::spawn(move || {
+                futures::executor::block_on(api.report(
+                    crate::jellyfin::Report::Stopped,
+                    &item,
+                    "fallback-session",
+                    12.,
+                    false,
+                ))
+            });
+
+            let mut held: Vec<_> = (0..2)
+                .map(|_| requests.recv_timeout(wait).expect("sent without waiting"))
+                .collect();
+            held.sort_by(|a, b| b.0.cmp(&a.0));
+            assert_eq!([held[0].0.as_str(), held[1].0.as_str()], [STOPPED, DELETE]);
+            drop(held);
+            let result = report.join().unwrap();
             assert_eq!(result.is_ok(), reported == 204 && stopped == 204);
-            assert_eq!(
-                requests_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-                "POST /Sessions/Playing/Stopped HTTP/1.1"
-            );
-            assert_eq!(
-                requests_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-                "DELETE /Videos/ActiveEncodings?deviceId=device&playSessionId=transcode-session HTTP/1.1"
-            );
             if reported == 500 {
                 assert_eq!(
                     result
@@ -704,6 +734,152 @@ mod tests {
                     500
                 );
             }
+        }
+    }
+
+    /// Item listing sources `a` then `b`, each with its own sidecar and format.
+    const TWO_SOURCES: &str = r#"{"Id":"item","MediaSources":[
+        {"Id":"a","MediaStreams":[{"Type":"Subtitle","Index":2,"IsExternal":true}]},
+        {"Id":"b","MediaStreams":[{"Type":"Video","Width":3840,"Height":2160},
+            {"Type":"Subtitle","Index":5,"IsExternal":true}]}]}"#;
+
+    /// Negotiates a capped play against a PlaybackInfo `response`, then reports
+    /// Stopped; returns the item and the requests after PlaybackInfo's.
+    fn negotiate(
+        response: serde_json::Value,
+    ) -> (
+        anyhow::Result<PlaybackItem>,
+        Vec<(String, serde_json::Value)>,
+    ) {
+        let (seen_tx, seen) = std::sync::mpsc::channel();
+        let server = scripted_server(move |request| {
+            if request.target.starts_with("/Items/item?") {
+                return (200, TWO_SOURCES.into());
+            }
+            if request.target == "/Items/item/PlaybackInfo" {
+                let body = request.json();
+                assert_eq!(body["MediaSourceId"], "a");
+                assert_eq!(body["SubtitleStreamIndex"], 5);
+                assert_eq!(body["AlwaysBurnInSubtitleWhenTranscoding"], true);
+                return (200, response.to_string());
+            }
+            seen_tx
+                .send((
+                    format!("{} {}", request.method, request.target),
+                    request.json(),
+                ))
+                .unwrap();
+            (204, String::new())
+        });
+        let (api, _expired) = api_for(&server);
+        let item = futures::executor::block_on(api.playback_item("item", Some(8), |_| Some(5)));
+        if let Ok(item) = &item {
+            let report = api.report(crate::jellyfin::Report::Stopped, item, "client", 1., false);
+            futures::executor::block_on(report).unwrap();
+        }
+        let mut requests: Vec<(String, serde_json::Value)> = seen.try_iter().collect();
+        requests.sort_by_key(|(line, _)| line.starts_with("DELETE"));
+        (item, requests)
+    }
+
+    #[test]
+    fn each_negotiated_route_opens_and_reports_what_it_is() {
+        // direct play, direct stream, URL offered, session ID, expected PlayMethod
+        for (play, stream, url, session, method) in [
+            (true, true, true, Some("srv"), "DirectPlay"),
+            (true, false, false, None, "DirectPlay"),
+            (false, true, true, Some("srv"), "DirectStream"),
+            (false, false, true, Some("srv"), "Transcode"),
+        ] {
+            let (item, requests) = negotiate(serde_json::json!({
+                "PlaySessionId": session,
+                "MediaSources": [{
+                    "Id": "a",
+                    "SupportsDirectPlay": play,
+                    "SupportsDirectStream": stream,
+                    "TranscodingUrl": url.then_some("/videos/item/main.m3u8"),
+                }],
+            }));
+            let item = item.unwrap();
+            let direct = method == "DirectPlay";
+            assert_eq!(
+                item.stream.url.ends_with("static=true&mediaSourceId=a"),
+                direct,
+                "{method}: {}",
+                item.stream.url
+            );
+            assert_eq!(requests[0].1["PlayMethod"], method);
+            // only a server stream has a track drawn into it
+            assert_eq!(item.stream.burned, (!direct).then_some(5));
+            assert_eq!(
+                requests[0].1["PlaySessionId"],
+                if direct { "client" } else { "srv" }
+            );
+            let deletes: Vec<_> = requests.iter().skip(1).map(|r| r.0.as_str()).collect();
+            if direct {
+                assert!(deletes.is_empty(), "{deletes:?}");
+            } else {
+                assert_eq!(
+                    deletes,
+                    ["DELETE /Videos/ActiveEncodings?deviceId=device&playSessionId=srv"]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unusable_routes_fail_before_any_report() {
+        let source = |stream: bool, url: Option<&str>| serde_json::json!({"Id": "a", "SupportsDirectStream": stream, "TranscodingUrl": url});
+        // Direct Stream alone must not open the file under a cap
+        let mut cases = vec![(
+            serde_json::json!({"PlaySessionId": "srv", "MediaSources": [source(true, None)]}),
+            "under the bitrate cap",
+        )];
+        for session in [None, Some(""), Some("  ")] {
+            for stream in [false, true] {
+                cases.push((
+                    serde_json::json!({
+                        "PlaySessionId": session,
+                        "MediaSources": [source(stream, Some("/main.m3u8"))],
+                    }),
+                    "no playback session",
+                ));
+            }
+        }
+        cases.push((
+            serde_json::json!({"MediaSources": [{"Id": "unknown", "SupportsDirectPlay": true}]}),
+            "no way to play",
+        ));
+        for (response, message) in cases {
+            let (item, requests) = negotiate(response);
+            let error = item.err().expect(message).to_string();
+            assert!(error.contains(message), "{error}");
+            assert!(requests.is_empty(), "{message}: {requests:?}");
+        }
+    }
+
+    #[test]
+    fn the_source_that_plays_is_the_one_described_and_reported() {
+        let play = |id: &str| serde_json::json!({"Id": id, "SupportsDirectPlay": true});
+        for (offered, selected, sidecar) in [
+            (vec![play("b")], "b", "/b/Subtitles/5/"),
+            (vec![play("unknown"), play("b")], "b", "/b/Subtitles/5/"),
+            (vec![play("b"), play("a")], "a", "/a/Subtitles/2/"),
+        ] {
+            let (item, requests) = negotiate(serde_json::json!({"MediaSources": offered}));
+            let item = item.unwrap();
+            assert_eq!(item.media_source_id(), selected);
+            assert!(
+                item.stream
+                    .url
+                    .ends_with(&format!("mediaSourceId={selected}"))
+            );
+            assert_eq!(requests[0].1["MediaSourceId"], selected);
+            assert_eq!(item.media_tags().contains(&"4K"), selected == "b");
+            let (api, _expired) = api_for("http://127.0.0.1:1");
+            let subtitles = api.external_subtitles(&item);
+            assert_eq!(subtitles.len(), 1);
+            assert!(subtitles[0].url.contains(sidecar), "{}", subtitles[0].url);
         }
     }
 

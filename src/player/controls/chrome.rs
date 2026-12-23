@@ -24,7 +24,7 @@ use super::super::{
     TogglePip, TogglePlaybackInfo,
 };
 use super::SPEEDS;
-use crate::player::logged;
+use crate::player::{logged, subtitles};
 
 /// Menu rows for `tracks`: (mpv track id, label, checked); `with_off` leads with "Off" (id None).
 fn track_choices(
@@ -92,7 +92,8 @@ impl PlayerView {
             .scrubbing
             .or(self.playback.hover_time)
             .map(|seconds| {
-                let preview = scrub_preview(self.trickplay_preview(seconds), format_time(seconds));
+                let preview =
+                    scrub_preview(self.trickplay_preview(seconds, cx), format_time(seconds));
                 (
                     (seconds / duration.max(1.)) as f32,
                     preview.into_any_element(),
@@ -253,7 +254,7 @@ impl PlayerView {
     }
 
     /// Scrub-preview thumbnail for `seconds`, cropped from the server's sprite sheet.
-    fn trickplay_preview(&self, seconds: f64) -> Option<AnyElement> {
+    fn trickplay_preview(&self, seconds: f64, cx: &mut Context<Self>) -> Option<AnyElement> {
         let item = self.playback.item.as_ref()?;
         let info = item.trickplay().filter(|i| i.width > 0 && i.height > 0)?;
         let (tile, x, y) = info.thumbnail_at(seconds);
@@ -263,9 +264,13 @@ impl PlayerView {
         let sprite_w = tile_w * info.tile_width as f32;
         let sprite_h = tile_h * info.tile_height as f32;
         let url = self.api.trickplay_tile_url(item, &info, tile);
+        let image = self
+            .playback
+            .scrub_tiles
+            .update(cx, |tiles, cx| tiles.get(url, &self.api, cx));
         Some(
             sprite_thumb(
-                url,
+                image,
                 size(tile_w, tile_h),
                 size(sprite_w, sprite_h),
                 point(x as f32 * scale, y as f32 * scale),
@@ -304,14 +309,18 @@ impl PlayerView {
                 true,
                 move |ix, cx| {
                     let track_id = choices[ix].0;
-                    this.update(cx, |this, _| this.select_track(kind, track_id))
+                    this.update(cx, |this, cx| this.select_track(kind, track_id, cx))
                         .ok();
                 },
                 self.on_menu_open(cx),
             ));
         }
-        // submenu: same tracks, mpv's `secondary-sid`
-        let secondary_choices = track_choices(&tracks, true, |t| t.secondary);
+        // submenu: mpv's `secondary-sid`, so only tracks mpv has itself
+        let mut own = tracks;
+        if let Some(item) = &self.playback.item {
+            own.retain(|t| subtitles::mpv_id(item, Some(t.id)).is_some());
+        }
+        let secondary_choices = track_choices(&own, true, |t| t.secondary);
         let secondary_options = secondary_choices
             .iter()
             .map(|(_, l, c)| (l.clone(), *c))
@@ -322,9 +331,9 @@ impl PlayerView {
             ("Secondary subtitles".into(), secondary_options),
             true,
             move |list, ix, cx| {
-                this.update(cx, |this, _| {
+                this.update(cx, |this, cx| {
                     if list == 0 {
-                        this.select_track(kind, choices[ix].0)
+                        this.select_track(kind, choices[ix].0, cx)
                     } else {
                         this.select_secondary_subtitle(secondary_choices[ix].0)
                     }

@@ -217,12 +217,12 @@ impl PlayerView {
     }
 
     fn cycle_audio(&mut self, _: &CycleAudio, window: &mut Window, cx: &mut Context<Self>) {
-        self.cycle_track(TrackKind::Audio);
+        self.cycle_track(TrackKind::Audio, cx);
         self.refocus(window, cx);
     }
 
     fn cycle_subtitle(&mut self, _: &CycleSubtitle, window: &mut Window, cx: &mut Context<Self>) {
-        self.cycle_track(TrackKind::Subtitle);
+        self.cycle_track(TrackKind::Subtitle, cx);
         self.refocus(window, cx);
     }
 
@@ -232,7 +232,7 @@ impl PlayerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.toggle_subtitle();
+        self.toggle_subtitle(cx);
         self.refocus(window, cx);
     }
 
@@ -608,10 +608,10 @@ impl PlayerView {
                 .join(" / "),
         };
         let method = self.playback.item.as_ref().map(|item| {
-            if item.stream.transcode.is_some() {
-                "Transcode"
-            } else {
-                "Direct play"
+            match item.stream.play_method() {
+                "DirectPlay" => "Direct play",
+                "DirectStream" => "Direct stream",
+                other => other,
             }
             .into()
         });
@@ -727,9 +727,8 @@ impl Render for PlayerView {
             )
         });
 
-        let pip_notice = self
-            .pip
-            .is_some()
+        // the error panel takes this spot
+        let pip_notice = (self.pip.is_some() && self.playback.error.is_none())
             .then(|| overlay_banner("Playing in Picture-in-Picture \u{b7} press P to return"));
         let buffering =
             (self.core_idle && !self.paused && self.pip.is_none() && self.playback.error.is_none())

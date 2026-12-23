@@ -68,6 +68,9 @@ pub enum FileEvent {
     FileLoaded,
     /// `Ok(true)` reached end of file, `Ok(false)` stopped otherwise.
     EndFile(Result<bool, String>),
+    /// Reading the stream logged a warning or error. Also sent for hiccups mpv
+    /// recovers from; a stream it gives up on still ends as `EndFile(Ok(true))`.
+    ReadFailed,
     /// Audio and subtitle tracks of the current file.
     Tracks(Vec<Track>),
     SubtitleAdded(Result<(), String>),
@@ -429,30 +432,59 @@ fn user_config_dir() -> Option<std::path::PathBuf> {
     path.is_file().then_some(dir)
 }
 
-fn user_config_path() -> std::path::PathBuf {
+pub fn user_config_path() -> std::path::PathBuf {
     crate::support_dir::app_support_dir()
         .join("mpv")
         .join("mpv.conf")
 }
 
-/// The user's mpv.conf text (Settings), empty when there is none.
-pub fn user_config() -> String {
-    std::fs::read_to_string(user_config_path()).unwrap_or_default()
+/// The user's mpv.conf text (Settings), empty when there is none. `Err` when it can't
+/// be read, and so must not be saved over.
+pub fn user_config() -> std::io::Result<String> {
+    match std::fs::read_to_string(user_config_path()) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        result => result,
+    }
 }
 
 /// Saves the user's mpv.conf; blank text removes it, so mpv runs on its defaults.
 pub fn save_user_config(text: &str) -> std::io::Result<()> {
-    let path = user_config_path();
+    save_user_config_to(user_config_path(), text)
+}
+
+fn save_user_config_to(path: std::path::PathBuf, text: &str) -> std::io::Result<()> {
+    use std::io::{ErrorKind, Write as _};
+
     if text.trim().is_empty() {
         return match std::fs::remove_file(&path) {
-            Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
+            Err(err) if err.kind() != ErrorKind::NotFound => Err(err),
             _ => Ok(()),
         };
     }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(path, text)
+    // a symlinked mpv.conf (dotfiles) stays a link: replace what it points to
+    let path = match std::fs::canonicalize(&path) {
+        Ok(target) => target,
+        Err(err) if err.kind() == ErrorKind::NotFound => path,
+        Err(err) => return Err(err),
+    };
+    // renaming over a file ignores its read-only bit and mode: check and carry them
+    let permissions = match std::fs::OpenOptions::new().write(true).open(&path) {
+        Ok(file) => Some(file.metadata()?.permissions()),
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    let tmp = path.with_extension("tbis-tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut file = std::fs::File::create_new(&tmp)?;
+    if let Some(permissions) = permissions {
+        file.set_permissions(permissions)?;
+    }
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, path)
 }
 
 #[derive(Clone, Copy)]
@@ -710,6 +742,94 @@ pub(crate) fn skip_frame(ctx: *mut mpv_render_context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("tbis-mpv-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn user_config_is_replaced_whole_or_not_at_all() {
+        let dir = temp_dir();
+        let path = dir.join("mpv").join("mpv.conf");
+        let save = |text: &str| save_user_config_to(path.clone(), text);
+        let read = || std::fs::read_to_string(&path).unwrap();
+
+        save("deband=yes").unwrap();
+        save("deband=no").unwrap();
+        assert_eq!(read(), "deband=no");
+
+        // the temporary file can't be written: the last valid version survives
+        let tmp = path.with_extension("tbis-tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(save("broken").is_err());
+        assert_eq!(read(), "deband=no");
+        std::fs::remove_dir(&tmp).unwrap();
+        std::fs::write(&tmp, "leftover of an interrupted save").unwrap();
+        save("deband=yes").unwrap();
+        assert_eq!(read(), "deband=yes");
+        assert!(!tmp.exists());
+
+        save(" \n").unwrap();
+        assert!(!path.exists());
+        save("").unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn user_config_keeps_its_permissions_and_symlink() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let dir = temp_dir();
+        let (target, link) = (dir.join("dotfile"), dir.join("mpv.conf"));
+        let mode = |mode| std::fs::Permissions::from_mode(mode);
+        std::fs::write(&target, "old").unwrap();
+        std::fs::set_permissions(&target, mode(0o600)).unwrap();
+        symlink(&target, &link).unwrap();
+
+        save_user_config_to(link.clone(), "new").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+        let saved = std::fs::metadata(&target).unwrap().permissions();
+        assert_eq!(saved.mode() & 0o777, 0o600);
+
+        std::fs::set_permissions(&target, mode(0o400)).unwrap();
+        assert!(save_user_config_to(link, "newer").is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Another program holding mpv.conf open: the save succeeds or the original stays whole.
+    #[cfg(windows)]
+    #[test]
+    fn user_config_held_by_another_program_is_saved_or_kept() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // FILE_SHARE_* masks: nothing, read, read+write, read+write+delete
+        for share in [0, 1, 3, 7] {
+            let dir = temp_dir();
+            let path = dir.join("mpv.conf");
+            std::fs::write(&path, "old=1").unwrap();
+            let holder = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(share)
+                .open(&path)
+                .unwrap();
+
+            let saved = save_user_config_to(path.clone(), "new=2");
+            drop(holder);
+
+            println!("share mode {share}: {saved:?}");
+            let expected = if saved.is_ok() { "new=2" } else { "old=1" };
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), expected, "{share}");
+            // once released, the next save works and leaves no temporary file
+            save_user_config_to(path.clone(), "new=3").unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "new=3");
+            assert!(!path.with_extension("tbis-tmp").exists());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
 
     /// The Player passes the Quality setting as a `profile` option before init (so the
     /// user's mpv.conf, loaded during init, still overrides it).
