@@ -4,6 +4,7 @@ use gpui_kit::component::v_flex;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::components::browse::{self, Cursor, Key, Move, reveal_nested, step};
 use crate::components::button::{VegaSize as _, ghost_button};
 use crate::components::episode::{episode_result, recent_query};
 use crate::components::image_cache::lru_images;
@@ -12,7 +13,7 @@ use crate::components::section::section;
 use crate::components::status::{Status, empty_panel, error_banner, inline_status};
 use crate::components::typography::section_heading;
 use crate::components::{OnClick, card};
-use crate::design::{gap, size};
+use crate::design::{gap, page, size};
 use crate::jellyfin::{Api, Item, Kind};
 use crate::library::LibraryView;
 use crate::nav::Nav;
@@ -29,6 +30,8 @@ pub enum SearchEvent {
     Pick(String),
     /// Recent searches changed; the app saves them.
     RecentChanged(Vec<String>),
+    /// The keyboard went up past the first result; the app focuses the field.
+    Leave,
 }
 
 /// One server request per category, in section order.
@@ -53,6 +56,14 @@ struct Category {
     fetch: Fetch,
     /// Kept with the category so a new query, which replaces it, cancels the retry.
     retry: Option<Task<()>>,
+}
+
+/// The keyboard's place in one section, and where its rows are on the page.
+struct Browse {
+    cursor: Cursor,
+    rows: ScrollHandle,
+    /// Cards per row, as last drawn.
+    columns: usize,
 }
 
 impl Category {
@@ -81,6 +92,8 @@ pub struct SearchView {
     query: String,
     /// In `KINDS` order.
     categories: [Category; 3],
+    /// Same order as `categories`; outlives them, so Back lands on the same result.
+    browse: [Browse; 3],
     /// Kept here so the position survives pages opened from the results; reset per query.
     scroll: ScrollHandle,
     /// Contains the recent list's controls; the app keeps Search open while focus is in it.
@@ -104,6 +117,11 @@ impl SearchView {
             recent,
             query: String::new(),
             categories: Default::default(),
+            browse: std::array::from_fn(|_| Browse {
+                cursor: Cursor::new(cx),
+                rows: ScrollHandle::new(),
+                columns: 1,
+            }),
             scroll: ScrollHandle::new(),
             recent_focus: cx.focus_handle(),
             _search: Task::ready(()),
@@ -118,6 +136,9 @@ impl SearchView {
         }
         self.query = query.clone();
         self.scroll.set_offset(Point::default());
+        for browse in &mut self.browse {
+            browse.cursor.clear();
+        }
         if query.chars().count() < MIN_CHARS {
             self.categories = Default::default();
             self._search = Task::ready(());
@@ -163,6 +184,68 @@ impl SearchView {
             Self::request(this, api, query, ix, cx.clone()).await;
         }));
         cx.notify();
+    }
+
+    /// Where the keyboard enters the results: the first section that has any.
+    pub fn first_result(&self) -> Option<&FocusHandle> {
+        let ix = self.categories.iter().position(|c| !c.items.is_empty())?;
+        Some(self.browse[ix].cursor.focus_handle())
+    }
+
+    fn cursor_index(&self, ix: usize) -> Option<usize> {
+        let items = self.categories[ix].items.iter().map(|i| i.id.as_str());
+        self.browse[ix].cursor.index(items)
+    }
+
+    fn key(&mut self, ix: usize, key: Key, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(at) = self.cursor_index(ix) else {
+            return;
+        };
+        let items = &self.categories[ix].items;
+        match key {
+            Key::Move(to) => {
+                let columns = self.browse[ix].columns;
+                if let Some(next) = step(at, items.len(), columns, to) {
+                    self.browse[ix].cursor.set(&items[next].id, next);
+                } else {
+                    let filled = |i: &usize| !self.categories[*i].items.is_empty();
+                    let section = match to {
+                        Move::Up => (0..ix).rev().find(filled),
+                        Move::Down => (ix + 1..self.categories.len()).find(filled),
+                        Move::Left | Move::Right => return,
+                    };
+                    match section {
+                        Some(section) => {
+                            let cursor = &mut self.browse[section].cursor;
+                            cursor.reveal_next();
+                            cursor.focus_handle().focus(window, cx);
+                        }
+                        None if matches!(to, Move::Up) => cx.emit(SearchEvent::Leave),
+                        None => return,
+                    }
+                }
+                cx.notify();
+            }
+            Key::Open => cx.emit(Nav::Open(items[at].clone())),
+            // Episode results only open
+            Key::Play if KINDS[ix] != Kind::Episode => cx.emit(Nav::Play(items[at].clone())),
+            Key::Play => {}
+        }
+    }
+
+    /// Category `ix`'s results as one Tab stop.
+    fn browsable(&self, ix: usize, body: impl IntoElement, cx: &mut Context<Self>) -> AnyElement {
+        let this = cx.entity().downgrade();
+        browse::group(
+            ("search-browse", ix),
+            &self.browse[ix].cursor,
+            move |key, window, cx| {
+                this.update(cx, |this, cx| this.key(ix, key, window, cx))
+                    .ok();
+            },
+        )
+        .child(body)
+        .into_any_element()
     }
 
     pub fn has_recent(&self) -> bool {
@@ -231,49 +314,76 @@ impl SearchView {
         note: Option<AnyElement>,
         ix: usize,
         (columns, card_width): (usize, Pixels),
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let items = &self.categories[ix].items;
+        let focused = self
+            .cursor_index(ix)
+            .filter(|_| self.browse[ix].cursor.shown(window));
         let mut cards = Vec::with_capacity(items.len());
-        for item in items {
+        for (at, item) in items.iter().enumerate() {
             let item_ = item.clone();
-            let on_click: OnClick = Box::new(
-                cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(Nav::Open(item_.clone()))),
-            );
+            let on_click: OnClick = Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.browse[ix].cursor.set(&item_.id, at);
+                cx.emit(Nav::Open(item_.clone()))
+            }));
             let item_ = item.clone();
-            let on_play: OnClick = Box::new(
-                cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(Nav::Play(item_.clone()))),
-            );
+            let on_play: OnClick = Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.browse[ix].cursor.set(&item_.id, at);
+                cx.emit(Nav::Play(item_.clone()))
+            }));
+            let slot = card::CardSlot {
+                width: card_width,
+                focused: focused == Some(at),
+            };
             cards.push(card::poster_card(
-                &self.api, item, card_width, on_play, on_click, cx,
+                &self.api, item, slot, on_play, on_click, window, cx,
             ));
         }
-        self.result_section(title, note, ix, card_grid(cards, columns), cx)
+        let grid = card_grid(cards, columns)
+            .id(("search-rows", ix))
+            .track_scroll(&self.browse[ix].rows);
+        let grid = self.browsable(ix, grid, cx);
+        self.result_section(title, note, ix, grid, cx)
     }
 
     fn episode_section(
         &self,
         note: Option<AnyElement>,
         ix: usize,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let items = &self.categories[ix].items;
+        let focused = self
+            .cursor_index(ix)
+            .filter(|_| self.browse[ix].cursor.shown(window));
         let mut rows = Vec::with_capacity(items.len());
-        for item in items {
+        for (at, item) in items.iter().enumerate() {
             let open = {
                 let item = item.clone();
-                cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(Nav::Open(item.clone())))
+                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.browse[ix].cursor.set(&item.id, at);
+                    cx.emit(Nav::Open(item.clone()))
+                })
             };
             rows.push(episode_result(
                 item.id.clone(),
                 self.api.poster_url(item),
                 item.series_name.clone().unwrap_or_default(),
                 item.episode_label(),
+                focused == Some(at),
                 Box::new(open),
                 cx,
             ));
         }
-        let rows = v_flex().gap(gap::item()).children(rows);
+        let rows = v_flex()
+            .id(("search-rows", ix))
+            .track_scroll(&self.browse[ix].rows)
+            .gap(gap::item())
+            .children(rows);
+        let rows = self.browsable(ix, rows, cx);
         self.result_section("Episodes", note, ix, rows, cx)
     }
 
@@ -320,6 +430,19 @@ fn merge(mut shown: Vec<Item>, server: Vec<Item>) -> Vec<Item> {
 impl Render for SearchView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let grid = poster_columns(window);
+        for ix in 0..self.browse.len() {
+            let columns = if KINDS[ix] == Kind::Episode {
+                1
+            } else {
+                grid.0
+            };
+            self.browse[ix].columns = columns;
+            if self.browse[ix].cursor.take_reveal(window)
+                && let Some(at) = self.cursor_index(ix)
+            {
+                reveal_nested(&self.scroll, &self.browse[ix].rows, at / columns, page());
+            }
+        }
         let short = self.query.chars().count() < MIN_CHARS;
         let [movies, series, episodes] = &self.categories;
         let loading = self
@@ -349,13 +472,13 @@ impl Render for SearchView {
             sections.push(self.recent_section(cx));
         }
         if movies.is_shown() {
-            sections.push(self.poster_section("Movies", note.take(), 0, grid, cx));
+            sections.push(self.poster_section("Movies", note.take(), 0, grid, window, cx));
         }
         if series.is_shown() {
-            sections.push(self.poster_section("Series", note.take(), 1, grid, cx));
+            sections.push(self.poster_section("Series", note.take(), 1, grid, window, cx));
         }
         if episodes.is_shown() {
-            sections.push(self.episode_section(note.take(), 2, cx));
+            sections.push(self.episode_section(note.take(), 2, window, cx));
         }
 
         // result images freed when page stops rendering

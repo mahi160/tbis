@@ -270,6 +270,9 @@ impl PlayerView {
         });
         match moved {
             Ok(handle) => {
+                // a drag under way ends with the timeline it was on
+                self.playback.scrubbing = None;
+                self.playback.hover_time = None;
                 scale_subs(mpv, PIP_SUB_SCALE);
                 self.pip = Some(handle);
             }
@@ -285,6 +288,7 @@ impl PlayerView {
         let Some(handle) = self.pip.take() else {
             return;
         };
+        self.playback.scrubbing = None;
         if let Some(mpv) = &mut self.mpv {
             scale_subs(mpv, 1. / PIP_SUB_SCALE);
             if let Err(err) = mpv.move_to(window) {

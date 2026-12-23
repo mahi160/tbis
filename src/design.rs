@@ -217,6 +217,10 @@ pub fn input_bg(cx: &App) -> Hsla {
 pub mod font {
     use super::*;
 
+    pub fn ui(cx: &App) -> SharedString {
+        cx.theme().font_family.clone()
+    }
+
     pub fn mono(cx: &App) -> SharedString {
         cx.theme().mono_font_family.clone()
     }

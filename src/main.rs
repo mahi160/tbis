@@ -158,6 +158,7 @@ fn main() {
                 KeyBinding::new("secondary-3", app::ShowSeries, Some("!Input")),
             ]);
             cx.on_action(|_: &Hide, cx| cx.hide());
+            components::browse::bind_keys(cx);
             player::bind_keys(cx);
             shortcuts::bind_keys(cx);
 

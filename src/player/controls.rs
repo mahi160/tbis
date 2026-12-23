@@ -27,11 +27,11 @@ mod chrome;
 use super::{
     AUDIO_DELAY_STEP, AudioDelayEarlier, AudioDelayLater, CONTEXT, ChapterNext, ChapterPrev,
     CycleAudio, CycleShaders, CycleSubtitle, Escape, FrameBack, FrameForward, HIDE_CONTROLS_AFTER,
-    NextEpisode, PlayNext, PlayerView, PreviousEpisode, SUB_DELAY_STEP, Screenshot, SeekBack,
-    SeekBackLong, SeekBackNudge, SeekForward, SeekForwardLong, SeekForwardNudge, SkipSegment,
-    SpeedDown, SpeedReset, SpeedUp, SubDelayEarlier, SubDelayLater, ToggleFullscreen, ToggleMute,
-    TogglePause, TogglePip, TogglePlaybackInfo, ToggleSubtitle, VOLUME_STEP, VolumeDown, VolumeUp,
-    hide_cursor,
+    NextEpisode, PlayNext, PlayerView, PreviousEpisode, RevealControls, SUB_DELAY_STEP, Screenshot,
+    SeekBack, SeekBackLong, SeekBackNudge, SeekForward, SeekForwardLong, SeekForwardNudge,
+    SkipSegment, SpeedDown, SpeedReset, SpeedUp, SubDelayEarlier, SubDelayLater, ToggleFullscreen,
+    ToggleMute, TogglePause, TogglePip, TogglePlaybackInfo, ToggleSubtitle, VOLUME_STEP,
+    VolumeDown, VolumeUp, hide_cursor,
 };
 use crate::platform::video::SUPPORTS_PIP;
 
@@ -120,9 +120,19 @@ impl PlayerView {
     }
 
     /// Controls keep focus on the Player so Space etc. never re-trigger a clicked button.
-    pub(super) fn refocus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn refocus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
         self.show_controls(window, cx);
+    }
+
+    /// Whether a Space or Enter shortcut is the Player's. A control the keyboard is on
+    /// keeps the key for itself; clicks never leave focus on one.
+    fn surface_key(&self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let on_surface = self.focus.is_focused(window);
+        if !on_surface {
+            cx.propagate();
+        }
+        on_surface
     }
 
     fn pause_toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -323,8 +333,13 @@ impl PlayerView {
         self.refocus(window, cx);
     }
 
-    /// Cancels Autoplay while its card shows, else leaves fullscreen.
+    /// Leaves a focused control first; then cancels Autoplay while its card shows, else
+    /// leaves fullscreen.
     fn escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus.is_focused(window) {
+            self.refocus(window, cx);
+            return;
+        }
         if self.up_next().is_some() {
             self.playback.next_cancelled = true;
         } else if window.is_fullscreen() {
@@ -676,8 +691,14 @@ impl PlayerView {
     fn arm_hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self._hide = cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(HIDE_CONTROLS_AFTER).await;
-            this.update(cx, |this, cx| {
-                let busy = this.paused || this.menu_open || this.playback.scrubbing.is_some();
+            this.update_in(cx, |this, window, cx| {
+                // controls stay under a keyboard user
+                let on_control =
+                    !this.focus.is_focused(window) && this.focus.contains_focused(window, cx);
+                let busy = this.paused
+                    || this.menu_open
+                    || on_control
+                    || this.playback.scrubbing.is_some();
                 if !busy && this.playback.error.is_none() {
                     this.controls_visible = false;
                     // the timeline goes with the controls, and no leave event follows
@@ -728,8 +749,18 @@ impl Render for PlayerView {
         });
 
         // the error panel takes this spot
-        let pip_notice = (self.pip.is_some() && self.playback.error.is_none())
-            .then(|| overlay_banner("Playing in Picture-in-Picture \u{b7} press P to return"));
+        let pip_notice = (self.pip.is_some() && self.playback.error.is_none()).then(|| {
+            let back = button("pip-notice-return", "Return to Player")
+                .tooltip_with_action("Return to Player", &TogglePip, Some(CONTEXT))
+                .on_click(cx.listener(|this, _, window, cx| this.leave_pip(window, cx)));
+            overlay_banner(
+                v_flex()
+                    .items_center()
+                    .gap(gap::item())
+                    .child("Playing in Picture-in-Picture")
+                    .child(back),
+            )
+        });
         let buffering =
             (self.core_idle && !self.paused && self.pip.is_none() && self.playback.error.is_none())
                 .then(overlay_spinner);
@@ -822,9 +853,18 @@ impl Render for PlayerView {
             .id("player")
             .key_context(CONTEXT)
             .track_focus(&self.focus)
-            .on_action(
-                cx.listener(|this, _: &TogglePause, window, cx| this.pause_toggle(window, cx)),
-            )
+            .on_action(cx.listener(|this, _: &TogglePause, window, cx| {
+                if this.surface_key(window, cx) {
+                    this.pause_toggle(window, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &RevealControls, window, cx| {
+                if this.controls_visible || this.playback.error.is_some() {
+                    cx.propagate(); // on to the app's Tab
+                } else {
+                    this.show_controls(window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &SeekBack, window, cx| {
                 this.seek_step(false, false, window, cx)
             }))
@@ -846,7 +886,11 @@ impl Render for PlayerView {
                 this.fullscreen_toggle(window, cx)
             }))
             .on_action(cx.listener(Self::escape))
-            .on_action(cx.listener(Self::play_next_now))
+            .on_action(cx.listener(|this, action: &PlayNext, window, cx| {
+                if this.surface_key(window, cx) {
+                    this.play_next_now(action, window, cx)
+                }
+            }))
             .on_action(
                 cx.listener(|this, _: &VolumeUp, window, cx| this.nudge_volume(true, window, cx)),
             )

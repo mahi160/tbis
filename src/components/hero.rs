@@ -309,6 +309,7 @@ impl RenderOnce for HeroCarousel {
             color::foreground(cx),
             color::muted_foreground(cx).opacity(opacity::HALF),
         );
+        let ring = color::ring(cx);
         let dwell = self.dwell.filter(|_| !cx.reduce_motion());
         let cycle = self.cycle;
         let fill = move || -> AnyElement {
@@ -351,10 +352,20 @@ impl RenderOnce for HeroCarousel {
                         } else {
                             dot.w(size::dot())
                         };
-                        // padded hit area around the small dot
-                        div()
+                        // a full-sized target around the small dot, and a Tab stop
+                        h_flex()
                             .id(("hero-dot", ix))
-                            .p(gap::tight())
+                            .h(sp(6.))
+                            .min_w(sp(6.))
+                            .px(gap::tight())
+                            .justify_center()
+                            .rounded(radius::base())
+                            .border_1()
+                            .border_color(overlay::CLEAR)
+                            .tab_index(0)
+                            .focus_visible(move |this| this.border_color(ring))
+                            .role(Role::Button)
+                            .aria_label(title.clone())
                             .cursor_pointer()
                             .tooltip(move |window, cx| {
                                 Tooltip::new(title.clone()).build(window, cx)

@@ -96,6 +96,15 @@ impl AppView {
                 search.update(cx, |search, cx| search.set_query(query, cx));
                 cx.notify();
             }
+            SearchEvent::Leave => {
+                let Screen::Main(main) = &mut self.screen else {
+                    return;
+                };
+                main.search_open = true;
+                main.search_input
+                    .update(cx, |input, cx| input.focus(window, cx));
+                cx.notify();
+            }
             SearchEvent::RecentChanged(recent) => {
                 // cleared: the focused button leaves with the list, so go back to the field
                 if recent.is_empty()
@@ -135,9 +144,9 @@ impl AppView {
         });
     }
 
-    /// Tab from the field goes into the recent list. The default order stops on the
-    /// account button first, which would close the list.
-    pub(super) fn tab_into_recent(
+    /// Tab from the field goes into the results, or the recent list. The default order
+    /// stops on the account button first, which would close the list.
+    pub(super) fn tab_from_search(
         &mut self,
         _: &IndentInline,
         window: &mut Window,
@@ -146,8 +155,15 @@ impl AppView {
         let Screen::Main(main) = &self.screen else {
             return;
         };
-        if main.searching(cx) || !matches!(main.visible(cx), Visible::Search) {
+        if !matches!(main.visible(cx), Visible::Search) {
             cx.propagate();
+            return;
+        }
+        if main.searching(cx) {
+            match main.search.read(cx).first_result().cloned() {
+                Some(results) => results.focus(window, cx),
+                None => cx.propagate(),
+            }
             return;
         }
         let recent = main.search.read(cx).recent_focus().clone();

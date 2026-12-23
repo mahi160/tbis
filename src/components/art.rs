@@ -12,7 +12,7 @@ use gpui_kit::*;
 use super::OnClick;
 use super::logo::logo_mark;
 use crate::design::overlay::{self, black};
-use crate::design::{color, gap, icon, opacity, radius, shadow, sp};
+use crate::design::{color, gap, icon, opacity, radius, shadow, sp, text};
 
 /// Poster/thumbnail base: relative, rounded, clipped, lifts while `group` is hovered.
 /// gpui resolves `group` to the nearest ancestor of that name, so each tile hovers alone;
@@ -63,10 +63,23 @@ impl Fade {
 pub struct PlayScrim {
     group: &'static str,
     on_play: Option<OnClick>,
+    shown: bool,
 }
 
 pub fn play_scrim(group: &'static str, on_play: Option<OnClick>) -> PlayScrim {
-    PlayScrim { group, on_play }
+    PlayScrim {
+        group,
+        on_play,
+        shown: false,
+    }
+}
+
+impl PlayScrim {
+    /// Up without the pointer, for the keyboard's item.
+    pub fn shown(mut self, shown: bool) -> Self {
+        self.shown = shown;
+        self
+    }
 }
 
 impl RenderOnce for PlayScrim {
@@ -128,6 +141,9 @@ impl RenderOnce for PlayScrim {
                     .child(Icon::new(IconName::Play)),
             );
 
+        if self.shown {
+            return scrim.opacity(1.).into_any_element();
+        }
         if generation == 0 {
             return scrim.opacity(0.).into_any_element();
         }
@@ -141,6 +157,38 @@ impl RenderOnce for PlayScrim {
             )
             .into_any_element()
     }
+}
+
+/// Ring around the art the keyboard is on; add it last so it paints over the image.
+pub fn focus_frame(cx: &App) -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .rounded(radius::base())
+        .border_1()
+        .border_color(color::ring(cx))
+}
+
+/// A cut-off caption in full, over the top or bottom of its art, so nothing reflows.
+pub fn full_caption(label: SharedString, at_top: bool) -> Div {
+    div()
+        .absolute()
+        .left(gap::item())
+        .right(gap::item())
+        .map(|this| {
+            if at_top {
+                this.top(gap::item())
+            } else {
+                this.bottom(gap::item())
+            }
+        })
+        .p(gap::item())
+        .rounded(radius::base())
+        .bg(overlay::CARD)
+        .text_size(text::meta())
+        .line_height(text::line(text::meta()))
+        .text_color(overlay::WHITE)
+        .child(label)
 }
 
 /// Dark tinted check in the top-right corner of a relative image box.
