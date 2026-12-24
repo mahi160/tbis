@@ -10,8 +10,8 @@ use crate::components::button::{round_ghost_button, round_icon, round_icon_butto
 use crate::components::layout::spacer;
 use crate::components::menu::{choice_menu, choice_menu_with_submenu};
 use crate::components::video::{
-    bottom_bar, hover_reveal, scrub_preview, sprite_thumb, timeline, top_bar, video_meta,
-    video_tag, video_title,
+    bottom_bar, hover_reveal, keeping_focus, scrub_preview, sprite_thumb, timeline, top_bar,
+    video_meta, video_tag, video_title,
 };
 use crate::config::BITRATE_CAPS;
 use crate::design::{self, color, font, gap, overlay, text};
@@ -104,11 +104,14 @@ impl PlayerView {
 
         let timeline = timeline(
             format_time(time),
-            Slider::new(&self.seek)
-                .accessibility_label("Seek")
-                .bg(color::primary(cx))
-                .text_color(overlay::WHITE)
-                .disabled(self.playback.duration <= 0.),
+            keeping_focus(
+                &self.focus,
+                Slider::new(&self.seek)
+                    .accessibility_label("Seek")
+                    .bg(color::primary(cx))
+                    .text_color(overlay::WHITE)
+                    .disabled(self.playback.duration <= 0.),
+            ),
             (self.playback.buffered_until / self.playback.duration.max(1.)) as f32,
             preview,
             format_time(duration),
@@ -202,9 +205,12 @@ impl PlayerView {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.toggle_mute(&ToggleMute, window, cx)
                         })),
-                    Slider::new(&self.volume_slider)
-                        .accessibility_label("Volume")
-                        .text_color(overlay::WHITE),
+                    keeping_focus(
+                        &self.focus,
+                        Slider::new(&self.volume_slider)
+                            .accessibility_label("Volume")
+                            .text_color(overlay::WHITE),
+                    ),
                     self.volume_hud,
                 ),
             )

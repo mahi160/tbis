@@ -128,7 +128,7 @@ impl PlayerView {
     }
 
     /// Whether a Space or Enter shortcut is the Player's. A control the keyboard is on
-    /// keeps the key for itself; clicks never leave focus on one.
+    /// keeps the key for itself; clicks never leave focus on one (sliders: `keeping_focus`).
     fn surface_key(&self, window: &Window, cx: &mut Context<Self>) -> bool {
         let on_surface = self.focus.is_focused(window);
         if !on_surface {
@@ -706,6 +706,13 @@ impl PlayerView {
         cx.notify();
     }
 
+    /// Whether a control-bar menu is open. An open menu holds focus, and one whose
+    /// button goes away on an Episode change closes without reporting it, so the flag
+    /// alone can be stale.
+    fn menu_showing(&self, window: &Window) -> bool {
+        self.menu_open && !self.focus.is_focused(window)
+    }
+
     fn arm_hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self._hide = cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(HIDE_CONTROLS_AFTER).await;
@@ -714,7 +721,7 @@ impl PlayerView {
                 let on_control =
                     !this.focus.is_focused(window) && this.focus.contains_focused(window, cx);
                 let busy = this.paused
-                    || this.menu_open
+                    || this.menu_showing(window)
                     || on_control
                     || this.playback.scrubbing.is_some();
                 if !busy && this.playback.error.is_none() {
@@ -881,11 +888,16 @@ impl Render for PlayerView {
                     this.show_controls(window, cx);
                 }
             }))
+            // an open menu passes left/right on when it has no submenu to move to
             .on_action(cx.listener(|this, _: &SeekBack, window, cx| {
-                this.seek_step(false, false, window, cx)
+                if !this.menu_showing(window) {
+                    this.seek_step(false, false, window, cx)
+                }
             }))
             .on_action(cx.listener(|this, _: &SeekForward, window, cx| {
-                this.seek_step(true, false, window, cx)
+                if !this.menu_showing(window) {
+                    this.seek_step(true, false, window, cx)
+                }
             }))
             .on_action(cx.listener(|this, _: &SeekBackLong, window, cx| {
                 this.seek_step(false, true, window, cx)

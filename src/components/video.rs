@@ -20,6 +20,17 @@ use crate::components::typography::{caption, strong};
 use crate::design::overlay::{self, black, white};
 use crate::design::{gap, radius, shadow, size, sp, text};
 
+/// `slider`, giving `focus` back after the pointer presses it. gpui-kit's sliders take
+/// focus on mouse-down, which would strand the player's Space and Enter on the slider.
+/// Tab still reaches it.
+pub fn keeping_focus(focus: &FocusHandle, slider: impl IntoElement) -> Div {
+    let focus = focus.clone();
+    // a parent's listener runs after its child's, so this one has the last word
+    div()
+        .child(slider)
+        .on_any_mouse_down(move |_, window, cx| focus.focus(window, cx))
+}
+
 /// Bare layer filling the video, for mouse input on the video itself. Chrome built
 /// here blocks the mouse, so the layer only sees clicks that reach the picture.
 pub fn video_surface(id: &'static str) -> Stateful<Div> {
