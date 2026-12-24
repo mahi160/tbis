@@ -15,6 +15,7 @@ pub use auth::{
     login, public_users, quick_connect_initiate, quick_connect_login, quick_connect_poll,
 };
 pub use images::blurred;
+pub use playback::step_below;
 pub use socket::{LibraryChange, Listener, ServerEvent, listen};
 pub use types::*;
 

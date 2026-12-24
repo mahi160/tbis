@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use anyhow::Result;
 use futures::channel::mpsc::UnboundedSender;
@@ -89,6 +90,8 @@ pub struct Api {
     pub(super) device_id: String,
     /// Fired on every 401 so the app can drop the session and return to sign-in.
     expired: UnboundedSender<()>,
+    /// The connection's speed in bits per second, and when it was taken.
+    pub(super) link: Arc<Mutex<Option<(Instant, u64)>>>,
 }
 
 impl Api {
@@ -105,6 +108,7 @@ impl Api {
             server,
             device_id,
             expired,
+            link: Arc::default(),
         }
     }
 

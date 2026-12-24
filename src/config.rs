@@ -152,8 +152,13 @@ pub struct Config {
     pub audio: AudioStyle,
 }
 
+/// The cap that stands for Auto: the one fitting the connection, chosen at each load.
+/// A number so that a build without Auto reads a cap no file reaches.
+pub const AUTO_MBPS: u32 = 1000;
+
 /// Streaming caps offered in Settings and the Player; `None` plays the original file.
-pub const BITRATE_CAPS: [(Option<u32>, &str); 6] = [
+pub const BITRATE_CAPS: [(Option<u32>, &str); 7] = [
+    (Some(AUTO_MBPS), "Auto"),
     (None, "Original"),
     (Some(40), "40 Mbps"),
     (Some(20), "20 Mbps"),
