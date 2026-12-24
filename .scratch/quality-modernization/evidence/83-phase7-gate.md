@@ -48,3 +48,22 @@ Reading:
 - Unavailable: a real Library above 656 items, watch history size, retained memory and refresh-to-poster time (both need the screen, as does 81).
 
 The gate stays **HOLD**.
+
+## Measured later: tickets 80 and 81, on screen
+
+macOS, release build, 1200 × 800 window, the Movies grid of a real server, after 0.13.0.
+
+**Fault found and fixed.** Posters in lazily built rows (Library, Search, Home) went to gpui's own cache: fetched twice and never freed. `image_cache` attaches only for layout and paint, and these rows are built in prepaint. `cached_images` replaces it, with a test that failed before.
+
+| Capture point | Memory before | Memory after |
+| --- | --- | --- |
+| First grid | 639 MB | 593 MB |
+| At item ~400 | 1132 MB | 817 MB |
+| Back at top | 1238 MB | 815 MB |
+| Home | 1289 MB | 862 MB |
+| Movies again | 1240 MB | 816 MB |
+
+- Repeated image downloads while scrolling: 305 before, 0 after.
+- First grid, three fresh runs: 17 image requests each, finished in about 1.2 s; the grid response arrived compressed (136 KB).
+- Scrolled Series peaked at 747 MB and scrolled Home at 869 MB, with no repeats.
+- Cache limits are unchanged. Memory does not fall on leaving the tab (81's first signal for a change); how much of it is posters was not measured.
