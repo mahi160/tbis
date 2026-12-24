@@ -63,6 +63,8 @@ windows = { version = "=0.62.2", features = [
 zip = { version = "9.4.2", default-features = false, features = ["deflate-flate2"] }
 
 [dev-dependencies]
+# TestAppContext, for tests that drive a view's focus and keys
+gpui-kit = { version = "0.12.0", default-features = false, features = ["test-support"] }
 zip = { version = "9.4.2", default-features = false, features = ["deflate-flate2"] }
 
 [build-dependencies]

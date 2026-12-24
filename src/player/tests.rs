@@ -1,0 +1,197 @@
+//! The Player's keys after the pointer and the menus have had a turn. A test window has
+//! no surface to attach mpv to, so the Player runs here without video: a seek shows
+//! only as its on-screen step.
+
+// both globs below bring gpui's `test` attribute, which would shadow the built-in one
+use core::prelude::v1::test;
+use std::sync::Arc;
+
+use gpui_kit::component::Root;
+use gpui_kit::*;
+
+use super::*;
+use crate::config::{AutoSkip, SeekSteps};
+use crate::jellyfin::Session;
+
+fn config() -> Config {
+    serde_json::from_value(serde_json::json!({ "device_id": "test", "session": null }))
+        .expect("every other setting has a default")
+}
+
+fn api() -> Api {
+    let (expired, _) = mpsc::unbounded();
+    let session = Session {
+        server: "http://127.0.0.1:1".into(),
+        user_id: "user".into(),
+        user_name: "test".into(),
+        token: "test-token".into(),
+    };
+    Api::new(
+        Arc::new(reqwest_client::ReqwestClient::new()),
+        session,
+        "http://127.0.0.1:1".into(),
+        "device".into(),
+        expired,
+    )
+}
+
+fn open(cx: &mut TestAppContext) -> (Entity<PlayerView>, &mut VisualTestContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::init(&config(), cx);
+        bind_keys(cx);
+        cx.set_global(SeekSteps::default());
+        cx.set_global(AutoSkip::default());
+    });
+    let mut player = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| {
+            let reports = Reporter::new(api(), cx);
+            PlayerView::new(api(), reports, &Item::default(), &config(), window, cx)
+        });
+        player = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let player = player.expect("the window builds its view");
+    player.update(cx, |this, cx| {
+        // "Cannot start player" would cover the controls
+        this.playback.error = None;
+        this.playback.duration = 100.;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    (player, cx)
+}
+
+/// The middle of the timeline, found as the pointer finds it: by its hover preview.
+fn timeline_centre(player: &Entity<PlayerView>, cx: &mut VisualTestContext) -> Point<Pixels> {
+    let window = cx.update(|window, _| window.viewport_size());
+    let mut hovered = Vec::new();
+    let mut y = window.height;
+    while y > px(0.) {
+        let at = point(window.width / 2., y);
+        cx.simulate_mouse_move(at, None, Modifiers::default());
+        if player.read_with(cx, |this, _| this.playback.hover_time.is_some()) {
+            hovered.push(at);
+        } else if !hovered.is_empty() {
+            break;
+        }
+        y -= px(1.);
+    }
+    hovered[hovered.len() / 2]
+}
+
+fn surface_has_focus(player: &Entity<PlayerView>, cx: &mut VisualTestContext) -> bool {
+    cx.update(|window, cx| player.read(cx).focus.is_focused(window))
+}
+
+/// Clicks along the transport row, under the timeline and between `from` and `to` across
+/// the window, until `done`.
+fn click_the_transport_until(
+    player: &Entity<PlayerView>,
+    cx: &mut VisualTestContext,
+    (from, to): (f32, f32),
+    mut done: impl FnMut(&mut VisualTestContext) -> bool,
+) {
+    let timeline = timeline_centre(player, cx);
+    let window = cx.update(|window, _| window.viewport_size());
+    let mut y = timeline.y + px(12.);
+    while y < window.height {
+        let mut x = window.width * from;
+        while x < window.width * to {
+            cx.simulate_click(point(x, y), Modifiers::default());
+            if done(cx) {
+                return;
+            }
+            x += px(8.);
+        }
+        y += px(8.);
+    }
+    panic!("no click on the transport row did it");
+}
+
+/// The menus sit right of the middle.
+fn open_a_menu(player: &Entity<PlayerView>, cx: &mut VisualTestContext) {
+    click_the_transport_until(player, cx, (0.5, 1.), |cx| {
+        player.read_with(cx, |this, _| this.menu_open)
+    });
+}
+
+/// The on-screen step left by pressing Right, which only a seek shows.
+fn step_after_right(player: &Entity<PlayerView>, cx: &mut VisualTestContext) -> Option<String> {
+    player.update(cx, |this, _| this.hud = None);
+    cx.simulate_keystrokes("right");
+    player.read_with(cx, |this, _| this.hud.as_ref().map(ToString::to_string))
+}
+
+#[gpui_kit::test]
+fn the_player_keeps_its_keys_after_the_timeline_is_clicked(cx: &mut TestAppContext) {
+    let (player, cx) = open(cx);
+    let timeline = timeline_centre(&player, cx);
+
+    cx.simulate_click(timeline, Modifiers::default());
+
+    let position = player.read_with(cx, |this, cx| this.seek.read(cx).value().end());
+    assert!(position > 0.3, "the click missed the timeline: {position}");
+    assert!(surface_has_focus(&player, cx));
+}
+
+#[gpui_kit::test]
+fn the_player_keeps_its_keys_after_the_volume_is_clicked(cx: &mut TestAppContext) {
+    let (player, cx) = open(cx);
+    // unfolded, as it is under the pointer
+    player.update(cx, |this, cx| {
+        this.volume_hud = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let volume = |cx: &mut VisualTestContext| {
+        player.read_with(cx, |this, cx| this.volume_slider.read(cx).value().end())
+    };
+    let before = volume(cx);
+
+    click_the_transport_until(&player, cx, (0., 0.5), |cx| volume(cx) != before);
+
+    assert!(surface_has_focus(&player, cx));
+}
+
+#[gpui_kit::test]
+fn left_and_right_stay_in_an_open_menu(cx: &mut TestAppContext) {
+    let (player, cx) = open(cx);
+    open_a_menu(&player, cx);
+
+    assert_eq!(step_after_right(&player, cx), None);
+
+    cx.simulate_keystrokes("escape");
+    assert!(!player.read_with(cx, |this, _| this.menu_open));
+    assert_eq!(step_after_right(&player, cx).as_deref(), Some("+10 s"));
+}
+
+#[gpui_kit::test]
+fn a_menu_that_goes_away_unannounced_leaves_the_keys_and_the_hiding(cx: &mut TestAppContext) {
+    let (player, cx) = open(cx);
+    open_a_menu(&player, cx);
+    // the controls give way, as on an Episode change, and take the menu's button along
+    player.update(cx, |this, cx| {
+        this.playback.error = Some(PlayerError {
+            title: START_FAILED,
+            detail: "gone".into(),
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+    player.update_in(cx, |this, window, cx| {
+        this.playback.error = None;
+        this.refocus(window, cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        player.read_with(cx, |this, _| this.menu_open),
+        "the menu reported closing, so this no longer covers a stale flag"
+    );
+
+    assert_eq!(step_after_right(&player, cx).as_deref(), Some("+10 s"));
+    cx.executor().advance_clock(HIDE_CONTROLS_AFTER);
+    cx.run_until_parked();
+    assert!(!player.read_with(cx, |this, _| this.controls_visible));
+}

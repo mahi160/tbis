@@ -12,6 +12,8 @@ mod playback;
 mod scrub;
 mod subtitles;
 mod sync;
+#[cfg(test)]
+mod tests;
 mod tracks;
 
 use std::sync::Arc;
