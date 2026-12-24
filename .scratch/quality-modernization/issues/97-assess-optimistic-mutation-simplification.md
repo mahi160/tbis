@@ -5,7 +5,7 @@
 **Phase:** 9 — Product verification and deferred decisions  
 **Model:** M — Sonnet or equivalent  
 **Type:** Investigation only  
-**Status:** ready-for-agent
+**Status:** done
 
 **Blocked by:** [75: Reconcile a season in one pass](75-reconcile-a-season-in-one-pass.md), [94: Verify settings consistency and update recovery](94-verify-settings-consistency-and-update-recovery.md)
 
@@ -24,4 +24,19 @@ Record the deliverable below, including constraints, unavailable evidence and a 
 
 ## Findings
 
-Pending investigation.
+Read from `src/detail.rs`, `series.rs` and `movie.rs`; nothing was run beyond the existing tests.
+
+| Case | Current design | Confirmed + desired + in-flight |
+| --- | --- | --- |
+| Rapid toggles | Sends every one, in order | Coalesces; same end state, since the server resets the resume position both ways |
+| Refresh while pending | Keeps the pending field | Same |
+| Refresh started before a toggle, answered after it settled | Kept, by `refresh_versions` | **Lost** unless it keeps a per-field counter too |
+| Latest request fails | Re-reads the item, else last confirmed | Same |
+| Watched and favorite | Independent keys | Independent entries |
+| Next Up | `watched_revision` and pending count | Still needs both |
+
+**Recommendation: retain.** The simpler model would still need the counters, so it mainly saves the extra requests.
+
+**Invariants to keep:** one item's requests leave in click order; a failure rolls back only its own field; no older response overwrites a newer choice.
+
+**Unverified risks, both from the per-view queue:** leaving a page with a request in flight and toggling the same item on another page can send the two out of order; a whole-series toggle and an Episode toggle are not ordered against each other.

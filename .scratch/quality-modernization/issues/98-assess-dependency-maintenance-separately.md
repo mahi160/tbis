@@ -5,7 +5,7 @@
 **Phase:** 9 — Product verification and deferred decisions  
 **Model:** S — Luna / Haiku  
 **Type:** Investigation only  
-**Status:** ready-for-agent
+**Status:** done
 
 **Blocked by:** [07: Verify developer setup and capture the baseline](07-verify-developer-setup-and-capture-the-baseline.md), [94: Verify settings consistency and update recovery](94-verify-settings-consistency-and-update-recovery.md)
 
@@ -24,4 +24,10 @@ Record the deliverable below, including constraints, unavailable evidence and a 
 
 ## Findings
 
-Pending investigation.
+**Notice, not a failure.** `block 0.1.6` declares a static of an uninhabited type (`src/lib.rs:64`), which a future Rust will reject. Builds pass today.
+
+**Chain:** `gpui-kit 0.8.0` → `gpui-pre-platform` → `gpui-pre-macos 0.3.9` → `cocoa 0.26.1` / `metal 0.33.0` → `block`. **macOS only:** `cargo tree` finds no path for the Linux or Windows targets.
+
+**Recommendation: defer.** It should go with a gpui-kit upgrade, scoped on its own and verified by a macOS build and playback, PiP and window checks. Whether a newer gpui-kit drops it is unchecked.
+
+**Watch:** `release.yml` builds with floating `stable`, while pull-request CI pins 1.99.1. If stable turns the notice into an error, releases break first. Pinning the release toolchain would prevent that surprise.

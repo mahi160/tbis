@@ -16,7 +16,7 @@ Audit baseline: `cfbaab6`. This is a local backlog with gate decisions recorded 
 | 6. Keyboard, pointer and player interaction | 60–72 | [73](issues/73-verify-keyboard-and-pointer-journeys.md) | **HOLD** (2026-12-23): static checks pass; no live run. Owner accepted the hold as an exception; Phase 7 is open at ticket 74. [Evidence](evidence/73-phase6-gate.md) |
 | 7. Performance and resource usage | 74–82 | [83](issues/83-verify-performance-with-comparable-workloads.md) | **HOLD**: static checks pass; no live run or measurement. Owner accepted the hold as an exception; Phase 8 is open at ticket 84. [Evidence](evidence/83-phase7-gate.md) |
 | 8. Settings, component boundaries and updater recovery | 84–93 | [94](issues/94-verify-settings-consistency-and-update-recovery.md) | **HOLD**: static checks and fixtures pass; no live run. Owner accepted the hold as an exception. [Evidence](evidence/94-phase8-gate.md) |
-| 9. Product verification and deferred decisions | 95–98 | [99](issues/99-decide-release-readiness-across-supported-platforms.md) | Pending |
+| 9. Product verification and deferred decisions | 95–98 | [99](issues/99-decide-release-readiness-across-supported-platforms.md) | **HOLD**: 95–98 done; not ready to release. [Decision](evidence/99-release-decision.md) |
 
 ## Working agreement
 
