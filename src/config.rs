@@ -534,6 +534,12 @@ fn failed_config(error: &str) -> Config {
     config
 }
 
+/// What `load` gives for a file it can't read; nothing is ever saved from it.
+#[cfg(test)]
+pub fn unloadable() -> Config {
+    failed_config("test")
+}
+
 pub fn load_error(config: &Config) -> Option<&str> {
     config.load_error.as_deref()
 }

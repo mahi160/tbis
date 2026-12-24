@@ -267,6 +267,55 @@ mod tests {
     }
 
     #[test]
+    fn asks_for_compression_and_limits_what_it_unpacks_to() {
+        use std::io::{BufRead, BufReader, Write};
+
+        // 10,000 `a`s, gzipped
+        const PACKED: &[u8] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xed\xc1\x01\x0d\x00\x00\x00\xc2\
+            \xa0\xac\xef\x5f\xc2\x1c\x6e\x40\x01\x00\x00\x00\x00\x00\x00\x00\x00\xc0\xbf\x01\x97\xd4\x7e\
+            \x46\x10\x27\x00\x00";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let asked: Vec<bool> = (0..2)
+                .map(|_| {
+                    let (stream, _) = listener.accept().unwrap();
+                    let mut request = BufReader::new(stream);
+                    let (mut line, mut asked) = (String::new(), false);
+                    while line != "\r\n" {
+                        line.clear();
+                        assert_ne!(request.read_line(&mut line).unwrap(), 0);
+                        asked |= line.to_ascii_lowercase().trim() == "accept-encoding: gzip";
+                    }
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n",
+                        PACKED.len()
+                    );
+                    request.get_mut().write_all(head.as_bytes()).unwrap();
+                    request.get_mut().write_all(PACKED).unwrap();
+                    asked
+                })
+                .collect();
+            asked
+        });
+        let read = |limit| {
+            futures::executor::block_on(async {
+                let response = super::http_client()
+                    .get(&url, Default::default(), false)
+                    .await
+                    .unwrap();
+                crate::body::read_limited(response, limit).await
+            })
+        };
+        let (whole, cut) = (read(10_000), read(1_000));
+        assert_eq!(server.join().unwrap(), [true, true]);
+        assert_eq!(whole.unwrap(), vec![b'a'; 10_000]);
+        // far under the limit on the wire, far over it unpacked
+        assert!(cut.is_err());
+    }
+
+    #[test]
     fn stalled_http_response_times_out() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());

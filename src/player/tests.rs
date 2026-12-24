@@ -195,3 +195,46 @@ fn a_menu_that_goes_away_unannounced_leaves_the_keys_and_the_hiding(cx: &mut Tes
     cx.run_until_parked();
     assert!(!player.read_with(cx, |this, _| this.controls_visible));
 }
+
+/// A window that never draws its Player, as a minimized one doesn't.
+struct Undrawn;
+
+impl Render for Undrawn {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
+#[gpui_kit::test]
+fn sleep_is_held_off_only_while_playing_though_nothing_is_drawn(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::init(&config(), cx);
+        cx.set_global(SeekSteps::default());
+        cx.set_global(AutoSkip::default());
+    });
+    let mut player = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        player = Some(cx.new(|cx| {
+            let reports = Reporter::new(api(), cx);
+            PlayerView::new(api(), reports, &Item::default(), &config(), window, cx)
+        }));
+        Undrawn
+    });
+    let player = player.expect("the window builds its view");
+
+    let mut held_off = |started: bool, paused: bool| {
+        player.update(cx, |this, cx| {
+            this.playback.error = None;
+            (this.playback.started, this.paused) = (started, paused);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        player.read_with(cx, |this, _| this.awake.is_some())
+    };
+    assert!(held_off(true, false));
+    assert!(!held_off(true, true));
+    assert!(held_off(true, false));
+    // still loading
+    assert!(!held_off(false, false));
+}

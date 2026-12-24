@@ -153,6 +153,39 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn artwork_and_other_assets_over_the_cap_are_refused() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let serve = std::thread::spawn(move || {
+            let mut reader = BufReader::new(listener.accept().unwrap().0);
+            let mut head = String::new();
+            while reader.read_line(&mut head).unwrap() > 0 && !head.ends_with("\r\n\r\n") {}
+            // one byte over, declared and never sent: it has to be refused on sight
+            let over = super::MAX_ASSET + 1;
+            let answer =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {over}\r\nConnection: close\r\n\r\n");
+            reader.get_mut().write_all(answer.as_bytes()).unwrap();
+        });
+        let (tx, _rx) = futures::channel::mpsc::unbounded();
+        let session = Session {
+            server: server.clone(),
+            user_id: "u1".into(),
+            user_name: "mahi".into(),
+            token: "tok".into(),
+        };
+        let http = Arc::new(reqwest_client::ReqwestClient::new());
+        let api = Api::new(http, session, server.clone(), "dev".into(), tx);
+
+        let err = futures::executor::block_on(api.bytes(&server)).unwrap_err();
+
+        serve.join().unwrap();
+        assert!(err.to_string().contains("larger than the 32 MB"), "{err}");
+    }
+
+    #[::core::prelude::v1::test]
     fn scrub_tiles_authenticate_by_header_not_url() {
         use std::io::{BufRead as _, BufReader, Write as _};
         use std::net::TcpListener;
