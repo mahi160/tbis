@@ -1,3 +1,4 @@
+use futures::StreamExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Root, WindowExt as _};
@@ -159,7 +160,8 @@ impl AppView {
             }
             reports = Some(main.reports.flush());
         }
-        save_config(&self.config, "volume/window");
+        // waited for: the process is about to go. A failure is logged by the writer.
+        drop(self.writer.save_now(&self.config, "volume/window"));
         reports
     }
 }
@@ -243,6 +245,9 @@ pub struct AppView {
     config: Config,
     /// Show one notification per streak of failed preference saves.
     preference_save_failed: bool,
+    /// Every configuration write goes through it, in order.
+    writer: config::Writer,
+    _save_results: Task<()>,
     screen: Screen,
     mpv_conf: Entity<MpvConfigDraft>,
     _mpv_conf_observer: Subscription,
@@ -364,12 +369,27 @@ impl AppView {
             }
         })
         .detach();
+        let (writer, mut saved) = config::Writer::new();
+        let _save_results = cx.spawn_in(window, async move |this, cx| {
+            while let Some(result) = saved.next().await {
+                if this
+                    .update_in(cx, |this, window, cx| {
+                        this.preferences_saved(result, window, cx)
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         let _window_bounds = cx.observe_window_bounds(window, |this, window, _| {
             this.config.window = Some(WindowState::from(window.window_bounds()));
         });
         let mut this = Self {
             config,
             preference_save_failed: false,
+            writer,
+            _save_results,
             screen,
             mpv_conf,
             _mpv_conf_observer,
@@ -390,7 +410,7 @@ impl AppView {
             cx.subscribe_in(&login, window, |this, _, LoggedIn(session), window, cx| {
                 this.invalidate_navigation();
                 this.config.session = Some(session.clone());
-                save_config(&this.config, "session");
+                drop(this.writer.save_now(&this.config, "session"));
                 this.screen = Self::main_screen(session.clone(), &this.config, window, cx);
                 this.focus.focus(window, cx);
                 cx.notify();
@@ -445,13 +465,13 @@ impl AppView {
         });
         let backdrops = cx.new(|cx| Backdrops::new(api.clone(), cx));
         let _subscriptions = [
-            cx.subscribe_in(&movies, window, |this, _, SortChanged(sort), window, cx| {
+            cx.subscribe_in(&movies, window, |this, _, SortChanged(sort), _, _| {
                 this.config.movies_sort = *sort;
-                this.save_preferences("sort", window, cx);
+                this.save_preferences("sort");
             }),
-            cx.subscribe_in(&series, window, |this, _, SortChanged(sort), window, cx| {
+            cx.subscribe_in(&series, window, |this, _, SortChanged(sort), _, _| {
                 this.config.series_sort = *sort;
-                this.save_preferences("sort", window, cx);
+                this.save_preferences("sort");
             }),
             cx.subscribe_in(&home, window, |this, _, nav, window, cx| {
                 this.on_nav(nav, window, cx)
@@ -643,32 +663,28 @@ impl AppView {
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let view = cx.new(|cx| SettingsView::new(&self.config, &self.mpv_conf, window, cx));
-        let changed = cx.subscribe_in(
-            &view,
-            window,
-            |this, _, SettingsChanged(new), window, cx| {
-                let old = Settings::from_config(&this.config);
-                new.write_to(&mut this.config);
-                cx.set_global(new.seek);
-                cx.set_global(new.hide_spoilers);
-                cx.set_global(new.auto_skip);
-                if let Screen::Main(main) = &this.screen {
-                    if new.backdrops != old.backdrops {
-                        main.sync_backdrops(new.backdrops.0, cx);
-                    }
-                    if new.home_layout != old.home_layout {
-                        main.home
-                            .update(cx, |view, cx| view.set_layout(new.home_layout, cx));
-                    }
-                    if new.library_grouping != old.library_grouping {
-                        for view in [&main.movies, &main.series] {
-                            view.update(cx, |view, cx| view.set_grouping(new.library_grouping, cx));
-                        }
+        let changed = cx.subscribe_in(&view, window, |this, _, SettingsChanged(new), _, cx| {
+            let old = Settings::from_config(&this.config);
+            new.write_to(&mut this.config);
+            cx.set_global(new.seek);
+            cx.set_global(new.hide_spoilers);
+            cx.set_global(new.auto_skip);
+            if let Screen::Main(main) = &this.screen {
+                if new.backdrops != old.backdrops {
+                    main.sync_backdrops(new.backdrops.0, cx);
+                }
+                if new.home_layout != old.home_layout {
+                    main.home
+                        .update(cx, |view, cx| view.set_layout(new.home_layout, cx));
+                }
+                if new.library_grouping != old.library_grouping {
+                    for view in [&main.movies, &main.series] {
+                        view.update(cx, |view, cx| view.set_grouping(new.library_grouping, cx));
                     }
                 }
-                this.save_preferences("settings", window, cx);
-            },
-        );
+            }
+            this.save_preferences("settings");
+        });
         self.set_detail(view, Placement::OffTab, |_| {}, window, cx);
         if let Screen::Main(main) = &mut self.screen
             && let Some(detail) = main.details.last_mut()
@@ -733,7 +749,7 @@ impl AppView {
                 this.config.volume = closed.volume;
                 this.config.muted = closed.muted;
                 this.config.set_track_prefs(closed.track_prefs.clone());
-                this.save_preferences("volume/track preferences", window, cx);
+                this.save_preferences("volume/track preferences");
                 this.close_player(window, cx)
             });
         main.player = Some((player, subscription));
@@ -780,8 +796,14 @@ impl AppView {
         }
     }
 
-    fn save_preferences(&mut self, what: &'static str, window: &mut Window, cx: &mut App) {
-        if save_config(&self.config, what) {
+    /// Saves off the UI thread; `preferences_saved` hears how it went.
+    fn save_preferences(&self, what: &'static str) {
+        self.writer.save(&self.config, what);
+    }
+
+    /// Says once that preferences aren't reaching disk, until a save works again.
+    fn preferences_saved(&mut self, result: config::Saved, window: &mut Window, cx: &mut App) {
+        if result.is_ok() {
             self.preference_save_failed = false;
         } else if !self.preference_save_failed {
             self.preference_save_failed = true;
@@ -794,7 +816,7 @@ impl AppView {
 
     fn log_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.invalidate_navigation();
-        let persistence = config::forget_session(&mut self.config);
+        let persistence = self.writer.forget_session(&mut self.config);
         self.screen = Self::login_screen(&self.config, window, cx);
         if let Err(message) = persistence {
             window.push_notification(Notification::error(message), cx);
@@ -829,17 +851,6 @@ fn series_play<E>(
         Err(err) => {
             crate::log::write(&format!("next up lookup failed: {err}"));
             SeriesPlay::OpenSeries
-        }
-    }
-}
-
-/// Logs only the operation and error kind, never the configuration or raw error.
-fn save_config(config: &Config, what: &'static str) -> bool {
-    match config::save(config) {
-        Ok(()) => true,
-        Err(err) => {
-            crate::log::write(&format!("failed to save {what}: {}", err.kind()));
-            false
         }
     }
 }

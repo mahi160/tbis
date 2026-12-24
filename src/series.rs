@@ -1,10 +1,12 @@
+use std::collections::HashMap;
+
 use gpui_kit::component::button::Button;
-use gpui_kit::component::{IconName, h_flex, v_flex};
+use gpui_kit::component::{IconName, h_flex};
 use gpui_kit::*;
 
 use crate::components::OnClick;
 use crate::components::backdrop::backdrop;
-use crate::components::browse::{self, Cursor, Key, reveal_nested, step};
+use crate::components::browse::{self, Cursor, Key, step};
 use crate::components::button::primary_button;
 use crate::components::detail::{
     cast_row, detail_header, genres_line, header_body, media_tags, meta_line,
@@ -15,6 +17,7 @@ use crate::components::status::{Status, episode_skeletons, error_banner, inline_
 use crate::components::tabs::scrolling_tabs;
 use crate::components::toggle_button::{Toggle, toggle_button};
 use crate::components::typography::{paragraph, title};
+use crate::components::windowed::{RowsHandle, windowed_rows};
 use crate::config::HideSpoilers;
 use crate::design::{gap, page, size};
 use crate::detail::{self, UserDataView};
@@ -35,9 +38,9 @@ pub struct SeriesView {
     mutation_error: Option<(String, bool, SharedString)>,
     /// Kept by the view so Back from an Episode page lands where the user was.
     scroll: ScrollHandle,
-    /// The keyboard's place in the Episode list, and where the rows are on the page.
+    /// The keyboard's place in the Episode list, and where that list is on the page.
     cursor: Cursor,
-    rows: ScrollHandle,
+    rows: RowsHandle,
     mutations: detail::UserDataMutations,
     _load: Task<()>,
     _next_up: Task<()>,
@@ -107,7 +110,7 @@ impl SeriesView {
             mutation_error: None,
             scroll: ScrollHandle::new(),
             cursor: Cursor::new(cx),
-            rows: ScrollHandle::new(),
+            rows: RowsHandle::default(),
             mutations: detail::UserDataMutations::default(),
             _load: Task::ready(()),
             _next_up: Task::ready(()),
@@ -248,12 +251,14 @@ impl SeriesView {
                 this.loading = false;
                 match result {
                     Ok(mut episodes) => {
+                        // a long season would otherwise be searched once per Episode
+                        let previous: HashMap<&str, &UserData> = this
+                            .episodes
+                            .iter()
+                            .map(|item| (item.id.as_str(), &item.user_data))
+                            .collect();
                         for episode in &mut episodes {
-                            let current = this
-                                .episodes
-                                .iter()
-                                .find(|item| item.id == episode.id)
-                                .map(|item| &item.user_data);
+                            let current = previous.get(episode.id.as_str()).copied();
                             this.mutations.preserve_refresh(
                                 &episode.id,
                                 &mutation_snapshot,
@@ -457,7 +462,7 @@ impl Render for SeriesView {
         if self.cursor.take_reveal(window)
             && let Some(at) = current
         {
-            reveal_nested(&self.scroll, &self.rows, at, page());
+            self.rows.reveal(&self.scroll, at, page());
         }
         let focused = current.filter(|_| self.cursor.shown(window));
         let seasons = (!self.seasons.is_empty()).then(|| {
@@ -484,24 +489,29 @@ impl Render for SeriesView {
             .clone()
             .map(|error| error_banner(error, retry, self.loading, cx));
 
-        let mut episodes = Vec::with_capacity(self.episodes.len());
-        for at in 0..self.episodes.len() {
-            let (current, focused) = (current == Some(at), focused == Some(at));
-            episodes.push(self.render_episode(at, current, focused, cx));
-        }
+        // only the Episodes in view are built, however long the season
+        let rows = windowed_rows(
+            &self.scroll,
+            &self.rows,
+            self.episodes.len(),
+            current,
+            gap::tight(),
+            {
+                let this = cx.entity();
+                move |at, _, cx| {
+                    this.update(cx, |this, cx| {
+                        this.render_episode(at, current == Some(at), focused == Some(at), cx)
+                    })
+                }
+            },
+        );
         let episodes = browse::group("episodes", &self.cursor, {
             let this = cx.entity().downgrade();
             move |key, _, cx| {
                 this.update(cx, |this, cx| this.key(key, cx)).ok();
             }
         })
-        .child(
-            v_flex()
-                .id("episode-rows")
-                .track_scroll(&self.rows)
-                .gap(gap::tight())
-                .children(episodes),
-        );
+        .child(rows);
 
         scroll_page("series-detail")
             .relative()

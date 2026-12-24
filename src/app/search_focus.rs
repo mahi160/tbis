@@ -114,7 +114,7 @@ impl AppView {
                         .update(cx, |input, cx| input.focus(window, cx));
                 }
                 self.config.recent_searches = recent.clone();
-                self.save_preferences("recent searches", window, cx);
+                self.save_preferences("recent searches");
                 cx.notify();
             }
         }
