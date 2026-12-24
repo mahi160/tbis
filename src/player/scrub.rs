@@ -63,7 +63,7 @@ impl ScrubTiles {
     fn fetch(url: String, api: Api, cx: &mut Context<Self>) -> Task<()> {
         let renderer = cx.svg_renderer();
         cx.spawn(async move |this, cx| {
-            let image = match api.image_bytes(&url).await {
+            let image = match api.bytes(&url).await {
                 Ok(bytes) => {
                     cx.background_spawn(async move {
                         Image::from_bytes(ImageFormat::Jpeg, bytes).to_image_data(renderer)

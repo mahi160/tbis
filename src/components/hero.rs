@@ -20,6 +20,12 @@ use crate::design::{color, gap, opacity, page, radius, size, sp, text};
 const SLIDE: Duration = Duration::from_millis(600);
 /// How dark a peeking slide's art is; it brightens on the way to the center.
 const PEEK_DIM: f32 = 0.55;
+/// The text column's share of the slide, and the side scrim that reaches past it: solid
+/// behind the text, so white stays readable over white art.
+const TEXT_SHARE: f32 = 0.6;
+const SCRIM: f32 = 0.68;
+const SCRIM_SOLID: f32 = 0.58;
+const SCRIM_END: f32 = 0.98;
 /// Offsets from the current slide of the films drawn either side; the outer two are
 /// off screen until a slide brings them in.
 pub const SIDES: [i32; 4] = [-2, -1, 1, 2];
@@ -47,8 +53,8 @@ pub struct Hero {
 }
 
 impl Hero {
-    /// Scrims and the bottom-left text column, over the slide's art.
-    fn content(self, cx: &App) -> Div {
+    /// Scrims and the bottom-left text column, over the art of a `card_w` wide slide.
+    fn content(self, card_w: f32, cx: &App) -> Div {
         let name = self.title.clone();
         let fallback = move || {
             div()
@@ -80,8 +86,8 @@ impl Hero {
             // scrims: the text column sits bottom-left on any image or theme
             .child(layer().bg(linear_gradient(
                 90.,
-                linear_color_stop(black(0.7), 0.),
-                linear_color_stop(overlay::CLEAR, 0.6),
+                linear_color_stop(black(SCRIM), SCRIM_SOLID),
+                linear_color_stop(overlay::CLEAR, SCRIM_END),
             )))
             .child(layer().bg(linear_gradient(
                 0.,
@@ -94,7 +100,7 @@ impl Hero {
                     .left_0()
                     .bottom_0()
                     .w_full()
-                    .max_w(size::hero_text_w())
+                    .max_w(px(text_width(card_w)))
                     .p(page())
                     .gap(gap::group())
                     .items_start()
@@ -126,6 +132,11 @@ impl Hero {
                     ),
             )
     }
+}
+
+/// Width of the text column, padding included, on a `card_w` wide slide.
+fn text_width(card_w: f32) -> f32 {
+    size::hero_text_w().as_f32().min(card_w * TEXT_SHARE)
 }
 
 /// A neighbouring film: dimmed art only; clicking shows it.
@@ -223,13 +234,16 @@ pub struct HeroCarousel {
     pub dwell: Option<Duration>,
     /// Per slide: its title (the dot's tooltip) and what clicking the dot does.
     pub dots: Vec<(SharedString, OnClick)>,
-    /// Pointer entered or left the current slide; auto-advance pauses meanwhile.
+    /// Pointer entered or left the slides (current or peeks); auto-advance pauses
+    /// meanwhile.
     pub on_hover: OnHover,
     /// Whether the user stopped auto-advance, and the button that stops or resumes it.
     pub paused: bool,
     pub on_pause: OnClick,
     /// Tracks the slides, so focus on their buttons can pause auto-advance.
     pub focus: FocusHandle,
+    /// Tracks the dots, so keyboard focus on one can pause auto-advance too.
+    pub dots_focus: FocusHandle,
 }
 
 impl RenderOnce for HeroCarousel {
@@ -264,17 +278,21 @@ impl RenderOnce for HeroCarousel {
                 })
                 .into_any_element()
         };
-        let card = |offset: i32, backdrop: Option<String>, cx: &App| {
+        let card = |offset: i32, art: AnyElement| {
             div()
                 .id(("hero-slide", (offset + 2) as usize))
                 .absolute()
                 .rounded(radius::base())
                 .overflow_hidden()
-                .child(art::image(backdrop, cx))
+                .child(art)
         };
 
-        let backdrop = self.slide.backdrop.clone();
-        let content = self.slide.content(cx);
+        // without art, a plain fill: the placeholder's mark would sit behind the title
+        let backdrop = match self.slide.backdrop.clone() {
+            Some(url) => art::image(Some(url), cx),
+            None => layer().bg(color::muted(cx)).into_any_element(),
+        };
+        let content = self.slide.content(strip.card_w, cx);
         let content = if direction == 0 {
             content.into_any_element()
         } else {
@@ -287,7 +305,7 @@ impl RenderOnce for HeroCarousel {
                 )
                 .into_any_element()
         };
-        let current = card(0, backdrop, cx).on_hover(self.on_hover).child(content);
+        let current = card(0, backdrop).child(content);
         let current = animate(0, current, layer());
         let sides = self
             .sides
@@ -296,7 +314,7 @@ impl RenderOnce for HeroCarousel {
             .zip(SIDES)
             .map(|(peek, offset)| {
                 let title = peek.title;
-                let slide = card(offset, peek.backdrop, cx)
+                let slide = card(offset, art::image(peek.backdrop, cx))
                     .group("hero-peek")
                     .cursor_pointer()
                     .tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
@@ -340,40 +358,43 @@ impl RenderOnce for HeroCarousel {
         });
         let dots =
             several.then(|| {
-                h_flex().children(self.dots.into_iter().enumerate().map(
-                    |(ix, (title, on_click))| {
-                        let dot = div()
-                            .h(size::dot())
-                            .rounded(radius::base())
-                            .bg(unlit)
-                            .overflow_hidden();
-                        let dot = if ix == active {
-                            dot.w(size::dot_active_w()).child(fill())
-                        } else {
-                            dot.w(size::dot())
-                        };
-                        // a full-sized target around the small dot, and a Tab stop
-                        h_flex()
-                            .id(("hero-dot", ix))
-                            .h(sp(6.))
-                            .min_w(sp(6.))
-                            .px(gap::tight())
-                            .justify_center()
-                            .rounded(radius::base())
-                            .border_1()
-                            .border_color(overlay::CLEAR)
-                            .tab_index(0)
-                            .focus_visible(move |this| this.border_color(ring))
-                            .role(Role::Button)
-                            .aria_label(title.clone())
-                            .cursor_pointer()
-                            .tooltip(move |window, cx| {
-                                Tooltip::new(title.clone()).build(window, cx)
-                            })
-                            .on_click(on_click)
-                            .child(dot)
-                    },
-                ))
+                h_flex().track_focus(&self.dots_focus).children(
+                    self.dots
+                        .into_iter()
+                        .enumerate()
+                        .map(|(ix, (title, on_click))| {
+                            let dot = div()
+                                .h(size::dot())
+                                .rounded(radius::base())
+                                .bg(unlit)
+                                .overflow_hidden();
+                            let dot = if ix == active {
+                                dot.w(size::dot_active_w()).child(fill())
+                            } else {
+                                dot.w(size::dot())
+                            };
+                            // a full-sized target around the small dot, and a Tab stop
+                            h_flex()
+                                .id(("hero-dot", ix))
+                                .h(sp(6.))
+                                .min_w(sp(6.))
+                                .px(gap::tight())
+                                .justify_center()
+                                .rounded(radius::base())
+                                .border_1()
+                                .border_color(overlay::CLEAR)
+                                .tab_index(0)
+                                .focus_visible(move |this| this.border_color(ring))
+                                .role(Role::Button)
+                                .aria_label(title.clone())
+                                .cursor_pointer()
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(title.clone()).build(window, cx)
+                                })
+                                .on_click(on_click)
+                                .child(dot)
+                        }),
+                )
             });
 
         v_flex()
@@ -382,7 +403,11 @@ impl RenderOnce for HeroCarousel {
             .gap(gap::item())
             .child(
                 // the current slide last, so it paints over a peek passing under it
+                // hover on this stable stage, not a slide: slides get new ids each
+                // move, and a vanished element may be reported as unhovered
                 div()
+                    .id("hero-stage")
+                    .on_hover(self.on_hover)
                     .relative()
                     .w_full()
                     .h(px(strip.card_h))
@@ -394,5 +419,43 @@ impl RenderOnce for HeroCarousel {
                     .child(current),
             )
             .children(several.then(|| controls_row().children(dots).children(pause)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SCRIM, SCRIM_END, SCRIM_SOLID, text_width};
+    use crate::design::size::{self, HERO_SLIDE_W};
+    use crate::design::{page, window};
+
+    /// WCAG contrast of white text at `alpha` over white art dimmed by a black `scrim`;
+    /// blending happens on sRGB values.
+    fn contrast(alpha: f32, scrim: f32) -> f32 {
+        let luminance = |c: f32| {
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let behind = 1. - scrim;
+        let ink = alpha + (1. - alpha) * behind;
+        (luminance(ink) + 0.05) / (luminance(behind) + 0.05)
+    }
+
+    #[test]
+    fn text_over_white_art_is_readable_at_every_window_width() {
+        let narrowest = window::MIN.width.as_f32() * HERO_SLIDE_W;
+        let widest = size::hero_max_w().as_f32();
+        let mut card_w = narrowest;
+        while card_w <= widest {
+            // the side scrim is weakest where the text ends
+            let at = (text_width(card_w) - page().as_f32()) / card_w;
+            let faded = ((SCRIM_END - at) / (SCRIM_END - SCRIM_SOLID)).clamp(0., 1.);
+            // the overview, the faintest and smallest of the three
+            let ratio = contrast(0.75, SCRIM * faded);
+            assert!(ratio >= 4.5, "{ratio:.2} on a {card_w} wide slide");
+            card_w += 8.;
+        }
     }
 }

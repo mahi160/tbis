@@ -1,9 +1,9 @@
 //! Design tokens: the single source UI code reads for every visual value. Each theme in
 //! `assets/themes/tbis.json` sets only colors and font families; everything else is
 //! the constant [`tokens`], the same for every theme. The system is small on purpose:
-//! three type sizes (`text`, plus two for the hero only), one corner radius (`radius`), three gaps (`gap`), and
-//! component heights. `theme::apply` derives gpui-kit's own font size and radii from
-//! it. Only this file reads `cx.theme()` for visuals.
+//! three type sizes (`text`, plus two for the hero only), one corner radius, three gaps,
+//! and component heights. `theme::apply` derives gpui-kit's font size and radii from
+//! these tokens. Only this file reads `cx.theme()` for visuals.
 //!
 //! Spacing between and inside things is always a `gap`. Fixed dimensions (control
 //! heights, poster widths) are multiples of the spacing unit: `sp(n)`.
@@ -316,7 +316,7 @@ pub mod size {
         hero_max_w = 360.,
         // a hero's title logo; its width follows the image
         hero_logo_h = 24.,
-        hero_logo_max_w = 100.,
+        hero_logo_max_w = 88.,
         // carousel dots: inactive square, active pill width
         dot = 2.,
         dot_active_w = 10.,

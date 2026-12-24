@@ -71,6 +71,16 @@ impl MovieView {
         this
     }
 
+    /// The Movie or Episode shown.
+    pub fn id(&self) -> &str {
+        &self.movie.id
+    }
+
+    /// Whether a pushed change concerns this page.
+    pub fn mentions(&self, ids: &[String]) -> bool {
+        ids.contains(&self.movie.id)
+    }
+
     /// Reloads full details (overview, runtime); keeps showing the current item until they arrive.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let api = self.api.clone();

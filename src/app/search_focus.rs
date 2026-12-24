@@ -73,12 +73,18 @@ impl AppView {
                 let query = input.read(cx).value();
                 main.search
                     .update(cx, |search, cx| search.set_query(&query, cx));
+                if !main.search_shown(cx) {
+                    main.refresh_shown_if_stale(cx);
+                }
                 cx.notify();
             }
             InputEvent::Blur => {
                 let recent = main.search.read(cx).recent_focus();
                 if !recent.contains_focused(window, cx) {
                     main.search_open = false;
+                    if !main.search_shown(cx) {
+                        main.refresh_shown_if_stale(cx);
+                    }
                     cx.notify();
                 }
             }
@@ -153,6 +159,9 @@ impl AppView {
                 && !main.search_input.focus_handle(cx).is_focused(window)
             {
                 main.search_open = false;
+                if !main.search_shown(cx) {
+                    main.refresh_shown_if_stale(cx);
+                }
                 cx.notify();
             }
         });

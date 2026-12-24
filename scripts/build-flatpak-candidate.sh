@@ -30,7 +30,7 @@ cp "source/packaging/flatpak/$manifest" .
 
 {
     printf 'Source revision: %s\n' "$revision"
-    for ref in org.freedesktop.Platform org.freedesktop.Sdk org.freedesktop.Sdk.Extension.rust-stable; do
+    for ref in org.freedesktop.Platform org.freedesktop.Sdk; do
         commit=$(flatpak info --user --show-commit "$ref/x86_64/26.08")
         printf '%s/x86_64/26.08 %s\n' "$ref" "$commit"
     done

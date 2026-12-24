@@ -34,7 +34,7 @@ jobs:
           sed -i '' "s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
           sed -i '' "/^name = \"tbis\"$/{n;s/^version = \".*\"/version = \"$VERSION\"/;}" Cargo.lock
           git config user.name "$BOT"
-          git config user.email "41898282+$BOT@users.noreply.github.com"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git diff --quiet || git commit -am "chore(release): v$VERSION"
           git bundle create release.bundle HEAD
       - uses: actions/upload-artifact@v4
@@ -88,8 +88,52 @@ jobs:
     with:
       prepared: true
 
+  linux:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          prepared: true
+      - name: Install native dependencies
+        run: sudo sh scripts/setup-linux-deps.sh
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component clippy
+          rustup default 1.100.1
+          rustc -Vv
+      - name: Build
+        run: cargo build --release --locked
+      - name: Test
+        run: cargo test --release --locked
+      - name: Clippy
+        run: cargo clippy --release --all-targets --locked -- -D warnings
+      - name: Install Flatpak tooling
+        run: |
+          sudo apt-get update
+          # AppStream uses the GdkPixbuf SVG loader to render the installed icon.
+          sudo apt-get install -y flatpak flatpak-builder librsvg2-common
+      - name: Install Freedesktop runtime and SDK
+        run: |
+          flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user --noninteractive -y flathub \
+            org.freedesktop.Platform/x86_64/26.08 \
+            org.freedesktop.Sdk/x86_64/26.08
+      - name: Build Flatpak
+        run: sh scripts/build-flatpak-candidate.sh HEAD "$RUNNER_TEMP/flatpak"
+      - name: Stage Flatpak
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: cp "$RUNNER_TEMP/flatpak/tbis-linux-x86_64.flatpak" "tbis-$VERSION-linux-x86_64.flatpak"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-release
+          path: tbis-*-linux-x86_64.flatpak
+          if-no-files-found: error
+
   publish:
-    needs: [prepare, macos, windows]
+    needs: [prepare, macos, windows, linux]
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -104,6 +148,9 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: windows-release
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-release
       - name: Push and release
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
@@ -111,10 +158,11 @@ jobs:
         run: |
           git tag "v$VERSION"
           git push --atomic origin HEAD:prod "v$VERSION"
-          gh release create "v$VERSION" \
+          gh release create "v$VERSION" --verify-tag \
             "tbis-$VERSION-macos-arm64.zip" \
             "tbis-$VERSION-sources.tar" \
             "tbis-$VERSION-windows-x86_64.zip" \
+            "tbis-$VERSION-linux-x86_64.flatpak" \
             --title "tbis $VERSION" \
             --notes-file prepared/notes.md
 

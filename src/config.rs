@@ -14,16 +14,33 @@ use serde::{Deserialize, Serialize};
 use crate::jellyfin::{Session, Sort};
 use crate::shaders::ShaderProfile;
 
-/// Remembered audio/subtitle pick for one exact Movie/Episode, by mpv track id --
-/// safe to reuse verbatim since replaying the same file gives the same track layout
-/// every time. `subtitle: None` alone means "no memory"; `subtitle_off` disambiguates
-/// that from "explicitly turned off", which `select_track`'s own `None` can't carry.
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+/// Remembered picks for one Movie or Episode. Unset keys are not written, so a
+/// config without them keeps its shape.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TrackChoice {
+    /// Legacy mpv track ids: never read, since an id cannot identify a track across
+    /// routes; kept so an older tbis reading this config still finds its picks.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub audio: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub subtitle: Option<i64>,
-    #[serde(default)]
     pub subtitle_off: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_key: Option<TrackKey>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subtitle_key: Option<TrackKey>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secondary_key: Option<TrackKey>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct TrackKey {
+    /// Only populated when the stream is the unchanged source container.
+    pub source_index: Option<i64>,
+    pub title: Option<String>,
+    pub lang: Option<String>,
+    pub external: bool,
 }
 
 /// A remembered audio/subtitle language, scoped to one Series (or, as `TrackPrefs`'s
@@ -126,6 +143,9 @@ pub struct Config {
     /// Theme name (Settings); `None` is the default theme.
     #[serde(default)]
     pub theme: Option<String>,
+    /// The user's own theme JSON as pasted or imported (Settings); `theme::CUSTOM` selects it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_theme: Option<String>,
     #[serde(default)]
     pub hide_spoilers: HideSpoilers,
     #[serde(default)]
@@ -461,6 +481,10 @@ fn load_from(path: &Path) -> Config {
         Ok(bytes) => match serde_json::from_slice::<Config>(&bytes) {
             Ok(mut config) if !config.device_id.is_empty() => {
                 config.claim_legacy_track_prefs();
+                // an older build's logout left the searches behind
+                if config.session.is_none() {
+                    config.recent_searches.clear();
+                }
                 config
             }
             Ok(_) => failed_config("configuration has an empty device identity"),
@@ -493,6 +517,7 @@ fn defaults() -> Config {
         seek: SeekSteps::default(),
         recent_searches: Vec::new(),
         theme: None,
+        custom_theme: None,
         hide_spoilers: HideSpoilers::default(),
         backdrops: ShowBackdrops::default(),
         home_layout: HomeLayout::default(),
@@ -689,12 +714,17 @@ mod tests {
             config.volume = volume;
             writer.save(&config, "test");
         }
-        for _ in 0..2 {
+        for _ in 0..3 {
             release.send(()).unwrap();
         }
         writer.forget_session(&mut config).unwrap();
-        // only the newest of what was waiting, then nothing older after the logout
-        assert_eq!(written.try_iter().collect::<Vec<_>>(), [(3., false)]);
+        // 2 is never written, 3 only if the disk got to it before the logout did, and
+        // nothing follows the logout
+        let writes: Vec<_> = written.try_iter().collect();
+        assert!(
+            matches!(writes[..], [(3., false)] | [(3., true), (3., false)]),
+            "{writes:?}"
+        );
     }
 
     #[test]
@@ -948,6 +978,22 @@ mod tests {
         assert_eq!(restarted.theme.as_deref(), Some("picked theme"));
         assert_eq!(restarted.device_id, device_id);
         assert!(restarted.window.is_some_and(|w| w.maximized));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn searches_left_without_a_session_are_dropped() {
+        let path = temp_path();
+        // what an older build's logout wrote
+        let mut config = defaults();
+        config.recent_searches = vec!["private title".into()];
+        save_to(&config, &path).unwrap();
+        assert!(load_from(&path).recent_searches.is_empty());
+
+        let mut config = signed_in();
+        config.recent_searches = vec!["mine".into()];
+        save_to(&config, &path).unwrap();
+        assert_eq!(load_from(&path).recent_searches, ["mine"]);
         fs::remove_file(path).unwrap();
     }
 

@@ -9,9 +9,10 @@ use gpui_kit::*;
 
 use crate::components::OnClick;
 use crate::components::button::{VegaSize as _, button, round_icon};
+use crate::components::subtitle_sync::SYNC_CONTEXT;
 use crate::components::video::{
-    info_panel, overlay_banner, overlay_corner, overlay_spinner, pip_notice, playback_error,
-    up_next_card, video_surface,
+    bottom_bar, info_panel, overlay_announcement, overlay_corner, overlay_spinner, pip_notice,
+    playback_error, up_next_card, video_surface,
 };
 use crate::config::SeekSteps;
 use crate::design::overlay;
@@ -27,9 +28,10 @@ mod chrome;
 use super::{
     AUDIO_DELAY_STEP, AudioDelayEarlier, AudioDelayLater, CONTEXT, ChapterNext, ChapterPrev,
     CycleAudio, CycleShaders, CycleSubtitle, Escape, FrameBack, FrameForward, HIDE_CONTROLS_AFTER,
-    NextEpisode, PlayNext, PlayerView, PreviousEpisode, RevealControls, SUB_DELAY_STEP, Screenshot,
-    SeekBack, SeekBackLong, SeekBackNudge, SeekForward, SeekForwardLong, SeekForwardNudge,
-    SkipSegment, SpeedDown, SpeedReset, SpeedUp, SubDelayEarlier, SubDelayLater, ToggleFullscreen,
+    NextEpisode, PlayNext, PlayerView, PreviousEpisode, RevealControls, SUB_DELAY_STEP,
+    SUB_DELAY_STEP_LONG, Screenshot, SeekBack, SeekBackLong, SeekBackNudge, SeekForward,
+    SeekForwardLong, SeekForwardNudge, SkipSegment, SpeedDown, SpeedReset, SpeedUp,
+    SubDelayEarlier, SubDelayEarlierLong, SubDelayLater, SubDelayLaterLong, ToggleFullscreen,
     ToggleMute, TogglePause, TogglePip, TogglePlaybackInfo, ToggleSubtitle, VOLUME_STEP,
     VolumeDown, VolumeUp, hide_cursor,
 };
@@ -126,7 +128,7 @@ impl PlayerView {
     }
 
     /// Whether a Space or Enter shortcut is the Player's. A control the keyboard is on
-    /// keeps the key for itself; clicks never leave focus on one.
+    /// keeps the key for itself; clicks never leave focus on one (sliders: `keeping_focus`).
     fn surface_key(&self, window: &Window, cx: &mut Context<Self>) -> bool {
         let on_surface = self.focus.is_focused(window);
         if !on_surface {
@@ -256,44 +258,62 @@ impl PlayerView {
         self.show_controls(window, cx);
     }
 
-    fn adjust_delay(
+    fn adjust_sub_delay(&mut self, delta: f64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(delay) = self.sub_delay() else {
+            crate::log::write("failed to read sub-delay");
+            return;
+        };
+        self.set_sub_delay(delay + delta, window, cx);
+    }
+
+    pub(super) fn sub_delay(&self) -> Option<f64> {
+        self.mpv.as_ref()?.property("sub-delay")?.parse().ok()
+    }
+
+    /// Writes and remembers the subtitle delay for this item.
+    pub(super) fn set_sub_delay(
         &mut self,
-        subtitle: bool,
-        delta: f64,
+        delay: f64,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
+        let Some(mpv) = self.mpv.as_ref() else {
+            return false;
+        };
+        let delay = (delay * 1000.).round() / 1000.;
+        if let Err(err) = mpv.set_property("sub-delay", &delay.to_string()) {
+            crate::log::write(&format!("failed to set sub-delay: {err}"));
+            return false;
+        }
+        self.track_prefs
+            .playback
+            .entry(self.playback.source.id.clone())
+            .or_default()
+            .subtitle_delay = Some(delay);
+        if self.playback.sync.is_none() {
+            self.flash(format!("Subtitle sync: {delay:+.1} s"), window, cx);
+        }
+        self.show_controls(window, cx);
+        true
+    }
+
+    fn adjust_audio_delay(&mut self, delta: f64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(mpv) = self.mpv.as_ref() else {
             return;
         };
-        let result = if subtitle {
-            mpv.adjust_sub_delay(delta)
-        } else {
-            mpv.adjust_audio_delay(delta)
-        };
-        if let Err(err) = result {
-            crate::log::write(&format!("failed to adjust sync: {err}"));
+        if let Err(err) = mpv.adjust_audio_delay(delta) {
+            crate::log::write(&format!("failed to adjust audio delay: {err}"));
             return;
         }
-        let property = if subtitle { "sub-delay" } else { "audio-delay" };
         let Some(delay) = mpv
-            .property(property)
+            .property("audio-delay")
             .and_then(|value| value.parse::<f64>().ok())
         else {
-            crate::log::write(&format!("failed to read {property}"));
+            crate::log::write("failed to read audio-delay");
             return;
         };
-        if subtitle {
-            self.track_prefs
-                .playback
-                .entry(self.playback.source.id.clone())
-                .or_default()
-                .subtitle_delay = Some(delay);
-        } else {
-            self.audio_delay = delay;
-        }
-        let label = if subtitle { "Subtitle" } else { "Audio" };
-        self.flash(format!("{label} sync: {delay:+.1} s"), window, cx);
+        self.audio_delay = delay;
+        self.flash(format!("Audio sync: {delay:+.1} s"), window, cx);
         self.show_controls(window, cx);
     }
 
@@ -387,7 +407,8 @@ impl PlayerView {
         }
     }
 
-    /// Creates, updates and drops Now Playing to match the Player; called every render and time update.
+    /// Creates, updates and drops Now Playing to match the Player; called on every
+    /// notification and time update.
     pub(super) fn sync_now_playing(&mut self, window: &Window, cx: &App) {
         let wanted = self.playback.item.is_some() && self.playback.error.is_none();
         if !wanted {
@@ -622,14 +643,11 @@ impl PlayerView {
                 .collect::<Vec<_>>()
                 .join(" / "),
         };
-        let method = self.playback.item.as_ref().map(|item| {
-            match item.stream.play_method() {
-                "DirectPlay" => "Direct play",
-                "DirectStream" => "Direct stream",
-                other => other,
-            }
-            .into()
-        });
+        let method = self
+            .playback
+            .item
+            .as_ref()
+            .map(|item| item.stream.route.label().into());
         // "Opus (Opus Interactive Audio Codec)" -> "Opus"
         let codec =
             |name: &str| get(name).map(|c| c.split(" (").next().unwrap_or_default().to_string());
@@ -688,6 +706,13 @@ impl PlayerView {
         cx.notify();
     }
 
+    /// Whether a control-bar menu is open. An open menu holds focus, and one whose
+    /// button goes away on an Episode change closes without reporting it, so the flag
+    /// alone can be stale.
+    fn menu_showing(&self, window: &Window) -> bool {
+        self.menu_open && !self.focus.is_focused(window)
+    }
+
     fn arm_hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self._hide = cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(HIDE_CONTROLS_AFTER).await;
@@ -696,7 +721,7 @@ impl PlayerView {
                 let on_control =
                     !this.focus.is_focused(window) && this.focus.contains_focused(window, cx);
                 let busy = this.paused
-                    || this.menu_open
+                    || this.menu_showing(window)
                     || on_control
                     || this.playback.scrubbing.is_some();
                 if !busy && this.playback.error.is_none() {
@@ -712,14 +737,25 @@ impl PlayerView {
     }
 }
 
-impl Render for PlayerView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // every pause/PiP/error change notifies, so render is the one sync point
+impl PlayerView {
+    /// Matches sleep inhibition, Now Playing and PiP to the Player's state. Run on every
+    /// notification, not from `render`: a minimized window is not redrawn, and PiP can
+    /// pause or fail meanwhile.
+    pub(super) fn sync_surroundings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let playing = self.playback.started && self.playback.error.is_none() && !self.paused;
         if playing != self.awake.is_some() {
             self.awake = playing.then(super::Awake::new);
         }
         self.sync_now_playing(window, cx);
+        // PiP shows no errors, so the video returns to the window that does
+        if self.playback.error.is_some() && self.pip.is_some() {
+            self.leave_pip(window, cx);
+        }
+    }
+}
+
+impl Render for PlayerView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // in PiP, its window sizes the video
         if let Some(mpv) = &self.mpv
             && self.pip.is_none()
@@ -728,8 +764,23 @@ impl Render for PlayerView {
         }
 
         let time = self.playback.scrubbing.unwrap_or(self.playback.time);
-        let chrome = (self.controls_visible || self.playback.error.is_some())
-            .then(|| (self.top_chrome(cx), self.bottom_chrome(time, window, cx)));
+        // the sync strip outlasts the controls: alone at the bottom once they hide
+        let strip = self
+            .pip
+            .is_none()
+            .then(|| self.sync_strip(window, cx))
+            .flatten();
+        let (chrome, strip) = if self.controls_visible || self.playback.error.is_some() {
+            let chrome = (
+                self.top_chrome(cx),
+                self.bottom_chrome(time, strip, window, cx),
+            );
+            (Some(chrome), None)
+        } else {
+            let strip =
+                strip.map(|strip| bottom_bar(strip).absolute().left_0().right_0().bottom_0());
+            (None, strip)
+        };
 
         let error = self.playback.error.clone().map(|error| {
             // without a renderer there is nothing to reload into
@@ -802,7 +853,7 @@ impl Render for PlayerView {
                         this.pause_toggle(window, cx);
                     }
                 }))
-                .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, cx| {
+                .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
                     let direction = match event.delta {
                         ScrollDelta::Lines(lines) if lines.y > 0. => 1,
                         ScrollDelta::Lines(lines) if lines.y < 0. => -1,
@@ -819,7 +870,11 @@ impl Render for PlayerView {
 
         v_flex()
             .id("player")
-            .key_context(CONTEXT)
+            .key_context(if self.playback.sync.is_some() {
+                SYNC_CONTEXT
+            } else {
+                CONTEXT
+            })
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &TogglePause, window, cx| {
                 if this.surface_key(window, cx) {
@@ -833,11 +888,16 @@ impl Render for PlayerView {
                     this.show_controls(window, cx);
                 }
             }))
+            // an open menu passes left/right on when it has no submenu to move to
             .on_action(cx.listener(|this, _: &SeekBack, window, cx| {
-                this.seek_step(false, false, window, cx)
+                if !this.menu_showing(window) {
+                    this.seek_step(false, false, window, cx)
+                }
             }))
             .on_action(cx.listener(|this, _: &SeekForward, window, cx| {
-                this.seek_step(true, false, window, cx)
+                if !this.menu_showing(window) {
+                    this.seek_step(true, false, window, cx)
+                }
             }))
             .on_action(cx.listener(|this, _: &SeekBackLong, window, cx| {
                 this.seek_step(false, true, window, cx)
@@ -878,16 +938,26 @@ impl Render for PlayerView {
             .on_action(cx.listener(Self::chapter_prev))
             .on_action(cx.listener(Self::chapter_next))
             .on_action(cx.listener(|this, _: &SubDelayLater, window, cx| {
-                this.adjust_delay(true, SUB_DELAY_STEP, window, cx)
+                this.adjust_sub_delay(SUB_DELAY_STEP, window, cx)
             }))
             .on_action(cx.listener(|this, _: &SubDelayEarlier, window, cx| {
-                this.adjust_delay(true, -SUB_DELAY_STEP, window, cx)
+                this.adjust_sub_delay(-SUB_DELAY_STEP, window, cx)
             }))
+            .on_action(cx.listener(|this, _: &SubDelayLaterLong, window, cx| {
+                this.adjust_sub_delay(SUB_DELAY_STEP_LONG, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SubDelayEarlierLong, window, cx| {
+                this.adjust_sub_delay(-SUB_DELAY_STEP_LONG, window, cx)
+            }))
+            .on_action(cx.listener(Self::toggle_sync_action))
+            .on_action(cx.listener(Self::sync_align))
+            .on_action(cx.listener(Self::sync_previous))
+            .on_action(cx.listener(Self::sync_next))
             .on_action(cx.listener(|this, _: &AudioDelayLater, window, cx| {
-                this.adjust_delay(false, AUDIO_DELAY_STEP, window, cx)
+                this.adjust_audio_delay(AUDIO_DELAY_STEP, window, cx)
             }))
             .on_action(cx.listener(|this, _: &AudioDelayEarlier, window, cx| {
-                this.adjust_delay(false, -AUDIO_DELAY_STEP, window, cx)
+                this.adjust_audio_delay(-AUDIO_DELAY_STEP, window, cx)
             }))
             .on_action(
                 cx.listener(|this, _: &SkipSegment, window, cx| this.skip_segment(window, cx)),
@@ -918,11 +988,16 @@ impl Render for PlayerView {
             .children(error)
             .children(in_pip)
             .children(buffering)
-            .children(self.hud.clone().map(overlay_banner))
+            .children(
+                self.hud
+                    .clone()
+                    .map(|message| overlay_announcement("player-hud", message)),
+            )
             // stays up until closed (x or i), independent of the controls
             .children(info)
             .children(up_next)
             .children(skip)
+            .children(strip)
             .when_some(chrome, |this, (top, bottom)| this.child(top).child(bottom))
     }
 }

@@ -9,14 +9,15 @@ use gpui_kit::*;
 use crate::components::browse::{self, Cursor, Key, Move, reveal_nested, step};
 use crate::components::button::{VegaSize as _, ghost_button};
 use crate::components::episode::{episode_result, recent_query};
-use crate::components::image_cache::lru_images;
+use crate::components::image_cache::{LruImages, lru_images};
 use crate::components::layout::{card_grid, centered, header_row, poster_columns, scroll_page};
 use crate::components::section::section;
 use crate::components::status::{Status, empty_panel, error_banner, inline_status};
 use crate::components::typography::section_heading;
 use crate::components::{OnClick, card};
 use crate::design::{gap, page, size};
-use crate::jellyfin::{Api, Item, Kind};
+use crate::freshness::Freshness;
+use crate::jellyfin::{Api, Item, Kind, UserDataChange, apply_user_data_shared};
 use crate::library::LibraryView;
 use crate::nav::Nav;
 
@@ -70,11 +71,15 @@ struct Browse {
 
 impl Category {
     /// A failure keeps the items already shown.
-    fn accept(&mut self, response: anyhow::Result<Vec<Item>>) {
+    fn accept(&mut self, response: anyhow::Result<Vec<Item>>, replace: bool) {
         match response {
             Ok(server) => {
                 let server = server.into_iter().map(Rc::new).collect();
-                self.items = merge(std::mem::take(&mut self.items), server);
+                self.items = if replace {
+                    server
+                } else {
+                    merge(std::mem::take(&mut self.items), server)
+                };
                 self.fetch = Fetch::Done;
             }
             Err(err) => self.fetch = Fetch::Failed(format!("Search failed: {err}").into()),
@@ -83,6 +88,10 @@ impl Category {
 
     fn is_shown(&self) -> bool {
         !self.items.is_empty() || matches!(self.fetch, Fetch::Failed(_) | Fetch::Retrying(_))
+    }
+
+    fn apply_user_data(&mut self, changes: &[UserDataChange]) -> bool {
+        apply_user_data_shared(&mut self.items, changes)
     }
 }
 
@@ -101,6 +110,10 @@ pub struct SearchView {
     scroll: ScrollHandle,
     /// Contains the recent list's controls; the app keeps Search open while focus is in it.
     recent_focus: FocusHandle,
+    images: Entity<LruImages>,
+    freshness: Freshness,
+    /// Pushed while requests were out; their answers may predate it.
+    pending_user_data: Vec<UserDataChange>,
     _search: Task<()>,
 }
 
@@ -127,6 +140,9 @@ impl SearchView {
             }),
             scroll: ScrollHandle::new(),
             recent_focus: cx.focus_handle(),
+            images: cx.new(|cx| LruImages::new(IMAGES_KEPT, cx)),
+            freshness: Freshness::default(),
+            pending_user_data: Vec::new(),
             _search: Task::ready(()),
         }
     }
@@ -142,9 +158,11 @@ impl SearchView {
         for browse in &mut self.browse {
             browse.cursor.clear();
         }
+        self.freshness.mark_loaded();
         if query.chars().count() < MIN_CHARS {
             self.categories = Default::default();
             self._search = Task::ready(());
+            self.pending_user_data.clear();
             cx.notify();
             return;
         }
@@ -154,22 +172,57 @@ impl SearchView {
             fetch: Fetch::Pending,
             retry: None,
         });
+        self.load(query, false, cx);
+    }
+
+    pub fn mark_stale(&mut self) {
+        self.freshness.mark_stale();
+    }
+
+    /// Refresh stale results without blanking them first.
+    pub fn refresh_if_stale(&mut self, cx: &mut Context<Self>) {
+        if self.freshness.needs_reload(cx) {
+            self.freshness.mark_loaded();
+            if self.query.chars().count() >= MIN_CHARS {
+                for category in &mut self.categories {
+                    category.fetch = Fetch::Pending;
+                    category.retry = None;
+                }
+                self.load(self.query.clone(), true, cx);
+            }
+        }
+    }
+
+    /// Asks for all three categories. `replace`: the answers drop what they no longer
+    /// list, instead of adding to the local matches.
+    fn load(&mut self, query: String, replace: bool, cx: &mut Context<Self>) {
+        self.pending_user_data.clear();
         let api = self.api.clone();
         self._search = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(DEBOUNCE).await;
             // one task, so a newer query drops all three; each lands as it answers
-            let fetch =
-                |ix| Self::request(this.clone(), api.clone(), query.clone(), ix, cx.clone());
+            let fetch = |ix| {
+                let (this, api, query) = (this.clone(), api.clone(), query.clone());
+                Self::request(this, api, query, ix, replace, cx.clone())
+            };
             futures::join!(fetch(0), fetch(1), fetch(2));
         });
         cx.notify();
     }
 
     /// Asks the server for category `ix` and applies the answer.
-    async fn request(this: WeakEntity<Self>, api: Api, query: String, ix: usize, mut cx: AsyncApp) {
+    async fn request(
+        this: WeakEntity<Self>,
+        api: Api,
+        query: String,
+        ix: usize,
+        replace: bool,
+        mut cx: AsyncApp,
+    ) {
         let response = api.search(&query, KINDS[ix], PER_KIND).await;
         this.update(&mut cx, |this, cx| {
-            this.categories[ix].accept(response);
+            this.categories[ix].accept(response, replace);
+            this.categories[ix].apply_user_data(&this.pending_user_data);
             cx.notify();
         })
         .ok();
@@ -177,6 +230,9 @@ impl SearchView {
 
     /// Asks one failed category again; a retry already running ignores this.
     fn retry(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if !self.loading() {
+            self.pending_user_data.clear();
+        }
         let category = &mut self.categories[ix];
         let Fetch::Failed(error) = &category.fetch else {
             return;
@@ -184,7 +240,7 @@ impl SearchView {
         category.fetch = Fetch::Retrying(error.clone());
         let (api, query) = (self.api.clone(), self.query.clone());
         category.retry = Some(cx.spawn(async move |this, cx| {
-            Self::request(this, api, query, ix, cx.clone()).await;
+            Self::request(this, api, query, ix, false, cx.clone()).await;
         }));
         cx.notify();
     }
@@ -249,6 +305,26 @@ impl SearchView {
         )
         .child(body)
         .into_any_element()
+    }
+
+    fn loading(&self) -> bool {
+        self.categories
+            .iter()
+            .any(|c| matches!(c.fetch, Fetch::Pending | Fetch::Retrying(_)))
+    }
+
+    /// Server push: patch matching results in place.
+    pub fn apply_user_data(&mut self, changes: &[UserDataChange], cx: &mut Context<Self>) {
+        if self.loading() {
+            self.pending_user_data.extend_from_slice(changes);
+        }
+        let mut changed = false;
+        for category in &mut self.categories {
+            changed |= category.apply_user_data(changes);
+        }
+        if changed {
+            cx.notify();
+        }
     }
 
     pub fn has_recent(&self) -> bool {
@@ -480,26 +556,23 @@ impl Render for SearchView {
             sections.push(self.episode_section(note.take(), 2, window, cx));
         }
 
-        // result images freed when page stops rendering
-        image_cache(lru_images("search-images", IMAGES_KEPT))
-            .size_full()
-            .child(
-                scroll_page("search")
-                    .track_scroll(&self.scroll)
-                    .gap(gap::group())
-                    .children(inline_status(status, cx))
-                    .when(no_results, |this| {
-                        this.child(
-                            centered(empty_panel(
-                                format!("No matches for \u{201c}{}\u{201d}", self.query.trim())
-                                    .into(),
-                                cx,
-                            ))
-                            .flex_1(),
-                        )
-                    })
-                    .children(sections),
-            )
+        // the view owns the cache, so reopening Search shows images at once
+        image_cache(lru_images(&self.images)).size_full().child(
+            scroll_page("search")
+                .track_scroll(&self.scroll)
+                .gap(gap::group())
+                .children(inline_status(status, cx))
+                .when(no_results, |this| {
+                    this.child(
+                        centered(empty_panel(
+                            format!("No matches for \u{201c}{}\u{201d}", self.query.trim()).into(),
+                            cx,
+                        ))
+                        .flex_1(),
+                    )
+                })
+                .children(sections),
+        )
     }
 }
 
@@ -565,11 +638,11 @@ mod tests {
             fetch: Fetch::Pending,
             retry: None,
         };
-        category.accept(Err(anyhow::anyhow!("offline")));
+        category.accept(Err(anyhow::anyhow!("offline")), false);
         assert_eq!(ids(&category.items), ["local"]);
         assert!(matches!(&category.fetch, Fetch::Failed(e) if e.contains("offline")));
 
-        category.accept(Ok(vec![Item::clone(&item("server"))]));
+        category.accept(Ok(vec![Item::clone(&item("server"))]), false);
         assert_eq!(ids(&category.items), ["local", "server"]);
         assert!(matches!(category.fetch, Fetch::Done));
     }
@@ -578,9 +651,9 @@ mod tests {
     fn a_category_with_nothing_is_shown_only_while_it_has_an_error() {
         let mut category = Category::default();
         assert!(!category.is_shown());
-        category.accept(Err(anyhow::anyhow!("offline")));
+        category.accept(Err(anyhow::anyhow!("offline")), false);
         assert!(category.is_shown());
-        category.accept(Ok(Vec::new()));
+        category.accept(Ok(Vec::new()), false);
         assert!(!category.is_shown());
     }
 }

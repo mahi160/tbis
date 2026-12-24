@@ -1,36 +1,26 @@
-//! Bounded image cache for long poster grids: keeps the most recently drawn images
-//! and frees the least recently drawn beyond a fixed count.
+//! View-owned image cache for poster grids and rows: keeps recently drawn images
+//! when a page is hidden and evicts older images once the cache reaches its limit.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui_kit::*;
 
-/// `image_cache(...)` provider holding at most `max` images, kept in element state under `id`.
-pub fn lru_images(id: impl Into<ElementId>, max: usize) -> LruProvider {
-    LruProvider { id: id.into(), max }
+/// `image_cache(...)` provider for a cache that outlives frames where the view is hidden.
+pub fn lru_images(cache: &Entity<LruImages>) -> LruProvider {
+    LruProvider(cache.clone())
 }
 
-pub struct LruProvider {
-    id: ElementId,
-    max: usize,
-}
+pub struct LruProvider(Entity<LruImages>);
 
 impl ImageCacheProvider for LruProvider {
-    fn provide(&mut self, window: &mut Window, cx: &mut App) -> AnyImageCache {
-        let max = self.max;
-        window
-            .with_global_id(self.id.clone(), |id, window| {
-                window.with_element_state::<Entity<LruImages>, _>(id, |cache, _| {
-                    let cache = cache.unwrap_or_else(|| cx.new(|cx| LruImages::new(max, cx)));
-                    cache.update(cx, |cache, _| cache.pass_start = cache.clock);
-                    (cache.clone(), cache)
-                })
-            })
-            .into()
+    fn provide(&mut self, _window: &mut Window, cx: &mut App) -> AnyImageCache {
+        self.0.update(cx, |cache, _| cache.pass_start = cache.clock);
+        self.0.clone().into()
     }
 }
 
+/// A view's least-recently-used cache of decoded images.
 pub struct LruImages {
     max: usize,
     /// Bumped on every load; an entry's stamp is when it was last drawn.
@@ -41,7 +31,7 @@ pub struct LruImages {
 }
 
 impl LruImages {
-    fn new(max: usize, cx: &mut Context<Self>) -> Self {
+    pub fn new(max: usize, cx: &mut Context<Self>) -> Self {
         cx.on_release(|this, cx| {
             for (item, _) in std::mem::take(&mut this.images).into_values() {
                 if let Some(Ok(image)) = item.get() {

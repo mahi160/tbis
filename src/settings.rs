@@ -12,40 +12,12 @@ use crate::config::{
     AudioStyle, AutoSkip, BITRATE_CAPS, Config, HideSpoilers, HomeLayout, LanguagePref,
     LibraryGrouping, SeekSteps, ShowBackdrops, SubtitleStyle, VideoQuality,
 };
+use crate::language;
 use crate::mpv;
 use crate::nav::Nav;
 use crate::shaders::ShaderProfile;
 use crate::theme;
-
-/// Languages offered in Settings: canonical code (ISO 639-2/B, as most containers
-/// tag tracks), label, and the other codes the same language turns up as.
-const LANGUAGES: &[(&str, &str, &[&str])] = &[
-    ("eng", "English", &["en"]),
-    ("jpn", "Japanese", &["ja"]),
-    ("spa", "Spanish", &["es"]),
-    ("fre", "French", &["fra", "fr"]),
-    ("ger", "German", &["deu", "de"]),
-    ("ita", "Italian", &["it"]),
-    ("por", "Portuguese", &["pt"]),
-    ("rus", "Russian", &["ru"]),
-    ("kor", "Korean", &["ko"]),
-    ("chi", "Chinese", &["zho", "zh"]),
-    ("hin", "Hindi", &["hi"]),
-    ("ben", "Bengali", &["bn"]),
-    ("ara", "Arabic", &["ar"]),
-];
-
-/// Whether two track language codes name the same language (`eng` = `en`, `fre` = `fra`).
-pub fn same_language(a: &str, b: &str) -> bool {
-    let canonical = |code: &str| {
-        let code = code.to_ascii_lowercase();
-        LANGUAGES
-            .iter()
-            .find(|(c, _, aliases)| *c == code || aliases.contains(&code.as_str()))
-            .map_or(code, |(c, _, _)| c.to_string())
-    };
-    canonical(a) == canonical(b)
-}
+use crate::theme_editor::ThemeEditor;
 
 const NO_PREFERENCE: &str = "";
 /// Pause in typing before mpv.conf is written.
@@ -62,6 +34,8 @@ pub struct Settings {
     pub video_quality: VideoQuality,
     pub seek: SeekSteps,
     pub theme: String,
+    /// JSON of the `theme::CUSTOM` theme; kept by Reset, like mpv.conf.
+    pub custom_theme: Option<String>,
     pub hide_spoilers: HideSpoilers,
     pub backdrops: ShowBackdrops,
     pub home_layout: HomeLayout,
@@ -80,6 +54,7 @@ impl Settings {
             video_quality: config.video_quality,
             seek: config.seek,
             theme: theme::active(config).to_string(),
+            custom_theme: config.custom_theme.clone(),
             hide_spoilers: config.hide_spoilers,
             backdrops: config.backdrops,
             home_layout: config.home_layout,
@@ -111,6 +86,7 @@ impl Settings {
         config.video_quality = self.video_quality;
         config.seek = self.seek;
         config.theme = Some(self.theme.clone());
+        config.custom_theme = self.custom_theme.clone();
         config.hide_spoilers = self.hide_spoilers;
         config.backdrops = self.backdrops;
         config.home_layout = self.home_layout;
@@ -130,6 +106,7 @@ impl Default for Settings {
             video_quality: VideoQuality::default(),
             seek: SeekSteps::default(),
             theme: theme::NAMES[0].into(),
+            custom_theme: None,
             hide_spoilers: HideSpoilers::default(),
             backdrops: ShowBackdrops::default(),
             home_layout: HomeLayout::default(),
@@ -150,6 +127,10 @@ pub(crate) struct MpvConfigDraft {
     _edit: Option<Subscription>,
     // Keep the editor (including its latest text) alive even after navigation.
     pending: Option<Entity<TextareaState>>,
+    /// The file's text the edits started from; a save replaces nothing else.
+    base: String,
+    /// What the file held when a save was refused for having changed.
+    changed: Option<String>,
     error: Option<SharedString>,
     // Replacing the previous task restarts the debounce.
     _write: Option<Task<()>>,
@@ -176,6 +157,7 @@ impl MpvConfigDraft {
                 mpv::user_config_path().display()
             ))
         })?;
+        self.base = text.clone();
         // gpui can keep a focused editor alive after its page closed: refresh it
         if let Some(editor) = self.editor.as_ref().and_then(WeakEntity::upgrade) {
             editor.update(cx, |editor, cx| editor.set_value(text, window, cx));
@@ -210,25 +192,52 @@ impl MpvConfigDraft {
         };
         // Read, save and acknowledge in one foreground update. A timer never owns
         // a snapshot that could overwrite or acknowledge newer text.
-        match mpv::save_user_config(&editor.read(cx).value()) {
-            Ok(()) => self.clear_pending(cx),
+        let text = editor.read(cx).value().to_string();
+        match mpv::save_user_config(&text, &self.base) {
+            Ok(()) => {
+                self.base = if text.trim().is_empty() {
+                    String::new()
+                } else {
+                    text
+                };
+                self.clear_pending(cx);
+            }
             Err(err) => {
-                crate::log::write(&format!("saving mpv.conf failed: {err}"));
-                self.error = Some(
-                    format!(
-                        "Couldn't save mpv.conf ({}). Your edits are still available in Settings.",
-                        err.kind()
-                    )
-                    .into(),
-                );
+                // the file's text stays out of the log: it can hold credentials
+                let message = match err {
+                    mpv::SaveError::Changed(current) => {
+                        crate::log::write("saving mpv.conf refused: changed outside tbis");
+                        self.changed = Some(current);
+                        "mpv.conf was changed outside tbis, so your edits weren't saved. Retry \
+                         replaces the file with them; to keep the file, quit without saving."
+                            .into()
+                    }
+                    mpv::SaveError::Io(err) => {
+                        crate::log::write(&format!("saving mpv.conf failed: {err}"));
+                        format!(
+                            "Couldn't save mpv.conf ({}). Your edits are still available in Settings.",
+                            err.kind()
+                        )
+                    }
+                };
+                self.error = Some(message.into());
                 cx.notify();
             }
         }
         self.pending.is_none()
     }
 
+    /// Saves again, at the user's request: after a refusal for an outside change, over it.
+    pub(crate) fn retry(&mut self, cx: &mut Context<Self>) {
+        if let Some(current) = self.changed.take() {
+            self.base = current;
+        }
+        self.flush(cx);
+    }
+
     pub(crate) fn clear_pending(&mut self, cx: &mut Context<Self>) {
         self.pending = None;
+        self.changed = None;
         self.error = None;
         cx.notify();
     }
@@ -258,7 +267,16 @@ impl SettingsView {
         let mpv_conf = draft.update(cx, |draft, cx| draft.editor(window, cx));
         // the app applies what changed; this page only edits
         let _observe = cx.observe(&settings, |_, settings, cx| {
-            cx.emit(SettingsChanged(settings.read(cx).clone()));
+            let mut new = settings.read(cx).clone();
+            let shown = theme::shown(&new.theme, new.custom_theme.as_deref());
+            if shown != new.theme {
+                // e.g. Custom whose JSON no longer parses: name the theme showing
+                crate::log::write(&format!("theme {:?} shown as {shown:?}", new.theme));
+                new.theme = shown.into();
+                settings.update(cx, |settings, _| settings.theme = shown.into());
+            }
+            cx.notify();
+            cx.emit(SettingsChanged(new));
         });
         Self {
             settings,
@@ -299,7 +317,10 @@ impl SettingsView {
 
     fn reset(&mut self, cx: &mut Context<Self>) {
         self.settings.update(cx, |settings, cx| {
-            *settings = Settings::default();
+            *settings = Settings {
+                custom_theme: settings.custom_theme.take(),
+                ..Settings::default()
+            };
             cx.notify();
         });
     }
@@ -335,12 +356,13 @@ impl SettingsView {
         let view = cx.entity().downgrade();
         let reset = SettingItem::new(
             "Reset all settings",
-            SettingField::action(label, move |cx| {
+            SettingField::action(label, move |_, cx| {
                 view.update(cx, |this, cx| this.reset_clicked(cx)).ok();
             }),
         )
         .description(
-            "Restores everything on these pages. Your sign-in, window size and mpv.conf are kept.",
+            "Restores everything on these pages. Your sign-in, window size, mpv.conf and \
+             custom theme are kept.",
         );
         SettingPage::new("General").group(SettingGroup::new().items([reset]))
     }
@@ -380,18 +402,31 @@ impl SettingsView {
             "Theme",
             SettingField::dropdown(
                 theme::NAMES
-                    .iter()
-                    .map(|n| (SharedString::from(*n), SharedString::from(*n)))
+                    .into_iter()
+                    .chain([theme::CUSTOM])
+                    .map(|n| (SharedString::from(n), SharedString::from(n)))
                     .collect(),
                 move |cx| read.read(cx).theme.clone().into(),
                 move |value, cx| {
-                    write.update(cx, |theme, cx| {
-                        theme.theme = value.to_string();
+                    write.update(cx, |settings, cx| {
+                        // first pick of Custom starts from the theme in use
+                        if value == theme::CUSTOM && settings.custom_theme.is_none() {
+                            settings.custom_theme = Some(theme::export(&settings.theme, None));
+                        }
+                        settings.theme = value.to_string();
                         cx.notify();
                     })
                 },
             ),
         );
+        let settings = self.settings.clone();
+        let custom = SettingItem::new(
+            "Custom theme",
+            SettingField::action("Edit…", move |window, cx| {
+                ThemeEditor::open(settings.clone(), window, cx)
+            }),
+        )
+        .description("Paste or import a theme, or copy it as JSON to share it.");
         let (read, write) = (self.settings.clone(), self.settings.clone());
         let spoilers = SettingItem::new(
             "Hide episode spoilers",
@@ -462,8 +497,9 @@ impl SettingsView {
             ),
         )
         .description("Separate adds a tab for each Library on Movies and Series.");
-        SettingPage::new("Appearance")
-            .group(SettingGroup::new().items([theme, layout, grouping, backdrops, spoilers]))
+        SettingPage::new("Appearance").group(
+            SettingGroup::new().items([theme, custom, layout, grouping, backdrops, spoilers]),
+        )
     }
 
     fn video_group(&self) -> SettingGroup {
@@ -675,7 +711,7 @@ impl SettingsView {
             .iter()
             .map(|(value, label)| (SharedString::from(*value), SharedString::from(*label)))
             .chain(
-                LANGUAGES.iter().map(|(code, label, _)| {
+                language::OFFERED.iter().map(|(code, label, _)| {
                     (SharedString::from(*code), SharedString::from(*label))
                 }),
             )
@@ -770,7 +806,7 @@ impl Render for SettingsView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Settings, same_language};
+    use super::Settings;
     use crate::config::Config;
     use crate::theme;
     use serde_json::{Value, json};
@@ -934,14 +970,5 @@ mod tests {
         assert_eq!(Settings::from_config(&config).theme, theme::NAMES[0]);
         config.theme = Some("unknown theme".into());
         assert_eq!(Settings::from_config(&config).theme, theme::NAMES[0]);
-    }
-
-    #[test]
-    fn language_codes_match_across_forms() {
-        assert!(same_language("eng", "en"));
-        assert!(same_language("FRA", "fre"));
-        assert!(same_language("ger", "de"));
-        assert!(!same_language("eng", "jpn"));
-        assert!(same_language("xyz", "XYZ"), "unknown codes compare as-is");
     }
 }

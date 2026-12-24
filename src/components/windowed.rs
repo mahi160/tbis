@@ -83,14 +83,6 @@ fn visible(from: Pixels, to: Pixels, stride: Pixels, count: usize) -> Range<usiz
     first.min(count)..end.min(count)
 }
 
-impl IntoElement for WindowedRows {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for WindowedRows {
     /// One row's height.
     type RequestLayoutState = Pixels;
