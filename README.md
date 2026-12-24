@@ -158,16 +158,13 @@ cargo build --release --locked
 cargo test --release --locked
 ```
 
-The Linux CI job uses the same Ubuntu version, native dependencies, and Rust toolchain. The setup installs the native compiler, CMake for AWS-LC, Fontconfig and XCB/XKB for GPUI, and libmpv for playback. Ubuntu's `libmpv-dev` also pulls in the Wayland and EGL development packages. The current Cargo build does not use `vendor/libtailscale`, so submodule initialization and Go are not required.
+The Linux CI job uses the same Ubuntu version, native dependencies, and Rust toolchain. The setup installs the native compiler, CMake for AWS-LC, Fontconfig and XCB/XKB for GPUI, and libmpv for playback. Ubuntu's `libmpv-dev` also pulls in the Wayland and EGL development packages.
 
 This is a build and test check, not verification of playback on a Linux desktop. See the [Flatpak instructions](docs/linux-flatpak-candidate.md) for native Wayland testing.
 
 ### Platform development notes
 
-The two ADRs numbered 0007 describe different work; refer to them by title:
-
 - [Render Windows video beneath gpui with D3D11 and DirectComposition](docs/adr/0007-windows-video-surface.md) is proposed pending native hardware evidence. Use [Windows builds and releases](docs/windows-build.md) for current native build requirements.
-- [Reach a Jellyfin server over a tailnet by embedding libtailscale](docs/adr/0007-embed-libtailscale-for-tailnet-access.md) is withdrawn; the earlier [tailscale-rs experiment](docs/adr/0005-embed-tailscale-rs-for-tailnet-access.md) is superseded. Neither embedded Tailscale experiment is active. The retained `vendor/libtailscale` submodule is not used by the current Cargo build on any platform; its historical Go and submodule setup is not a native build prerequisite.
 
 ## Releases
 

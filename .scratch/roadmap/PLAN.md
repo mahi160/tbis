@@ -147,7 +147,7 @@ House rules that apply to every ticket:
 
 ## Already decided
 
-- Embedded Tailscale is removed on every platform and will be planned again separately. A server on a tailnet works today when the Tailscale app is running: type its tailnet address as the server address.
+- Embedded Tailscale is removed on every platform and will be planned again for v2. A server on a tailnet works today when the Tailscale app is running: type its tailnet address as the server address.
 - The access token stays in `config.json` (mode 0600 on Unix).
 - Older Windows releases included a large GPL source archive. Current Windows packaging uses prebuilt libmpv and includes `components/sources.txt`; the application download is `tbis-<version>-windows-x86_64.zip`.
 
