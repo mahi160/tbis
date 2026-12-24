@@ -430,12 +430,8 @@ fn merge(mut shown: Vec<Item>, server: Vec<Item>) -> Vec<Item> {
 impl Render for SearchView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let grid = poster_columns(window);
-        for ix in 0..self.browse.len() {
-            let columns = if KINDS[ix] == Kind::Episode {
-                1
-            } else {
-                grid.0
-            };
+        for (ix, kind) in KINDS.into_iter().enumerate() {
+            let columns = if kind == Kind::Episode { 1 } else { grid.0 };
             self.browse[ix].columns = columns;
             if self.browse[ix].cursor.take_reveal(window)
                 && let Some(at) = self.cursor_index(ix)
