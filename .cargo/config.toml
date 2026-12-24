@@ -1,6 +1,7 @@
-# The app targets macOS 13+. Keep in step with LSMinimumSystemVersion in scripts/bundle.sh.
+# The app targets macOS 15+: releases bundle Homebrew libraries built for 15.
+# Keep in step with LSMinimumSystemVersion in scripts/bundle.sh.
 [env]
-MACOSX_DEPLOYMENT_TARGET = "13.0"
+MACOSX_DEPLOYMENT_TARGET = "15.0"
 
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
