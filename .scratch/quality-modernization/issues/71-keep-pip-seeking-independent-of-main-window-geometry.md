@@ -5,7 +5,7 @@
 **Phase:** 6 — Keyboard, pointer and player interaction  
 **Model:** M — Sonnet or equivalent  
 **Type:** Implementation  
-**Status:** ready-for-agent
+**Status:** done
 
 **Blocked by:** [59: Verify progressive browsing and recovery](59-verify-progressive-browsing-and-recovery.md)
 
@@ -21,3 +21,9 @@ Confirm simultaneous mounting and slider bounds. Mount only the active timeline 
 ## Handoff
 
 Read the [working agreement](../PLAN.md#working-agreement) and only the relevant callers. Make this slice only. Hand off the changed behavior and any uncertainty to [73: Verify keyboard and pointer journeys](73-verify-keyboard-and-pointer-journeys.md). Do not run a build, test suite, lint or screenshot pass for this ticket.
+
+## Implementation
+
+The main window drops its timeline while in PiP, so one slider is mounted; a drag under way is cancelled on either transition.
+
+Not yet tried in the running app; see the Phase 6 gate (ticket 73).

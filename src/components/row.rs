@@ -3,17 +3,16 @@
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
-use super::layout::{header_row, scroll_row};
+use super::layout::header_row;
 use crate::design::{gap, page};
 
 /// A titled row of cards that scrolls sideways, with previous and next page buttons.
-/// `notice`, e.g. why a reload failed, sits under the heading.
+/// `notice`, e.g. why a reload failed, sits under the heading; `cards` is the scrolling
+/// strip itself.
 pub fn paged_row(
-    id: impl Into<ElementId>,
     heading: impl IntoElement,
     notice: Option<AnyElement>,
-    scroll: &ScrollHandle,
-    cards: Vec<AnyElement>,
+    cards: impl IntoElement,
     previous: AnyElement,
     next: AnyElement,
 ) -> Div {
@@ -27,7 +26,7 @@ pub fn paged_row(
             .px(page()),
         )
         .children(notice.map(|notice| div().px(page()).child(notice)))
-        .child(scroll_row(id, scroll, cards))
+        .child(cards)
 }
 
 /// A row with no cards to show, only why.

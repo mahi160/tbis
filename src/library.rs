@@ -5,8 +5,9 @@ use gpui_kit::component::v_flex;
 use gpui_kit::*;
 
 use crate::components::OnClick;
+use crate::components::browse::{self, Cursor, Key, step};
 use crate::components::button::menu_button;
-use crate::components::card::poster_card;
+use crate::components::card::{CardSlot, poster_card};
 use crate::components::image_cache::lru_images;
 use crate::components::layout::{counted_title, grid_row, grow, header_row, poster_columns};
 use crate::components::menu::choice_menu;
@@ -46,6 +47,8 @@ pub struct LibraryView {
     loading: bool,
     error: Option<SharedString>,
     scroll: UniformListScrollHandle,
+    /// The keyboard's place in the grid.
+    cursor: Cursor,
     columns: usize,
     card_width: Pixels,
     /// When the items last loaded; `None` means stale.
@@ -57,7 +60,7 @@ impl EventEmitter<SortChanged> for LibraryView {}
 impl EventEmitter<Nav> for LibraryView {}
 
 impl LibraryView {
-    pub fn new(kind: Kind, api: Api, sort: Sort, grouping: LibraryGrouping) -> Self {
+    pub fn new(kind: Kind, api: Api, sort: Sort, grouping: LibraryGrouping, cx: &App) -> Self {
         Self {
             kind,
             api,
@@ -72,6 +75,7 @@ impl LibraryView {
             loading: false,
             error: None,
             scroll: UniformListScrollHandle::new(),
+            cursor: Cursor::new(cx),
             columns: 1,
             card_width: size::poster_min_w(),
             loaded_at: None,
@@ -198,14 +202,40 @@ impl LibraryView {
         self.refresh(cx);
     }
 
-    fn render_rows(&self, rows: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn cursor_index(&self) -> Option<usize> {
+        self.cursor.index(self.items.iter().map(|i| i.id.as_str()))
+    }
+
+    fn key(&mut self, key: Key, cx: &mut Context<Self>) {
+        let Some(ix) = self.cursor_index() else {
+            return;
+        };
+        match key {
+            Key::Move(to) => {
+                if let Some(next) = step(ix, self.items.len(), self.columns, to) {
+                    self.cursor.set(&self.items[next].id, next);
+                    cx.notify();
+                }
+            }
+            Key::Open => cx.emit(Nav::Open(self.items[ix].clone())),
+            Key::Play => cx.emit(Nav::Play(self.items[ix].clone())),
+        }
+    }
+
+    fn render_rows(
+        &self,
+        rows: Range<usize>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let focused = self.cursor_index().filter(|_| self.cursor.shown(window));
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let start = row * self.columns;
             let end = (start + self.columns).min(self.items.len());
             let mut cards = Vec::with_capacity(end - start);
-            for item in &self.items[start..end] {
-                cards.push(self.render_card(item, cx));
+            for ix in start..end {
+                cards.push(self.render_card(ix, focused == Some(ix), window, cx));
             }
             out.push(grid_row(cards).into_any_element());
         }
@@ -220,16 +250,30 @@ impl LibraryView {
         }
     }
 
-    fn render_card(&self, item: &Item, cx: &mut Context<Self>) -> AnyElement {
+    fn render_card(
+        &self,
+        ix: usize,
+        focused: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let item = &self.items[ix];
+        // a click moves the keyboard here too, so it is here again after Back
         let item_ = item.clone();
-        let open: OnClick = Box::new(
-            cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(Nav::Open(item_.clone()))),
-        );
+        let open: OnClick = Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            this.cursor.set(&item_.id, ix);
+            cx.emit(Nav::Open(item_.clone()))
+        }));
         let item_ = item.clone();
-        let play: OnClick = Box::new(
-            cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(Nav::Play(item_.clone()))),
-        );
-        poster_card(&self.api, item, self.card_width, play, open, cx)
+        let play: OnClick = Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            this.cursor.set(&item_.id, ix);
+            cx.emit(Nav::Play(item_.clone()))
+        }));
+        let slot = CardSlot {
+            width: self.card_width,
+            focused,
+        };
+        poster_card(&self.api, item, slot, play, open, window, cx)
     }
 
     /// All, then one tab per Library; none unless there are two or more to pick from.
@@ -300,7 +344,17 @@ fn after_lookup(
 
 impl Render for LibraryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        (self.columns, self.card_width) = poster_columns(window);
+        let (columns, card_width) = poster_columns(window);
+        if columns != self.columns {
+            self.cursor.reveal_next();
+        }
+        (self.columns, self.card_width) = (columns, card_width);
+        if self.cursor.take_reveal(window)
+            && let Some(ix) = self.cursor_index()
+        {
+            self.scroll
+                .scroll_to_item(ix / self.columns, ScrollStrategy::Nearest);
+        }
 
         let count = (!self.items.is_empty()).then_some(self.items.len());
         let header = header_row(
@@ -336,13 +390,22 @@ impl Render for LibraryView {
             .flex_1()
             .min_h_0()
             .child(
-                uniform_list(
-                    "library-grid",
-                    rows,
-                    cx.processor(|this, range, _, cx| this.render_rows(range, cx)),
-                )
+                browse::group("library-browse", &self.cursor, {
+                    let this = cx.entity().downgrade();
+                    move |key, _, cx| {
+                        this.update(cx, |this, cx| this.key(key, cx)).ok();
+                    }
+                })
                 .size_full()
-                .track_scroll(&self.scroll),
+                .child(
+                    uniform_list(
+                        "library-grid",
+                        rows,
+                        cx.processor(|this, range, window, cx| this.render_rows(range, window, cx)),
+                    )
+                    .size_full()
+                    .track_scroll(&self.scroll),
+                ),
             )
             .into_any_element()
         };

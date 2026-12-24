@@ -69,7 +69,8 @@ actions!(
         TogglePlaybackInfo,
         Screenshot,
         CycleShaders,
-        TogglePip
+        TogglePip,
+        RevealControls
     ]
 );
 
@@ -114,6 +115,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("i", TogglePlaybackInfo, Some(CONTEXT)),
         KeyBinding::new("shift-s", Screenshot, Some(CONTEXT)),
         KeyBinding::new("u", CycleShaders, Some(CONTEXT)),
+        // ahead of the app's Tab: hidden controls have to come up to be tabbed into
+        KeyBinding::new("tab", RevealControls, Some(CONTEXT)),
+        KeyBinding::new("shift-tab", RevealControls, Some(CONTEXT)),
     ]);
     if SUPPORTS_PIP {
         cx.bind_keys([KeyBinding::new("p", TogglePip, Some(CONTEXT))]);

@@ -15,7 +15,7 @@ use gpui_kit::*;
 
 use super::button::{outline_button, select_button};
 use super::input::{code_area, search_box};
-use super::list::{ItemSize, item};
+use super::list::{ItemSize, item, tab_stop};
 use super::menu::choice_menu;
 use super::typography::{caption, subheading};
 use crate::design::{color, gap, page, radius, sp, text};
@@ -286,7 +286,7 @@ fn nav_item(
     on_click: impl Fn(&mut App) + 'static,
     cx: &App,
 ) -> AnyElement {
-    item(id, ItemSize::Sm, cx)
+    tab_stop(item(id, ItemSize::Sm, cx), cx)
         .when(indent, |row| row.pl(gap::group() + gap::item()))
         .when(active, |row| {
             row.bg(color::active(cx)).font_weight(FontWeight::MEDIUM)

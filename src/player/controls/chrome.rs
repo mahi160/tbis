@@ -250,7 +250,9 @@ impl PlayerView {
             .on_click(cx.listener(|this, _, window, cx| this.fullscreen_toggle(window, cx))),
         );
 
-        bottom_bar(v_flex().w_full().child(timeline).child(controls)).into_any_element()
+        // in PiP its window has the timeline; two would fight over the slider's bounds
+        let timeline = self.pip.is_none().then_some(timeline);
+        bottom_bar(v_flex().w_full().children(timeline).child(controls)).into_any_element()
     }
 
     /// Scrub-preview thumbnail for `seconds`, cropped from the server's sprite sheet.

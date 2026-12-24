@@ -26,7 +26,7 @@ impl AppView {
         // a suspended search keeps its text, but shows no field
         let search = if main.search_open || matches!(visible, Visible::Search) {
             search_input(&main.search_input, cx)
-                .on_action(cx.listener(Self::tab_into_recent))
+                .on_action(cx.listener(Self::tab_from_search))
                 .into_any_element()
         } else {
             surface_icon_button("search", IconName::Search, "Search", cx)

@@ -5,7 +5,7 @@
 **Phase:** 6 — Keyboard, pointer and player interaction  
 **Model:** S — Luna / Haiku  
 **Type:** Implementation  
-**Status:** ready-for-agent
+**Status:** done
 
 **Blocked by:** [61: Make a poster usable without hover](61-make-a-poster-usable-without-hover.md)
 
@@ -21,3 +21,9 @@ Preserve the wide card’s artwork-to-play and caption-to-open semantics. Use vi
 ## Handoff
 
 Read the [working agreement](../PLAN.md#working-agreement) and only the relevant callers. Make this slice only. Hand off the changed behavior and any uncertainty to [73: Verify keyboard and pointer journeys](73-verify-keyboard-and-pointer-journeys.md). Do not run a build, test suite, lint or screenshot pass for this ticket.
+
+## Implementation
+
+Same contract on wide cards: Enter opens details, Space resumes or plays.
+
+Not yet tried in the running app; see the Phase 6 gate (ticket 73).

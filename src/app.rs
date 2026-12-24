@@ -65,6 +65,8 @@ struct Main {
     /// (e.g. Episode back to its Series).
     details: Vec<Detail>,
     player: Option<(Entity<PlayerView>, Subscription)>,
+    /// What had the keyboard when the Player opened; it gets it back.
+    player_return: Option<FocusHandle>,
     _subscriptions: [Subscription; 9],
     /// Waits for `Api`'s 401 signal; dropped with Main so a stale one can't fire later.
     _expired: Task<()>,
@@ -75,6 +77,8 @@ struct Detail {
     view: AnyView,
     placement: Placement,
     refresh: Box<dyn Fn(&mut App)>,
+    /// What had the keyboard when this page opened; Back gives it back.
+    return_focus: Option<FocusHandle>,
     // kept alive so Nav (and e.g. Settings changes) from the detail view keep arriving
     _subscriptions: Vec<Subscription>,
 }
@@ -347,8 +351,16 @@ impl AppView {
         // A control that had focus can stop being drawn (a menu hands focus back to the
         // closed search; Retry goes away with its error), leaving app shortcuts dead.
         cx.on_focus_lost(window, |this, window, cx| {
-            if matches!(&this.screen, Screen::Main(main) if main.player.is_none()) {
-                this.focus.focus(window, cx);
+            let Screen::Main(main) = &this.screen else {
+                return;
+            };
+            match &main.player {
+                // e.g. the Up Next card left with its focused button
+                Some((player, _)) => {
+                    let player = player.clone();
+                    player.update(cx, |player, cx| player.refocus(window, cx));
+                }
+                None => this.focus.focus(window, cx),
             }
         })
         .detach();
@@ -417,10 +429,11 @@ impl AppView {
             home
         });
         let grouping = config.library_grouping;
-        let movies =
-            cx.new(|_| LibraryView::new(Kind::Movie, api.clone(), config.movies_sort, grouping));
-        let series =
-            cx.new(|_| LibraryView::new(Kind::Series, api.clone(), config.series_sort, grouping));
+        let movies = cx
+            .new(|cx| LibraryView::new(Kind::Movie, api.clone(), config.movies_sort, grouping, cx));
+        let series = cx.new(|cx| {
+            LibraryView::new(Kind::Series, api.clone(), config.series_sort, grouping, cx)
+        });
         let local = [movies.clone(), series.clone()];
         let recent = config.recent_searches.clone();
         let search = cx.new(|cx| SearchView::new(api.clone(), local, recent, cx));
@@ -473,6 +486,7 @@ impl AppView {
             search_layer: SearchLayer::default(),
             details: Vec::new(),
             player: None,
+            player_return: None,
             _subscriptions,
             _expired,
         };
@@ -544,8 +558,11 @@ impl AppView {
                 let Screen::Main(main) = &mut self.screen else {
                     return;
                 };
-                main.details.pop();
+                let closed = main.details.pop();
                 main.refresh_visible(cx);
+                if let Some(focus) = closed.and_then(|page| page.return_focus) {
+                    focus.focus(window, cx);
+                }
                 cx.notify();
             }
         }
@@ -602,6 +619,7 @@ impl AppView {
             view: view.into(),
             placement,
             refresh: Box::new(refresh),
+            return_focus: window.focused(cx),
             _subscriptions: vec![_nav],
         });
         cx.notify();
@@ -706,6 +724,8 @@ impl AppView {
             return;
         };
         let (api, reports) = (main.api.clone(), main.reports.clone());
+        // before the Player takes it
+        main.player_return = window.focused(cx);
         let config = &self.config;
         let player = cx.new(|cx| PlayerView::new(api, reports, item, config, window, cx));
         let subscription =
@@ -729,6 +749,9 @@ impl AppView {
         set_video_background(false, window, cx);
         main.refresh_visible(cx);
         self.focus.focus(window, cx);
+        if let Some(focus) = main.player_return.take() {
+            focus.focus(window, cx);
+        }
         cx.notify();
     }
 
