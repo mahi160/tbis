@@ -41,14 +41,25 @@ fn claim_at(dir: &Path, wait: Duration) -> io::Result<Option<File>> {
 }
 
 pub fn app_support_dir() -> PathBuf {
-    let name = if crate::update::installed().is_some() {
+    dirs::data_dir()
+        .expect("no per-user data directory")
+        .join(folder_name())
+}
+
+/// Where fetched artwork is kept; the OS may empty it.
+pub fn artwork_dir() -> PathBuf {
+    dirs::cache_dir()
+        .expect("no per-user cache directory")
+        .join(folder_name())
+        .join("artwork")
+}
+
+fn folder_name() -> &'static str {
+    if crate::update::installed().is_some() {
         "tbis"
     } else {
         "tbis-dev"
-    };
-    dirs::data_dir()
-        .expect("no per-user data directory")
-        .join(name)
+    }
 }
 
 #[cfg(test)]

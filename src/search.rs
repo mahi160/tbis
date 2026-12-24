@@ -9,7 +9,6 @@ use gpui_kit::*;
 use crate::components::browse::{self, Cursor, Key, Move, reveal_nested, step};
 use crate::components::button::{VegaSize as _, ghost_button};
 use crate::components::episode::{episode_result, recent_query};
-use crate::components::image_cache::{LruImages, cached_images};
 use crate::components::layout::{card_grid, centered, header_row, poster_columns, scroll_page};
 use crate::components::section::section;
 use crate::components::status::{Status, empty_panel, error_banner, inline_status};
@@ -25,8 +24,6 @@ const MIN_CHARS: usize = 2;
 const DEBOUNCE: Duration = Duration::from_millis(250);
 const PER_KIND: usize = 24;
 const RECENT_MAX: usize = 10;
-// three sections of up to 24 cards, with room to scroll back
-const IMAGES_KEPT: usize = 120;
 
 pub enum SearchEvent {
     /// A recent search was picked; the app puts it in the search field.
@@ -110,7 +107,6 @@ pub struct SearchView {
     scroll: ScrollHandle,
     /// Contains the recent list's controls; the app keeps Search open while focus is in it.
     recent_focus: FocusHandle,
-    images: Entity<LruImages>,
     freshness: Freshness,
     /// Pushed while requests were out; their answers may predate it.
     pending_user_data: Vec<UserDataChange>,
@@ -140,7 +136,6 @@ impl SearchView {
             }),
             scroll: ScrollHandle::new(),
             recent_focus: cx.focus_handle(),
-            images: cx.new(|cx| LruImages::new(IMAGES_KEPT, cx)),
             freshness: Freshness::default(),
             pending_user_data: Vec::new(),
             _search: Task::ready(()),
@@ -556,25 +551,21 @@ impl Render for SearchView {
             sections.push(self.episode_section(note.take(), 2, window, cx));
         }
 
-        // the view owns the cache, so reopening Search shows images at once
-        cached_images(
-            &self.images,
-            scroll_page("search")
-                .track_scroll(&self.scroll)
-                .gap(gap::group())
-                .children(inline_status(status, cx))
-                .when(no_results, |this| {
-                    this.child(
-                        centered(empty_panel(
-                            format!("No matches for \u{201c}{}\u{201d}", self.query.trim()).into(),
-                            cx,
-                        ))
-                        .flex_1(),
-                    )
-                })
-                .children(sections),
-        )
-        .size_full()
+        scroll_page("search")
+            .track_scroll(&self.scroll)
+            .gap(gap::group())
+            .children(inline_status(status, cx))
+            .when(no_results, |this| {
+                this.child(
+                    centered(empty_panel(
+                        format!("No matches for \u{201c}{}\u{201d}", self.query.trim()).into(),
+                        cx,
+                    ))
+                    .flex_1(),
+                )
+            })
+            .children(sections)
+            .size_full()
     }
 }
 

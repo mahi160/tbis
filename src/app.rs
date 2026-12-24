@@ -7,8 +7,10 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Root, WindowExt as _};
 use gpui_kit::*;
 
+use crate::artwork;
 use crate::backdrops::Backdrops;
 use crate::components::dialog::unsaved_mpv_dialog;
+use crate::components::image_cache::{LruImages, cached_images};
 use crate::components::layout::{grow, screen};
 use crate::components::status::error_banner;
 use crate::config::{self, Config, WindowState};
@@ -26,6 +28,7 @@ use crate::series::SeriesView;
 use crate::settings::{MpvConfigDraft, Settings, SettingsChanged, SettingsView};
 use crate::shortcuts::{self, ShowShortcuts};
 use crate::stats::StatsPage;
+use crate::support_dir;
 use crate::theme;
 use details::{DetailPage, Details, Placement};
 mod details;
@@ -292,8 +295,12 @@ enum Screen {
     Main(Main),
 }
 
+/// Decoded images kept for every page together: about 185 posters.
+const DECODED_BYTES: usize = 128 << 20;
+
 pub struct AppView {
     config: Config,
+    images: Entity<LruImages>,
     /// Show one notification per streak of failed preference saves.
     preference_save_failed: bool,
     /// Every configuration write goes through it, in order.
@@ -445,6 +452,7 @@ impl AppView {
         });
         let mut this = Self {
             config,
+            images: cx.new(|cx| LruImages::new(DECODED_BYTES, cx)),
             preference_save_failed: false,
             writer,
             _save_results,
@@ -952,6 +960,9 @@ impl AppView {
     fn log_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.invalidate_navigation();
         let persistence = self.writer.forget_session(&mut self.config);
+        self.images
+            .update(cx, |images, cx| images.clear(Some(window), cx));
+        artwork::clear(&support_dir::artwork_dir());
         self.screen = Self::login_screen(&self.config, window, cx);
         if let Err(message) = persistence {
             window.push_notification(Notification::error(message), cx);
@@ -1012,6 +1023,13 @@ fn tabular_figures() -> FontFeatures {
 
 impl Render for AppView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let screen = self.render_screen(cx);
+        cached_images(&self.images, screen).size_full()
+    }
+}
+
+impl AppView {
+    fn render_screen(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let (content, backdrop) = match &self.screen {
             Screen::Login { view, .. } => (view.clone().into_any_element(), None),
             Screen::Main(main) => {

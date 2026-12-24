@@ -4,6 +4,7 @@
 )]
 
 mod app;
+mod artwork;
 mod assets;
 mod backdrops;
 mod body;
@@ -152,8 +153,15 @@ fn main() {
     #[cfg(unix)]
     raise_open_file_limit();
 
+    let artwork = support_dir::artwork_dir();
+    let stored = artwork.clone();
+    std::thread::spawn(move || artwork::trim(&stored, artwork::MAX_STORED));
+
     gpui_kit::application()
-        .with_http_client(Arc::new(http_client()))
+        .with_http_client(Arc::new(artwork::ArtworkCache::new(
+            Arc::new(http_client()),
+            artwork,
+        )))
         .with_assets(assets::Assets)
         .run(|cx| {
             gpui_kit::init(cx);
