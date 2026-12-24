@@ -13,9 +13,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # prepare and publish only need git, sed and OpenSSL; Linux keeps the wait for a
+  # hosted Mac, which GitHub often drops, to the one job that builds for it
   prepare:
     if: ${{ github.ref == 'refs/heads/prod' && !startsWith(github.event.head_commit.message, 'chore(release):') }}
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -31,8 +33,8 @@ jobs:
           BOT: github-actions[bot]
         run: |
           sh scripts/release-notes.sh > notes.md
-          sed -i '' "s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
-          sed -i '' "/^name = \"tbis\"$/{n;s/^version = \".*\"/version = \"$VERSION\"/;}" Cargo.lock
+          sed -i "s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
+          sed -i "/^name = \"tbis\"$/{n;s/^version = \".*\"/version = \"$VERSION\"/;}" Cargo.lock
           git config user.name "$BOT"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git diff --quiet || git commit -am "chore(release): v$VERSION"
@@ -134,7 +136,7 @@ jobs:
 
   publish:
     needs: [prepare, macos, windows, linux]
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
@@ -157,7 +159,7 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
           TBIS_UPDATE_SIGNING_KEY: ${{ secrets.TBIS_UPDATE_SIGNING_KEY }}
         run: |
-          OPENSSL="$(brew --prefix openssl@3)/bin/openssl" sh scripts/sign-release.sh \
+          sh scripts/sign-release.sh \
             "tbis-$VERSION-macos-arm64.zip" "tbis-$VERSION-windows-x86_64.zip"
       - name: Push and release
         env:
@@ -196,7 +198,7 @@ jobs:
           export GIT_SSH_COMMAND="ssh -i $key $ssh_opts"
           git clone git@github.com:mahi160/homebrew-tbis.git "$RUNNER_TEMP/tap"
           cd "$RUNNER_TEMP/tap"
-          sed -i '' -e "s/^  version \".*\"/  version \"$VERSION\"/" \
+          sed -i -e "s/^  version \".*\"/  version \"$VERSION\"/" \
             -e "s/^  sha256 \".*\"/  sha256 \"$sha\"/" Casks/tbis.rb
           git config user.name "github-actions[bot]"
           git config user.email \
