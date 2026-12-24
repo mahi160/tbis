@@ -1079,7 +1079,26 @@ impl Render for AppView {
 
 #[cfg(test)]
 mod tests {
-    use super::{SeriesPlay, series_play};
+    use super::{AppView, SeriesPlay, series_play};
+    use gpui_kit::component::{Root, WindowExt as _};
+    use gpui_kit::{AppContext as _, TestAppContext};
+
+    #[gpui_kit::test]
+    fn a_config_that_will_not_load_opens_the_app_and_says_so(cx: &mut TestAppContext) {
+        let config = crate::config::unloadable();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(&config, cx);
+        });
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| AppView::new(config, window, cx));
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+
+        let shown = cx.update(|window, cx| window.notifications(cx).len());
+        assert_eq!(shown, 1);
+    }
 
     fn episode() -> &'static str {
         "episode"

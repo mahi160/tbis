@@ -255,8 +255,44 @@ fn interleave(movies: &[Item], series: &[Item]) -> Vec<Item> {
 
 #[cfg(test)]
 mod tests {
-    use super::interleave;
-    use crate::jellyfin::Item;
+    use std::sync::Arc;
+
+    use gpui_kit::{AppContext as _, Task, TestAppContext};
+
+    use super::{HomeView, interleave};
+    use crate::config::HomeLayout;
+    use crate::jellyfin::{Api, Item, Session};
+
+    #[gpui_kit::test]
+    fn a_reload_with_the_same_films_keeps_the_countdown(cx: &mut TestAppContext) {
+        let session = Session {
+            server: "http://127.0.0.1:1".into(),
+            user_id: "u".into(),
+            user_name: "test".into(),
+            token: "tok".into(),
+        };
+        let (expired, _) = futures::channel::mpsc::unbounded();
+        let http = Arc::new(reqwest_client::ReqwestClient::new());
+        let server = session.server.clone();
+        let api = Api::new(http, session, server, "device".into(), expired);
+        let home = cx.new(|cx| HomeView::new(api, HomeLayout::Modern, cx));
+
+        home.update(cx, |this, cx| {
+            this.movies.data = vec![item("m1", 0), item("m2", 0)];
+            this.choose_featured(cx);
+            // a wait is running
+            this.advance = Some(Task::ready(()));
+
+            this.choose_featured(cx);
+            assert!(this.advance.is_some());
+
+            this.movies.data = vec![item("m3", 0), item("m2", 0)];
+            this.choose_featured(cx);
+            assert!(this.advance.is_none());
+            // the slides' details are not what is under test
+            this._enrich = Task::ready(());
+        });
+    }
 
     fn item(id: &str, position: u64) -> Item {
         serde_json::from_value(serde_json::json!({
