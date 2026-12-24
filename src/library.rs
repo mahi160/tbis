@@ -1,4 +1,5 @@
 use std::ops::Range;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::v_flex;
@@ -41,7 +42,8 @@ pub struct LibraryView {
     picked: Option<Library>,
     /// The Library `items` came from; a failed load puts `picked` back to it.
     shown: Option<Library>,
-    items: Vec<Item>,
+    /// Shared with their cards, which would otherwise copy each one per frame.
+    items: Vec<Rc<Item>>,
     /// `items` names lowercased once per load, for Search's per-keystroke matching.
     names: Vec<String>,
     loading: bool,
@@ -85,7 +87,7 @@ impl LibraryView {
 
     /// Loaded items whose name contains `needle` (already lowercase); empty until the
     /// tab is first opened.
-    pub fn name_matches(&self, needle: &str) -> impl Iterator<Item = &Item> {
+    pub fn name_matches(&self, needle: &str) -> impl Iterator<Item = &Rc<Item>> {
         self.items
             .iter()
             .zip(&self.names)
@@ -169,7 +171,7 @@ impl LibraryView {
                         this.libraries = libraries;
                         this.picked = picked.clone();
                         this.shown = picked;
-                        this.items = items;
+                        this.items = items.into_iter().map(Rc::new).collect();
                         this.names = names;
                         this.requested = None;
                         if sort != this.sort {
@@ -217,8 +219,8 @@ impl LibraryView {
                     cx.notify();
                 }
             }
-            Key::Open => cx.emit(Nav::Open(self.items[ix].clone())),
-            Key::Play => cx.emit(Nav::Play(self.items[ix].clone())),
+            Key::Open => cx.emit(Nav::Open(Item::clone(&self.items[ix]))),
+            Key::Play => cx.emit(Nav::Play(Item::clone(&self.items[ix]))),
         }
     }
 
@@ -259,15 +261,15 @@ impl LibraryView {
     ) -> AnyElement {
         let item = &self.items[ix];
         // a click moves the keyboard here too, so it is here again after Back
-        let item_ = item.clone();
+        let item_ = Rc::clone(item);
         let open: OnClick = Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
             this.cursor.set(&item_.id, ix);
-            cx.emit(Nav::Open(item_.clone()))
+            cx.emit(Nav::Open(Item::clone(&item_)))
         }));
-        let item_ = item.clone();
+        let item_ = Rc::clone(item);
         let play: OnClick = Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
             this.cursor.set(&item_.id, ix);
-            cx.emit(Nav::Play(item_.clone()))
+            cx.emit(Nav::Play(Item::clone(&item_)))
         }));
         let slot = CardSlot {
             width: self.card_width,

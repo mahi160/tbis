@@ -162,7 +162,13 @@ pub fn group(
 
 /// The offset along one axis that shows `start..end` (content coordinates) in a view
 /// `length` long, `margin` clear of its edges; moves no further than needed.
-fn revealed(offset: Pixels, start: Pixels, end: Pixels, length: Pixels, margin: Pixels) -> Pixels {
+pub(super) fn revealed(
+    offset: Pixels,
+    start: Pixels,
+    end: Pixels,
+    length: Pixels,
+    margin: Pixels,
+) -> Pixels {
     let offset = if start < margin - offset {
         margin - start
     } else if end > length - margin - offset {

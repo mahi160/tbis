@@ -4,7 +4,10 @@ use std::io::{self, Write as _};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
 
+use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 use gpui_kit::{Bounds, Pixels, Size, WindowBounds, size};
 use serde::{Deserialize, Serialize};
 
@@ -63,7 +66,7 @@ pub struct TrackPrefs {
     pub global: LanguagePref,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Config {
     /// Survives Log out, so the server sees one device per install.
     pub device_id: String,
@@ -510,26 +513,112 @@ pub fn load_error(config: &Config) -> Option<&str> {
     config.load_error.as_deref()
 }
 
+/// How long login, logout and quit wait for the configuration to reach disk.
+const BARRIER: Duration = Duration::from_secs(5);
+
+/// How an ordinary save ended.
+pub type Saved = Result<(), io::ErrorKind>;
+
+struct Job {
+    config: Box<Config>,
+    what: &'static str,
+    /// Set by a barrier, whose caller is waiting for this very write.
+    done: Option<mpsc::Sender<io::Result<()>>>,
+}
+
+/// The one thread that writes the configuration. Snapshots reach disk in the order they
+/// were given, so an older one can't undo a newer one, and an ordinary one a newer one
+/// has already replaced is skipped. Dropping it lets the thread finish and exit.
+pub struct Writer {
+    jobs: mpsc::Sender<Job>,
+}
+
+impl Writer {
+    /// The writer of the user's configuration, and how each ordinary save ended.
+    pub fn new() -> (Self, UnboundedReceiver<Saved>) {
+        let path = path();
+        Self::writing(move |config| save_to(config, &path))
+    }
+
+    fn writing(
+        mut write: impl FnMut(&Config) -> io::Result<()> + Send + 'static,
+    ) -> (Self, UnboundedReceiver<Saved>) {
+        let (jobs, queue) = mpsc::channel::<Job>();
+        let (saved, results) = unbounded();
+        // should the thread not start, every save reports the closed channel
+        let thread = std::thread::Builder::new().name("config-writer".into());
+        let started = thread.spawn(move || {
+            while let Ok(mut job) = queue.recv() {
+                while job.done.is_none() {
+                    let Ok(newer) = queue.try_recv() else { break };
+                    job = newer;
+                }
+                let result = write(&job.config);
+                if let Err(err) = &result {
+                    // the kind only: an error can quote the configuration
+                    crate::log::write(&format!("failed to save {}: {}", job.what, err.kind()));
+                }
+                match job.done {
+                    Some(done) => drop(done.send(result)),
+                    None => drop(saved.unbounded_send(result.map_err(|err| err.kind()))),
+                }
+            }
+        });
+        if let Err(err) = started {
+            crate::log::write(&format!(
+                "failed to start the config writer: {}",
+                err.kind()
+            ));
+        }
+        (Self { jobs }, results)
+    }
+
+    /// Queues an ordinary change; the result arrives on the receiver.
+    pub fn save(&self, config: &Config, what: &'static str) {
+        let job = Job {
+            config: Box::new(config.clone()),
+            what,
+            done: None,
+        };
+        // only fails without a thread, which the next barrier reports
+        drop(self.jobs.send(job));
+    }
+
+    /// Writes `config` after everything queued and waits for it, up to `BARRIER`.
+    pub fn save_now(&self, config: &Config, what: &'static str) -> io::Result<()> {
+        self.save_within(config, what, BARRIER)
+    }
+
+    fn save_within(&self, config: &Config, what: &'static str, wait: Duration) -> io::Result<()> {
+        let (done, result) = mpsc::channel();
+        let job = Job {
+            config: Box::new(config.clone()),
+            what,
+            done: Some(done),
+        };
+        let stopped = || io::Error::other("the configuration writer stopped");
+        self.jobs.send(job).map_err(|_| stopped())?;
+        match result.recv_timeout(wait) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(io::ErrorKind::TimedOut.into()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(stopped()),
+        }
+    }
+
+    /// Drops the session and its recent searches in memory and on disk. `Err` is the
+    /// user-facing reason logout is not durably complete: the saved session may remain
+    /// on disk.
+    pub fn forget_session(&self, config: &mut Config) -> Result<(), String> {
+        config.session = None;
+        config.recent_searches.clear();
+        self.save_now(config, "logout").map_err(|err| {
+            format!("Logout is not durably complete: the saved session may remain on disk ({err}).")
+        })
+    }
+}
+
 /// Holds the access token in plaintext, so only the user may read it. On Windows the
 /// per-user %APPDATA% ACL already restricts it.
-pub fn save(config: &Config) -> io::Result<()> {
-    save_to(config, &path())
-}
-
-/// Drops the session and its recent searches in memory and on disk. `Err` is the
-/// user-facing reason logout is not durably complete: the saved session may remain on disk.
-pub fn forget_session(config: &mut Config) -> Result<(), String> {
-    forget_session_at(config, &path())
-}
-
-fn forget_session_at(config: &mut Config, path: &Path) -> Result<(), String> {
-    config.session = None;
-    config.recent_searches.clear();
-    save_to(config, path).map_err(|err| {
-        format!("Logout is not durably complete: the saved session may remain on disk ({err}).")
-    })
-}
-
 fn save_to(config: &Config, path: &Path) -> io::Result<()> {
     if config.load_failed {
         return Err(io::Error::other(
@@ -556,14 +645,66 @@ fn save_to(config: &Config, path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AudioStyle, Config, HomeLayout, LibraryGrouping, VideoQuality, WindowState, defaults,
-        forget_session_at, load_from, save_to,
+        AudioStyle, Config, HomeLayout, LibraryGrouping, VideoQuality, WindowState, Writer,
+        defaults, load_from, save_to,
     };
     use crate::jellyfin::Session;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     use gpui_kit::{Bounds, WindowBounds, point, px, size};
+
+    fn forget_session_at(config: &mut super::Config, path: &Path) -> Result<(), String> {
+        let path = path.to_path_buf();
+        Writer::writing(move |config| save_to(config, &path))
+            .0
+            .forget_session(config)
+    }
+
+    /// A writer whose disk waits for a release per write, and the volumes and sessions
+    /// it wrote.
+    fn gated_writer() -> (Writer, mpsc::Receiver<(f64, bool)>, mpsc::Sender<()>) {
+        let (wrote, written) = mpsc::channel();
+        let (release, gate) = mpsc::channel::<()>();
+        let (writer, _) = Writer::writing(move |config| {
+            wrote
+                .send((config.volume, config.session.is_some()))
+                .unwrap();
+            gate.recv().map_err(std::io::Error::other)
+        });
+        (writer, written, release)
+    }
+
+    #[test]
+    fn a_slow_disk_skips_replaced_saves_and_never_restores_a_session() {
+        let (writer, written, release) = gated_writer();
+        let mut config = signed_in();
+        config.volume = 1.;
+        writer.save(&config, "test");
+        // the first write is now stuck on the disk
+        assert_eq!(written.recv().unwrap(), (1., true));
+        for volume in [2., 3.] {
+            config.volume = volume;
+            writer.save(&config, "test");
+        }
+        for _ in 0..2 {
+            release.send(()).unwrap();
+        }
+        writer.forget_session(&mut config).unwrap();
+        // only the newest of what was waiting, then nothing older after the logout
+        assert_eq!(written.try_iter().collect::<Vec<_>>(), [(3., false)]);
+    }
+
+    #[test]
+    fn a_barrier_gives_up_on_a_stuck_disk() {
+        let (writer, _written, _release) = gated_writer();
+        let err = writer
+            .save_within(&signed_in(), "test", Duration::from_millis(20))
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
 
     fn temp_path() -> PathBuf {
         std::env::temp_dir().join(format!("tbis-config-test-{}", uuid::Uuid::new_v4()))

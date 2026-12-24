@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use std::time::Duration;
 
 use gpui_kit::component::v_flex;
@@ -52,7 +54,7 @@ enum Fetch {
 /// One section of results: local matches, then what the server adds.
 #[derive(Default)]
 struct Category {
-    items: Vec<Item>,
+    items: Vec<Rc<Item>>,
     fetch: Fetch,
     /// Kept with the category so a new query, which replaces it, cancels the retry.
     retry: Option<Task<()>>,
@@ -71,6 +73,7 @@ impl Category {
     fn accept(&mut self, response: anyhow::Result<Vec<Item>>) {
         match response {
             Ok(server) => {
+                let server = server.into_iter().map(Rc::new).collect();
                 self.items = merge(std::mem::take(&mut self.items), server);
                 self.fetch = Fetch::Done;
             }
@@ -226,9 +229,9 @@ impl SearchView {
                 }
                 cx.notify();
             }
-            Key::Open => cx.emit(Nav::Open(items[at].clone())),
+            Key::Open => cx.emit(Nav::Open(Item::clone(&items[at]))),
             // Episode results only open
-            Key::Play if KINDS[ix] != Kind::Episode => cx.emit(Nav::Play(items[at].clone())),
+            Key::Play if KINDS[ix] != Kind::Episode => cx.emit(Nav::Play(Item::clone(&items[at]))),
             Key::Play => {}
         }
     }
@@ -271,7 +274,7 @@ impl SearchView {
 
     /// Movie and Series name matches among already-loaded library items; Episodes are
     /// never loaded.
-    fn local_matches(&self, query: &str, cx: &App) -> [Vec<Item>; 2] {
+    fn local_matches(&self, query: &str, cx: &App) -> [Vec<Rc<Item>>; 2] {
         let needle = query.to_lowercase();
         self.local.each_ref().map(|library| {
             library
@@ -323,15 +326,15 @@ impl SearchView {
             .filter(|_| self.browse[ix].cursor.shown(window));
         let mut cards = Vec::with_capacity(items.len());
         for (at, item) in items.iter().enumerate() {
-            let item_ = item.clone();
+            let item_ = Rc::clone(item);
             let on_click: OnClick = Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.browse[ix].cursor.set(&item_.id, at);
-                cx.emit(Nav::Open(item_.clone()))
+                cx.emit(Nav::Open(Item::clone(&item_)))
             }));
-            let item_ = item.clone();
+            let item_ = Rc::clone(item);
             let on_play: OnClick = Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.browse[ix].cursor.set(&item_.id, at);
-                cx.emit(Nav::Play(item_.clone()))
+                cx.emit(Nav::Play(Item::clone(&item_)))
             }));
             let slot = card::CardSlot {
                 width: card_width,
@@ -362,10 +365,10 @@ impl SearchView {
         let mut rows = Vec::with_capacity(items.len());
         for (at, item) in items.iter().enumerate() {
             let open = {
-                let item = item.clone();
+                let item = Rc::clone(item);
                 cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.browse[ix].cursor.set(&item.id, at);
-                    cx.emit(Nav::Open(item.clone()))
+                    cx.emit(Nav::Open(Item::clone(&item)))
                 })
             };
             rows.push(episode_result(
@@ -417,7 +420,7 @@ impl SearchView {
 
 /// A server item replaces its match where it sits (no layout jump), so watched state and
 /// progress are fresh; unseen ones append once.
-fn merge(mut shown: Vec<Item>, server: Vec<Item>) -> Vec<Item> {
+fn merge(mut shown: Vec<Rc<Item>>, server: Vec<Rc<Item>>) -> Vec<Rc<Item>> {
     for item in server {
         match shown.iter_mut().find(|s| s.id == item.id) {
             Some(stale) => *stale = item,
@@ -503,11 +506,12 @@ impl Render for SearchView {
 #[cfg(test)]
 mod tests {
     use super::{Category, Fetch, Item, merge};
+    use std::rc::Rc;
 
-    fn item(id: &str) -> Item {
+    fn item(id: &str) -> Rc<Item> {
         let mut item = Item::default();
         item.id = id.into();
-        item
+        Rc::new(item)
     }
 
     #[test]
@@ -519,15 +523,16 @@ mod tests {
         assert_eq!(ids(&merged), ["b", "a", "c"]);
     }
 
-    fn ids(items: &[Item]) -> Vec<&str> {
+    fn ids(items: &[Rc<Item>]) -> Vec<&str> {
         items.iter().map(|i| i.id.as_str()).collect()
     }
 
-    fn watched(id: &str, position: i64) -> Item {
-        let mut item = item(id);
+    fn watched(id: &str, position: i64) -> Rc<Item> {
+        let mut item = Item::default();
+        item.id = id.into();
         item.user_data.played = true;
         item.user_data.playback_position_ticks = position;
-        item
+        Rc::new(item)
     }
 
     #[test]
@@ -564,7 +569,7 @@ mod tests {
         assert_eq!(ids(&category.items), ["local"]);
         assert!(matches!(&category.fetch, Fetch::Failed(e) if e.contains("offline")));
 
-        category.accept(Ok(vec![item("server")]));
+        category.accept(Ok(vec![Item::clone(&item("server"))]));
         assert_eq!(ids(&category.items), ["local", "server"]);
         assert!(matches!(category.fetch, Fetch::Done));
     }

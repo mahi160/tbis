@@ -512,14 +512,17 @@ impl HomeView {
         });
     }
 
-    fn play_on_click(item: &Item, cx: &mut Context<Self>) -> OnClick {
-        let item = item.clone();
-        Box::new(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(Nav::Play(item.clone()))))
-    }
-
-    fn open_on_click(item: &Item, cx: &mut Context<Self>) -> OnClick {
-        let item = item.clone();
-        Box::new(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(Nav::Open(item.clone()))))
+    /// Plays or opens a Hero film, looked up by id so a slide carries no copy of it.
+    fn featured_click(film: &Item, play: bool, cx: &mut Context<Self>) -> OnClick {
+        let id = SharedString::from(&film.id);
+        Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            if let Some(film) = this.featured.iter().find(|f| id == f.id.as_str()) {
+                cx.emit(match play {
+                    true => Nav::Play(film.clone()),
+                    false => Nav::Open(film.clone()),
+                });
+            }
+        }))
     }
 
     /// What row `id` shows, in order.
@@ -546,8 +549,14 @@ impl HomeView {
     }
 
     /// Picks item `ix` of `row` for the keyboard, then plays or opens it.
-    fn activate(&mut self, row: &str, ix: usize, play: bool, cx: &mut Context<Self>) {
-        let Some(item) = self.row_items(row).get(ix).map(|item| (*item).clone()) else {
+    fn activate(&mut self, row: &str, id: &str, play: bool, cx: &mut Context<Self>) {
+        let items = self.row_items(row);
+        let Some((ix, item)) = items
+            .iter()
+            .enumerate()
+            .find(|(_, item)| item.id == id)
+            .map(|(ix, item)| (ix, (*item).clone()))
+        else {
             return;
         };
         if let Some(state) = self.rows.iter_mut().find(|state| state.id == row) {
@@ -571,8 +580,8 @@ impl HomeView {
             return;
         };
         match key {
-            Key::Open => self.activate(row, ix, false, cx),
-            Key::Play => self.activate(row, ix, true, cx),
+            Key::Open => self.activate(row, &ids[ix], false, cx),
+            Key::Play => self.activate(row, &ids[ix], true, cx),
             Key::Move(to @ (Move::Left | Move::Right)) => {
                 if let Some(next) = step(ix, ids.len(), ids.len(), to) {
                     self.rows[row_ix].cursor.set(&ids[next], next);
@@ -613,9 +622,9 @@ impl HomeView {
             .enumerate()
             .map(|(ix, item)| {
                 let click = |play: bool, cx: &mut Context<Self>| -> OnClick {
-                    let row = id.clone();
+                    let (row, item) = (id.clone(), SharedString::from(&item.id));
                     Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.activate(&row, ix, play, cx)
+                        this.activate(&row, &item, play, cx)
                     }))
                 };
                 let (on_play, on_open) = (click(true, cx), click(false, cx));
@@ -737,8 +746,8 @@ impl HomeView {
             rating: film.community_rating,
             tags: tag_labels(film).into_iter().map(Into::into).collect(),
             overview: film.overview.clone().map(Into::into),
-            on_play: Self::play_on_click(film, cx),
-            on_more: Self::open_on_click(film, cx),
+            on_play: Self::featured_click(film, true, cx),
+            on_more: Self::featured_click(film, false, cx),
         };
         let active = films.get(self.hero.active)?;
         let dots = films
