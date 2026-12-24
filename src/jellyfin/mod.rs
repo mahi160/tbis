@@ -16,7 +16,6 @@ pub use types::*;
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
-use futures::AsyncReadExt as _;
 use gpui_kit::http_client::{AsyncBody, HttpClient, Request, Response, Url};
 use serde::de::DeserializeOwned;
 
@@ -79,9 +78,19 @@ fn auth_header(device_id: &str, token: Option<&str>) -> String {
     header
 }
 
+/// The most read for any answer but a whole Library or the watch history, far above
+/// what a season or a page of results needs.
+const MAX_JSON: u64 = 32 << 20;
+
 async fn read_json<T: DeserializeOwned>(response: Response<AsyncBody>) -> Result<T> {
-    let mut bytes = Vec::new();
-    response.into_body().read_to_end(&mut bytes).await?;
+    read_json_within(response, MAX_JSON).await
+}
+
+async fn read_json_within<T: DeserializeOwned>(
+    response: Response<AsyncBody>,
+    limit: u64,
+) -> Result<T> {
+    let bytes = crate::body::read_limited(response, limit).await?;
     Ok(serde_json::from_slice(&bytes)?)
 }
 

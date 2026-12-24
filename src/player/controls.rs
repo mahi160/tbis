@@ -3,18 +3,18 @@
 
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::slider::SliderEvent;
-use gpui_kit::component::{Icon, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, WindowExt as _, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::components::button::{VegaSize as _, button, ghost_button, primary_button, round_icon};
-use crate::components::status::{Tone, error_panel};
-use crate::components::typography::{caption, strong};
+use crate::components::OnClick;
+use crate::components::button::{VegaSize as _, button, round_icon};
 use crate::components::video::{
-    info_panel, overlay_banner, overlay_card, overlay_corner, overlay_spinner, video_surface,
+    info_panel, overlay_banner, overlay_corner, overlay_spinner, pip_notice, playback_error,
+    up_next_card, video_surface,
 };
 use crate::config::SeekSteps;
-use crate::design::{self, gap, overlay};
+use crate::design::overlay;
 use crate::jellyfin::SegmentKind;
 use crate::mpv::TrackKind;
 use crate::now_playing::{Info, NowPlaying, RemoteCommand};
@@ -732,34 +732,20 @@ impl Render for PlayerView {
             .then(|| (self.top_chrome(cx), self.bottom_chrome(time, window, cx)));
 
         let error = self.playback.error.clone().map(|error| {
-            let back = button("error-back", "Go back")
-                .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)))
-                .into_any_element();
-            let actions: Vec<AnyElement> = if self.mpv.is_some() {
-                let retry = button("error-retry", "Retry")
-                    .on_click(cx.listener(|this, _, _, cx| this.reload_current(cx)))
-                    .into_any_element();
-                vec![retry, back]
-            } else {
-                vec![back]
-            };
-            overlay_banner(
-                error_panel(error.title, error.detail, actions, Tone::Video, cx).p(gap::group()),
-            )
+            // without a renderer there is nothing to reload into
+            let retry: Option<OnClick> = self.mpv.is_some().then(|| {
+                Box::new(cx.listener(|this, _, _, cx| this.reload_current(cx))) as OnClick
+            });
+            let back = Box::new(cx.listener(|this, _, window, cx| this.close(window, cx)));
+            playback_error(error.title, error.detail, retry, back, cx)
         });
 
         // the error panel takes this spot
-        let pip_notice = (self.pip.is_some() && self.playback.error.is_none()).then(|| {
+        let in_pip = (self.pip.is_some() && self.playback.error.is_none()).then(|| {
             let back = button("pip-notice-return", "Return to Player")
                 .tooltip_with_action("Return to Player", &TogglePip, Some(CONTEXT))
                 .on_click(cx.listener(|this, _, window, cx| this.leave_pip(window, cx)));
-            overlay_banner(
-                v_flex()
-                    .items_center()
-                    .gap(gap::item())
-                    .child("Playing in Picture-in-Picture")
-                    .child(back),
-            )
+            pip_notice(back)
         });
         let buffering =
             (self.core_idle && !self.paused && self.pip.is_none() && self.playback.error.is_none())
@@ -794,32 +780,14 @@ impl Render for PlayerView {
         });
         let up_next = self.up_next().map(|next| {
             let left = (self.playback.duration - self.playback.time).max(0.).ceil() as u64;
-            overlay_corner(
-                overlay_card(overlay::CARD)
-                    .w(design::size::up_next_w())
-                    .gap(gap::item())
-                    .child(strong(format!("Next: {}", next.episode_label())))
-                    .child(
-                        caption(format!("Playing in {left}s"), cx).text_color(overlay::TEXT_MUTED),
-                    )
-                    .child(
-                        h_flex()
-                            .gap(gap::item())
-                            .child(primary_button("up-next-play", "Play now").on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.play_next_now(&PlayNext, window, cx)
-                                }),
-                            ))
-                            .child(
-                                ghost_button("up-next-cancel", "Cancel", cx)
-                                    .text_color(overlay::WHITE)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.playback.next_cancelled = true;
-                                        this.refocus(window, cx);
-                                    })),
-                            ),
-                    ),
-            )
+            let play = Box::new(
+                cx.listener(|this, _, window, cx| this.play_next_now(&PlayNext, window, cx)),
+            );
+            let cancel = Box::new(cx.listener(|this, _, window, cx| {
+                this.playback.next_cancelled = true;
+                this.refocus(window, cx);
+            }));
+            up_next_card(next.episode_label(), left, play, cancel, cx)
         });
 
         // under every overlay, so the chrome, banners and cards keep their own clicks
@@ -948,7 +916,7 @@ impl Render for PlayerView {
             }))
             .children(click_layer)
             .children(error)
-            .children(pip_notice)
+            .children(in_pip)
             .children(buffering)
             .children(self.hud.clone().map(overlay_banner))
             // stays up until closed (x or i), independent of the controls

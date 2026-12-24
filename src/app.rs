@@ -22,6 +22,7 @@ use crate::series::SeriesView;
 use crate::settings::{MpvConfigDraft, Settings, SettingsChanged, SettingsView};
 use crate::shortcuts::{self, ShowShortcuts};
 use crate::stats::StatsPage;
+use crate::theme;
 mod search_focus;
 mod title_bar;
 mod updates;
@@ -273,9 +274,7 @@ impl AppView {
                 cx,
             );
         }
-        cx.set_global(config.seek);
-        cx.set_global(config.hide_spoilers);
-        cx.set_global(config.auto_skip);
+        Settings::from_config(&config).set_globals(None, cx);
         let screen = match config.session.clone() {
             Some(session) => Self::main_screen(session, &config, window, cx),
             None => Self::login_screen(&config, window, cx),
@@ -662,28 +661,20 @@ impl AppView {
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // one Settings page at a time: an older one in history holds values from before,
+        // and a change made there would write them all back
+        if let Screen::Main(main) = &mut self.screen
+            && let Some(at) = main
+                .details
+                .iter()
+                .position(|detail| detail.view.clone().downcast::<SettingsView>().is_ok())
+        {
+            main.details.remove(at);
+            main.search_layer.removed(at);
+        }
         let view = cx.new(|cx| SettingsView::new(&self.config, &self.mpv_conf, window, cx));
-        let changed = cx.subscribe_in(&view, window, |this, _, SettingsChanged(new), _, cx| {
-            let old = Settings::from_config(&this.config);
-            new.write_to(&mut this.config);
-            cx.set_global(new.seek);
-            cx.set_global(new.hide_spoilers);
-            cx.set_global(new.auto_skip);
-            if let Screen::Main(main) = &this.screen {
-                if new.backdrops != old.backdrops {
-                    main.sync_backdrops(new.backdrops.0, cx);
-                }
-                if new.home_layout != old.home_layout {
-                    main.home
-                        .update(cx, |view, cx| view.set_layout(new.home_layout, cx));
-                }
-                if new.library_grouping != old.library_grouping {
-                    for view in [&main.movies, &main.series] {
-                        view.update(cx, |view, cx| view.set_grouping(new.library_grouping, cx));
-                    }
-                }
-            }
-            this.save_preferences("settings");
+        let changed = cx.subscribe(&view, |this, _, SettingsChanged(new), cx| {
+            this.apply_settings(new, cx)
         });
         self.set_detail(view, Placement::OffTab, |_| {}, window, cx);
         if let Screen::Main(main) = &mut self.screen
@@ -794,6 +785,32 @@ impl AppView {
         if let Screen::Login { view, .. } = &self.screen {
             view.update(cx, |login, cx| login.expired(&server, window, cx));
         }
+    }
+
+    /// Puts a changed Settings into the running app and saves it: each effect only when
+    /// its value changed.
+    fn apply_settings(&mut self, new: &Settings, cx: &mut Context<Self>) {
+        let old = Settings::from_config(&self.config);
+        new.write_to(&mut self.config);
+        new.set_globals(Some(&old), cx);
+        if new.theme != old.theme {
+            theme::apply(&new.theme, cx);
+        }
+        if let Screen::Main(main) = &self.screen {
+            if new.backdrops != old.backdrops {
+                main.sync_backdrops(new.backdrops.0, cx);
+            }
+            if new.home_layout != old.home_layout {
+                main.home
+                    .update(cx, |view, cx| view.set_layout(new.home_layout, cx));
+            }
+            if new.library_grouping != old.library_grouping {
+                for view in [&main.movies, &main.series] {
+                    view.update(cx, |view, cx| view.set_grouping(new.library_grouping, cx));
+                }
+            }
+        }
+        self.save_preferences("settings");
     }
 
     /// Saves off the UI thread; `preferences_saved` hears how it went.

@@ -9,7 +9,7 @@ use super::types::{
     ExternalSubtitle, Item, Kind, Library, PlaybackItem, Report, Segment, SegmentKind, Session,
     Sort, Stream, seconds_to_ticks, ticks_to_seconds,
 };
-use super::{HttpStatus, SessionExpired, auth_header, read_json, send};
+use super::{HttpStatus, SessionExpired, auth_header, read_json, read_json_within, send};
 
 /// Tags needed by `Api::wide_image_url`.
 const WIDE_IMAGES: &str = "EnableImageTypes=Primary,Thumb,Backdrop&ImageTypeLimit=1";
@@ -196,6 +196,16 @@ impl Api {
         read_json(self.send(request).await?).await
     }
 
+    /// `get` for every item of a Library or of the watch history, whose size nothing
+    /// caps: no limit until real ones are measured.
+    async fn get_collection(&self, path_and_query: &str) -> Result<ItemsResult> {
+        let request = Request::builder()
+            .uri(format!("{}{path_and_query}", self.server))
+            .header("Authorization", self.auth_header())
+            .body(AsyncBody::empty())?;
+        read_json_within(self.send(request).await?, u64::MAX).await
+    }
+
     async fn request(&self, method: Method, path: &str, body: serde_json::Value) -> Result<()> {
         self.send(self.json_request(method, path, body)?).await?;
         Ok(())
@@ -222,12 +232,16 @@ impl Api {
 
     /// `items` asking for the image tags `images` names instead of the poster's.
     async fn items_with(&self, kind: Kind, images: &str, extra: &str) -> Result<Vec<Item>> {
-        let query = format!(
+        let query = self.items_path(kind, images, extra);
+        Ok(self.get::<ItemsResult>(&query).await?.items)
+    }
+
+    fn items_path(&self, kind: Kind, images: &str, extra: &str) -> String {
+        format!(
             "/Items?userId={}&IncludeItemTypes={}&Recursive=true&Fields=ProductionYear&{images}&{extra}",
             self.session.user_id,
             kind.as_str(),
-        );
-        Ok(self.get::<ItemsResult>(&query).await?.items)
+        )
     }
 
     pub fn auth_header(&self) -> String {
@@ -467,7 +481,8 @@ impl Api {
         sort: Sort,
         within: Option<&Library>,
     ) -> Result<Vec<Item>> {
-        self.items(kind, &library_query(kind, sort, within)).await
+        let query = self.items_path(kind, POSTER_IMAGES, &library_query(kind, sort, within));
+        Ok(self.get_collection(&query).await?.items)
     }
 
     /// Random items of `kind` (Movies and Series when `None`) that have a backdrop, for
@@ -487,7 +502,7 @@ impl Api {
             "/Items?userId={}&Recursive=true&IncludeItemTypes=Movie,Episode&Filters=IsPlayed&EnableImages=false",
             self.session.user_id
         );
-        Ok(self.get::<ItemsResult>(&path).await?.items)
+        Ok(self.get_collection(&path).await?.items)
     }
 
     /// Any item with its overview.

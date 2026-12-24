@@ -5,7 +5,7 @@
 **Phase:** 8 — Settings, component boundaries and updater recovery  
 **Model:** S — Luna / Haiku  
 **Type:** Implementation  
-**Status:** ready-for-agent
+**Status:** implemented, awaiting gate
 
 **Blocked by:** [83: Verify performance with comparable workloads](83-verify-performance-with-comparable-workloads.md)
 
@@ -21,3 +21,7 @@ Move only the visual composition. The player still chooses the Episode, countdow
 ## Handoff
 
 Read the [working agreement](../PLAN.md#working-agreement) and only the relevant callers. Make this slice only. Hand off the changed behavior and any uncertainty to [94: Verify settings consistency and update recovery](94-verify-settings-consistency-and-update-recovery.md). Do not run a build, test suite, lint or screenshot pass for this ticket.
+
+## Implementation
+
+`components::video::up_next_card` draws it; the Player supplies the title, the countdown and both callbacks.

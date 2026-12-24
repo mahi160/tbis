@@ -8,11 +8,10 @@
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, anyhow, ensure};
-use futures::AsyncReadExt as _;
 use gpui_kit::http_client::HttpClient;
-use gpui_kit::http_client::github::{GithubReleaseAsset, latest_github_release};
 use sha2::{Digest as _, Sha256};
 
+use crate::body::read_limited;
 use crate::platform::update as native;
 
 // Only the Windows updater installs through it; its tests run on every OS.
@@ -55,40 +54,98 @@ pub struct Update {
     /// The release's GitHub page.
     pub page: String,
     url: String,
+    /// Its size as GitHub records it; nothing longer is read.
+    size: u64,
     /// SHA-256 of the zip, as recorded by GitHub.
     sha256: [u8; 32],
 }
 
-/// Newest non-prerelease, if it is newer than this build.
+/// Far above a hundred releases with the longest notes GitHub allows.
+const MAX_LISTING: u64 = 32 << 20;
+/// Far above any app zip (the largest so far is 63 MB).
+const MAX_DOWNLOAD: u64 = 512 << 20;
+/// Longer release notes are cut: they are only for reading.
+const MAX_NOTES: usize = 64 << 10;
+
+#[derive(serde::Deserialize)]
+struct Release {
+    tag_name: String,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    draft: bool,
+    body: Option<String>,
+    #[serde(default)]
+    assets: Vec<Asset>,
+}
+
+#[derive(serde::Deserialize)]
+struct Asset {
+    name: String,
+    browser_download_url: String,
+    size: u64,
+    /// `sha256:<hex>`.
+    digest: Option<String>,
+}
+
+/// The newest stable app release for this platform, if it is newer than this build.
 pub async fn check(http: Arc<dyn HttpClient>) -> Result<Option<Update>> {
-    let release = latest_github_release(REPO, true, false, http.clone()).await?;
-    let version = release.tag_name.trim_start_matches('v').to_string();
-    if !newer(&version, CURRENT) {
+    let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=100");
+    let response = http.get(&url, Default::default(), true).await?;
+    ensure!(
+        response.status().is_success(),
+        "HTTP {}",
+        response.status().as_u16()
+    );
+    let listing = read_limited(response, MAX_LISTING).await?;
+    let suffix = installed().map(|installed| installed.asset_suffix());
+    pick(serde_json::from_slice(&listing)?, CURRENT, suffix)
+}
+
+/// Only `vX.Y.Z` releases count: the repository also holds mirrored dependencies, which
+/// are newer by date than the app they were published for.
+fn pick(releases: Vec<Release>, current: &str, suffix: Option<&str>) -> Result<Option<Update>> {
+    let mut apps: Vec<_> = releases
+        .into_iter()
+        .filter(|release| !release.draft && !release.prerelease)
+        .filter_map(|release| Some((version(&release.tag_name)?, release)))
+        .collect();
+    ensure!(!apps.is_empty(), "found no app release");
+    let current = version(current).context("this build has no x.y.z version")?;
+    apps.retain(|(version, _)| *version > current);
+    if apps.is_empty() {
         return Ok(None);
     }
-    let suffix = installed().ok_or_else(unavailable)?.asset_suffix();
+    let suffix = suffix.ok_or_else(unavailable)?;
+    apps.sort_by_key(|(version, _)| std::cmp::Reverse(*version));
+    // a release still missing this platform's zip must not hide the one before it
+    let (_, release) = apps
+        .into_iter()
+        .find(|(_, release)| release.assets.iter().any(|a| a.name.ends_with(suffix)))
+        .with_context(|| format!("no newer release has a download ending in {suffix}"))?;
     let asset = select_asset(release.assets, suffix)?;
-    let sha256 = parse_checksum(&asset.digest.context("release has no SHA-256 checksum")?)?;
-    let notes = match notes(&http, &release.tag_name).await {
-        Ok(notes) => notes,
-        Err(err) => {
-            crate::log::write(&format!("release notes: {err}"));
-            String::new()
-        }
-    };
+    let digest = asset.digest.context("release has no SHA-256 checksum")?;
+    let sha256 = parse_checksum(digest.strip_prefix("sha256:").unwrap_or(&digest))?;
+    ensure!(
+        asset.size <= MAX_DOWNLOAD,
+        "the download is implausibly large"
+    );
+    let mut notes = release.body.unwrap_or_default();
+    notes.truncate(notes.floor_char_boundary(MAX_NOTES));
     Ok(Some(Update {
-        version,
+        version: release.tag_name.trim_start_matches('v').to_string(),
         notes,
         page: format!(
             "https://github.com/{REPO}/releases/tag/{}",
             release.tag_name
         ),
         url: asset.browser_download_url,
+        size: asset.size,
         sha256,
     }))
 }
 
-fn select_asset(assets: Vec<GithubReleaseAsset>, suffix: &str) -> Result<GithubReleaseAsset> {
+fn select_asset(assets: Vec<Asset>, suffix: &str) -> Result<Asset> {
     let mut matching = assets
         .into_iter()
         .filter(|asset| asset.name.ends_with(suffix));
@@ -123,40 +180,22 @@ fn verify_checksum(bytes: &[u8], expected: &[u8; 32]) -> Result<()> {
     Ok(())
 }
 
-/// Markdown notes of the release tagged `tag` (gpui's release type has no body).
-async fn notes(http: &Arc<dyn HttpClient>, tag: &str) -> Result<String> {
-    #[derive(serde::Deserialize)]
-    struct Release {
-        body: Option<String>,
-    }
-    let url = format!("https://api.github.com/repos/{REPO}/releases/tags/{tag}");
-    let mut response = http.get(&url, Default::default(), true).await?;
-    ensure!(
-        response.status().is_success(),
-        "HTTP {}",
-        response.status().as_u16()
-    );
-    let mut body = Vec::new();
-    response.body_mut().read_to_end(&mut body).await?;
-    let release: Release = serde_json::from_slice(&body)?;
-    Ok(release.body.unwrap_or_default())
-}
-
-/// Whether `a` is a higher `x.y.z` than `b`; unparsable versions never are.
-fn newer(a: &str, b: &str) -> bool {
-    let parse = |v: &str| -> Option<(u64, u64, u64)> {
-        let mut parts = v.split('.').map(|p| p.parse().ok());
-        let version = (parts.next()??, parts.next()??, parts.next()??);
-        parts.next().is_none().then_some(version)
-    };
-    matches!((parse(a), parse(b)), (Some(a), Some(b)) if a > b)
+/// `x.y.z` of a tag, with or without its `v`.
+fn version(tag: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = tag
+        .strip_prefix('v')
+        .unwrap_or(tag)
+        .split('.')
+        .map(|part| part.parse().ok());
+    let version = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(version)
 }
 
 /// Downloads, verifies, and swaps in `update` for the running bundle. The old app
 /// is only replaced once the new one is fully in place.
 pub async fn install(http: Arc<dyn HttpClient>, update: &Update) -> Result<()> {
     let installed = installed().ok_or_else(unavailable)?;
-    let mut response = http
+    let response = http
         .get(&update.url, Default::default(), true)
         .await
         .context("download failed")?;
@@ -165,8 +204,9 @@ pub async fn install(http: Arc<dyn HttpClient>, update: &Update) -> Result<()> {
         "download failed: HTTP {}",
         response.status().as_u16()
     );
-    let mut zip = Vec::new();
-    response.body_mut().read_to_end(&mut zip).await?;
+    let zip = read_limited(response, update.size)
+        .await
+        .context("download failed")?;
     verify_checksum(&zip, &update.sha256)?;
     installed.install(&zip)
 }
@@ -175,25 +215,79 @@ pub async fn install(http: Arc<dyn HttpClient>, update: &Update) -> Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn compares_versions_numerically() {
-        assert!(newer("0.0.2", "0.0.1"));
-        assert!(newer("0.10.0", "0.9.9"));
-        assert!(newer("1.0.0", "0.99.99"));
-        assert!(!newer("0.0.1", "0.0.1"));
-        assert!(!newer("0.0.1", "0.0.2"));
-        assert!(
-            !newer("0.0.2-beta", "0.0.1"),
-            "unparsable never counts as newer"
-        );
-    }
-
-    fn asset(name: &str) -> GithubReleaseAsset {
-        GithubReleaseAsset {
+    fn asset(name: &str) -> Asset {
+        Asset {
             name: name.into(),
             browser_download_url: format!("https://example.com/{name}"),
-            digest: None,
+            size: 10,
+            digest: Some(format!("sha256:{}", "ab".repeat(32))),
         }
+    }
+
+    fn release(tag: &str, assets: &[&str]) -> Release {
+        Release {
+            tag_name: tag.into(),
+            prerelease: false,
+            draft: false,
+            body: Some(format!("notes for {tag}")),
+            assets: assets.iter().copied().map(asset).collect(),
+        }
+    }
+
+    const SUFFIX: Option<&str> = Some("-mac.zip");
+
+    fn picked(releases: Vec<Release>) -> Result<Option<String>> {
+        Ok(pick(releases, "0.9.0", SUFFIX)?.map(|update| update.version))
+    }
+
+    #[test]
+    fn mirrors_and_prereleases_never_hide_an_app_release() {
+        let mut beta = release("v2.0.0", &["tbis-mac.zip"]);
+        beta.prerelease = true;
+        let releases = vec![
+            release("v3.0.0-rc1", &["tbis-mac.zip"]),
+            release("libmpv-20261111", &["mpv-dev.7z"]),
+            beta,
+            release("v0.9.1", &["tbis-mac.zip"]),
+            release("v0.10.0", &["tbis-mac.zip"]),
+        ];
+        // by version, not by the order they were published in
+        assert_eq!(picked(releases).unwrap().as_deref(), Some("0.10.0"));
+    }
+
+    #[test]
+    fn a_release_without_this_platforms_zip_gives_way_to_the_one_before() {
+        let releases = vec![
+            release("v1.1.0", &["tbis-windows.zip"]),
+            release("v1.0.0", &["tbis-mac.zip"]),
+        ];
+        assert_eq!(picked(releases).unwrap().as_deref(), Some("1.0.0"));
+    }
+
+    #[test]
+    fn nothing_newer_is_up_to_date_but_a_broken_check_is_an_error() {
+        let current = vec![release("v0.9.0", &["tbis-mac.zip"])];
+        assert_eq!(picked(current).unwrap(), None);
+        // only mirrors came back
+        assert!(picked(vec![release("libmpv-1", &["mpv.7z"])]).is_err());
+        // newer, but nothing to install
+        assert!(picked(vec![release("v1.0.0", &[])]).is_err());
+        // two candidates, no checksum, or an absurd size
+        assert!(picked(vec![release("v1.0.0", &["a-mac.zip", "b-mac.zip"])]).is_err());
+        let mut unsigned = release("v1.0.0", &["tbis-mac.zip"]);
+        unsigned.assets[0].digest = None;
+        assert!(picked(vec![unsigned]).is_err());
+        let mut huge = release("v1.0.0", &["tbis-mac.zip"]);
+        huge.assets[0].size = MAX_DOWNLOAD + 1;
+        assert!(picked(vec![huge]).is_err());
+    }
+
+    #[test]
+    fn long_notes_are_cut_without_splitting_a_character() {
+        let mut long = release("v1.0.0", &["tbis-mac.zip"]);
+        long.body = Some("é".repeat(MAX_NOTES));
+        let update = pick(vec![long], "0.9.0", SUFFIX).unwrap().unwrap();
+        assert!(update.notes.len() <= MAX_NOTES);
     }
 
     #[test]
@@ -238,12 +332,10 @@ mod tests {
         ] {
             assert!(parse_checksum(&invalid).is_err());
         }
-        let parsed: GithubReleaseAsset = serde_json::from_value(serde_json::json!({
-            "name": "tbis-windows-x86_64.zip",
-            "browser_download_url": "https://example.com/tbis.zip",
-            "digest": format!("sha256:{digest}")
-        }))
-        .unwrap();
-        assert_eq!(parsed.digest.as_deref(), Some(digest));
+        // GitHub names the hash kind; the release listing is read with it
+        let mut listed = release("v1.0.0", &["tbis-mac.zip"]);
+        listed.assets[0].digest = Some(format!("sha256:{digest}"));
+        let update = pick(vec![listed], "0.9.0", SUFFIX).unwrap().unwrap();
+        assert_eq!(update.sha256, parsed_digest);
     }
 }

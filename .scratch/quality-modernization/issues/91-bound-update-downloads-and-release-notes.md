@@ -5,7 +5,7 @@
 **Phase:** 8 — Settings, component boundaries and updater recovery  
 **Model:** M — Sonnet or equivalent  
 **Type:** Implementation  
-**Status:** ready-for-agent
+**Status:** implemented, awaiting gate
 
 **Blocked by:** [83: Verify performance with comparable workloads](83-verify-performance-with-comparable-workloads.md)
 
@@ -21,3 +21,7 @@ Enforce realistic limits against actual incoming bytes, not only headers. Reuse 
 ## Handoff
 
 Read the [working agreement](../PLAN.md#working-agreement) and only the relevant callers. Make this slice only. Hand off the changed behavior and any uncertainty to [94: Verify settings consistency and update recovery](94-verify-settings-consistency-and-update-recovery.md). Do not run a build, test suite, lint or screenshot pass for this ticket.
+
+## Implementation
+
+The download stops at the size GitHub records for the asset (at most 512 MB), before the checksum. Notes come from the same listing, capped at 64 KB, so they need no second request; the listing is capped at 32 MB.

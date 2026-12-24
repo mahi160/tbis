@@ -89,6 +89,20 @@ impl Settings {
         }
     }
 
+    /// Publishes the preferences running views read as globals; given what was in force
+    /// before, only those that changed.
+    pub fn set_globals(&self, old: Option<&Self>, cx: &mut App) {
+        if old.is_none_or(|old| old.seek != self.seek) {
+            cx.set_global(self.seek);
+        }
+        if old.is_none_or(|old| old.hide_spoilers != self.hide_spoilers) {
+            cx.set_global(self.hide_spoilers);
+        }
+        if old.is_none_or(|old| old.auto_skip != self.auto_skip) {
+            cx.set_global(self.auto_skip);
+        }
+    }
+
     pub fn write_to(&self, config: &mut Config) {
         config.language = self.language.clone();
         config.subtitles = self.subtitles.clone();
@@ -222,7 +236,6 @@ impl MpvConfigDraft {
 
 pub struct SettingsView {
     settings: Entity<Settings>,
-    shown: Settings,
     /// The mpv.conf editor, or why the file can't be read; then nothing writes it.
     mpv_conf: Result<Entity<TextareaState>, SharedString>,
     /// Reset was clicked once; a second click within a few seconds resets.
@@ -241,20 +254,14 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let shown = Settings::from_config(config);
-        let settings = cx.new(|_| shown.clone());
+        let settings = cx.new(|_| Settings::from_config(config));
         let mpv_conf = draft.update(cx, |draft, cx| draft.editor(window, cx));
-        let _observe = cx.observe(&settings, |this, settings, cx| {
-            let new = settings.read(cx).clone();
-            if new.theme != this.shown.theme {
-                theme::apply(&new.theme, cx);
-            }
-            this.shown = new.clone();
-            cx.emit(SettingsChanged(new));
+        // the app applies what changed; this page only edits
+        let _observe = cx.observe(&settings, |_, settings, cx| {
+            cx.emit(SettingsChanged(settings.read(cx).clone()));
         });
         Self {
             settings,
-            shown,
             mpv_conf,
             confirm_reset: false,
             _confirm_reset: Task::ready(()),

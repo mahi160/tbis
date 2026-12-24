@@ -5,7 +5,7 @@
 **Phase:** 8 — Settings, component boundaries and updater recovery  
 **Model:** V — Phase verifier, with native tester where required  
 **Type:** Verification gate  
-**Status:** ready-for-agent
+**Status:** hold
 
 **Blocked by:**
 - [84: Apply changed playback settings from one place](84-apply-changed-playback-settings-from-one-place.md)
@@ -35,4 +35,4 @@ Review the combined phase diff and the acceptance lists of all phase tickets. Ad
 
 ## Evidence and decision
 
-Pending. No checks recorded yet.
+**HOLD.** Static checks and fixtures pass; no live run. Accepted by the owner as an exception. [Evidence](../evidence/94-phase8-gate.md)
