@@ -5,7 +5,7 @@
 **Phase:** 9 — Product verification and deferred decisions  
 **Model:** V — Phase verifier, with native tester where required  
 **Type:** Verification gate  
-**Status:** ready-for-agent
+**Status:** hold
 
 **Blocked by:**
 - [07: Verify developer setup and capture the baseline](07-verify-developer-setup-and-capture-the-baseline.md)
@@ -37,4 +37,4 @@ Review the combined phase diff and the acceptance lists of all phase tickets. Ad
 
 ## Evidence and decision
 
-Pending. No checks recorded yet.
+**HOLD.** Do not release: no live run of Phases 6–8, no Windows build, no measurements. [Evidence](../evidence/99-release-decision.md)
