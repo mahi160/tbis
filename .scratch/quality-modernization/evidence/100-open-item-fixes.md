@@ -8,10 +8,10 @@ On `quality-fixes`, on top of the `origin/prod` merge. The table lists automated
 | --- | --- | --- |
 | 20 (09) | Searches left by an older logout are dropped at load | yes |
 | 20 (12) | A redirecting `http` address is refused before the password is sent | yes |
-| 20 (14), 99 (90) | Artwork, scrub tiles and subtitle files fetched with `Api::bytes` are capped at 32 MB | no |
+| 20 (14), 99 (90) | Artwork, scrub tiles and subtitle files fetched with `Api::bytes` are capped at 32 MB | added later |
 | 20 (16) | A file changed or unreadable since it was read is not saved over; Retry replaces a changed one | yes, the save function |
-| 34 (2) | Launch no longer aborts when `config.json` fails to load | no |
-| 34 (3) | Sleep inhibition and Now Playing follow notifications, not `render` | no |
+| 34 (2) | Launch no longer aborts when `config.json` fails to load | added later |
+| 34 (3) | Sleep inhibition and Now Playing follow notifications, not `render` | added later, sleep only |
 | 34 (6) | A PiP playback error returns the video to the main window | no |
 | 45 | `ces`/`cs` and other unoffered languages match across forms | yes |
 | 59 | Reduced motion is read again on window activation | no |
@@ -21,7 +21,7 @@ On `quality-fixes`, on top of the `origin/prod` merge. The table lists automated
 | 98, 99 | `rust-toolchain.toml` pins 1.100.1 | Linux and Windows CI |
 | 99 | `home.rs` split: the Hero is in `home/hero.rs` | existing |
 | merge | A blank playback session is treated as none again | yes |
-| audit | A reload with the same films keeps the Hero countdown | no |
+| audit | A reload with the same films keeps the Hero countdown | added later |
 
 Already fixed before this pass: 34 (4) Progress during an error, 34 (5) encoder delete at quit, 59 text-only Retry spinner (gpui-component 0.12), the Movies sort label (20, ticket 19), the `block` notice (98).
 
@@ -55,6 +55,8 @@ Found and fixed in the run. Each now has a test in `src/player/tests.rs` (added 
 - CI on `99540e7`: the Linux workflow passes; the Windows workflow passes tests, Clippy, bundle, import gate and self-test, and uploads the zip. Neither app has been run.
 - Updater against the real releases, from a test binary inside a throwaway `.app` with its version set to 0.11.0 (temporary, not kept): `check` picked 0.12.0, and `install` downloaded it, matched its SHA-256 and swapped it in. The result passed `codesign --verify` and no staging folder was left. Relaunch, the Settings buttons and an update from an installed older release were not tried.
 
+The tests marked "added later" each fail with their fix disabled. The one for 34 (3) builds the Player in a window that never draws it, as a minimized one doesn't.
+
 ## Changed by `prod`, intent still met
 
 - 21: a capped request opens the static file only when the server allows Direct Play.
@@ -62,6 +64,7 @@ Found and fixed in the run. Each now has a test in `src/player/tests.rs` (added 
 
 ## Still open
 
+- **No automated test:** 34 (6), reduced motion, Hero dot focus.
 - **Not tried live:** asset cap, reduced motion, dropping logged-out searches, language matching, Hero with no art, countdown after a reload, Now Playing and media keys, Quick Connect, segment skip, search failure, subtitle burn-in and transcode sidecars, long-operation saves and save failures.
 - **Needs a platform:** Linux and Windows app runs (deferred); a real update from an installed release, with relaunch, on macOS and Windows.
 - **Needs measurements:** 81, and the on-screen half of 80 (retained memory, time to posters). Paging (82) and caps on the Library and history responses (90) wait on them; 83 records what is measured. Posters loaded by `img()` are also uncapped.
