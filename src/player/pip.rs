@@ -240,6 +240,10 @@ impl PlayerView {
             crate::platform::window::lock_aspect(pip_window, width, height);
             let on_close = player.downgrade();
             pip_window.on_window_should_close(cx, move |_, cx| {
+                // no Player left to take the video back: let the window close
+                if on_close.upgrade().is_none() {
+                    return true;
+                }
                 on_main(on_close.clone(), cx, PlayerView::leave_pip);
                 false // leave_pip removes the window once the video is back
             });

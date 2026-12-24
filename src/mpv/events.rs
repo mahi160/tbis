@@ -167,6 +167,12 @@ pub(super) fn event_thread(
                 let prefix = crate::log::redact(&prefix, &secrets);
                 let text = crate::log::redact(text.trim_end(), &secrets);
                 log.print(format!("mpv [{prefix}] {text}"));
+                // HTTP is read by libcurl or by FFmpeg, depending on how mpv was built
+                if msg.log_level <= mpv_log_level_MPV_LOG_LEVEL_WARN
+                    && matches!(&*prefix, "curl" | "ffmpeg")
+                {
+                    send_file(load, FileEvent::ReadFailed);
+                }
             }
             _ => {}
         }

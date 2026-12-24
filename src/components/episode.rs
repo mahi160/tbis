@@ -100,10 +100,14 @@ pub fn episode_result(
         .into_any_element()
 }
 
-/// Recent-search row: muted icon, the query.
+/// Recent-search row: muted icon, the query. A tab stop; a press leaves focus where it was.
 pub fn recent_query(id: impl Into<ElementId>, query: SharedString, cx: &App) -> Stateful<Div> {
     use gpui_kit::component::{Icon, IconName};
+    let focused = color::hover(cx);
     item(id, ItemSize::Xs, cx)
+        .tab_index(0)
+        .focus_visible(move |this| this.bg(focused))
+        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
         .child(
             Icon::new(IconName::Search)
                 .size(icon::default())

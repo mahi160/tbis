@@ -129,61 +129,121 @@ impl Default for Settings {
 /// A setting changed; the app saves it.
 pub struct SettingsChanged(pub Settings);
 
+/// One device-wide draft, owned by the app rather than any Settings page.
+#[derive(Default)]
+pub(crate) struct MpvConfigDraft {
+    editor: Option<WeakEntity<TextareaState>>,
+    _edit: Option<Subscription>,
+    // Keep the editor (including its latest text) alive even after navigation.
+    pending: Option<Entity<TextareaState>>,
+    error: Option<SharedString>,
+    // Replacing the previous task restarts the debounce.
+    _write: Option<Task<()>>,
+}
+
+impl MpvConfigDraft {
+    fn editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Entity<TextareaState>, SharedString> {
+        // Only unsaved edits outrank the file.
+        if let Some(editor) = &self.pending {
+            return Ok(editor.clone());
+        }
+        let text = mpv::user_config().map_err(|err| {
+            // an editor still alive must not save over a file that can't be read
+            self.editor = None;
+            self._edit = None;
+            crate::log::write(&format!("reading mpv.conf failed: {err}"));
+            SharedString::from(format!(
+                "Couldn't read {}: {err}. The file is left unchanged. Fix its \
+                 permissions or save it as UTF-8 text, then reopen Settings.",
+                mpv::user_config_path().display()
+            ))
+        })?;
+        // gpui can keep a focused editor alive after its page closed: refresh it
+        if let Some(editor) = self.editor.as_ref().and_then(WeakEntity::upgrade) {
+            editor.update(cx, |editor, cx| editor.set_value(text, window, cx));
+            return Ok(editor);
+        }
+        let editor = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(6, 20)
+                .default_value(text)
+        });
+        self.editor = Some(editor.downgrade());
+        let edit = cx.subscribe(&editor, |draft, editor, event: &InputEvent, cx| {
+            if let InputEvent::Change = event {
+                draft.pending = Some(editor);
+                draft._write = Some(cx.spawn(async |draft, cx| {
+                    cx.background_executor().timer(MPV_CONF_DEBOUNCE).await;
+                    draft.update(cx, Self::flush).ok();
+                }));
+            }
+        });
+        self._edit = Some(edit);
+        Ok(editor)
+    }
+
+    pub(crate) fn error(&self) -> Option<SharedString> {
+        self.error.clone()
+    }
+
+    pub(crate) fn flush(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(editor) = &self.pending else {
+            return true;
+        };
+        // Read, save and acknowledge in one foreground update. A timer never owns
+        // a snapshot that could overwrite or acknowledge newer text.
+        match mpv::save_user_config(&editor.read(cx).value()) {
+            Ok(()) => self.clear_pending(cx),
+            Err(err) => {
+                crate::log::write(&format!("saving mpv.conf failed: {err}"));
+                self.error = Some(
+                    format!(
+                        "Couldn't save mpv.conf ({}). Your edits are still available in Settings.",
+                        err.kind()
+                    )
+                    .into(),
+                );
+                cx.notify();
+            }
+        }
+        self.pending.is_none()
+    }
+
+    pub(crate) fn clear_pending(&mut self, cx: &mut Context<Self>) {
+        self.pending = None;
+        self.error = None;
+        cx.notify();
+    }
+}
+
 pub struct SettingsView {
     settings: Entity<Settings>,
     shown: Settings,
-    mpv_conf: Entity<TextareaState>,
+    /// The mpv.conf editor, or why the file can't be read; then nothing writes it.
+    mpv_conf: Result<Entity<TextareaState>, SharedString>,
     /// Reset was clicked once; a second click within a few seconds resets.
     confirm_reset: bool,
     _confirm_reset: Task<()>,
     _observe: Subscription,
-    _save_mpv_conf: Subscription,
-    /// Text not yet written; saved on drop so leaving Settings mid-debounce keeps it.
-    mpv_conf_pending: Option<String>,
-    /// Debounced mpv.conf write; replacing it restarts the wait.
-    _write_mpv_conf: Task<()>,
-}
-
-impl Drop for SettingsView {
-    fn drop(&mut self) {
-        self.flush_mpv_conf();
-    }
-}
-
-fn save_mpv_conf(text: &str) {
-    if let Err(err) = mpv::save_user_config(text) {
-        crate::log::write(&format!("saving mpv.conf failed: {err}"));
-    }
 }
 
 impl EventEmitter<Nav> for SettingsView {}
 impl EventEmitter<SettingsChanged> for SettingsView {}
 
 impl SettingsView {
-    pub fn new(config: &Config, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        config: &Config,
+        draft: &Entity<MpvConfigDraft>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let shown = Settings::from_config(config);
         let settings = cx.new(|_| shown.clone());
-        let mpv_conf = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(6, 20)
-                .default_value(mpv::user_config())
-        });
-        let _save_mpv_conf = cx.subscribe(&mpv_conf, |this, state, event: &InputEvent, cx| {
-            if let InputEvent::Change = event {
-                let text = state.read(cx).value().to_string();
-                this.mpv_conf_pending = Some(text.clone());
-                this._write_mpv_conf = cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(MPV_CONF_DEBOUNCE).await;
-                    save_mpv_conf(&text);
-                    this.update(cx, |this, _| this.mpv_conf_pending = None).ok();
-                });
-            }
-        });
-        cx.on_app_quit(|this, _| {
-            this.flush_mpv_conf();
-            async {}
-        })
-        .detach();
+        let mpv_conf = draft.update(cx, |draft, cx| draft.editor(window, cx));
         let _observe = cx.observe(&settings, |this, settings, cx| {
             let new = settings.read(cx).clone();
             if new.theme != this.shown.theme {
@@ -199,15 +259,6 @@ impl SettingsView {
             confirm_reset: false,
             _confirm_reset: Task::ready(()),
             _observe,
-            _save_mpv_conf,
-            mpv_conf_pending: None,
-            _write_mpv_conf: Task::ready(()),
-        }
-    }
-
-    fn flush_mpv_conf(&mut self) {
-        if let Some(text) = self.mpv_conf_pending.take() {
-            save_mpv_conf(&text);
         }
     }
 
@@ -462,11 +513,14 @@ impl SettingsView {
     }
 
     fn mpv_group(&self) -> SettingGroup {
-        let conf = SettingItem::new("mpv.conf", SettingField::code(self.mpv_conf.clone()))
-            .description(
-                "Any mpv option, one per line, such as deband=yes or tone-mapping=hable. \
-                 Overrides the settings above.",
-            );
+        let conf = match &self.mpv_conf {
+            Ok(state) => SettingItem::new("mpv.conf", SettingField::code(state.clone()))
+                .description(
+                    "Any mpv option, one per line, such as deband=yes or \
+                     tone-mapping=hable. Overrides the settings above.",
+                ),
+            Err(why) => SettingItem::new("mpv.conf", SettingField::Note).description(why.clone()),
+        };
         SettingGroup::new()
             .title("mpv")
             .description("Applies from the next playback.")

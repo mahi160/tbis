@@ -61,8 +61,16 @@ pub fn is_unencrypted_remote(server: &str) -> bool {
 }
 
 fn auth_header(device_id: &str, token: Option<&str>) -> String {
+    // `platform` builds for these three only
+    let device = if cfg!(target_os = "macos") {
+        "Mac"
+    } else if cfg!(windows) {
+        "Windows"
+    } else {
+        "Linux"
+    };
     let mut header = format!(
-        r#"MediaBrowser Client="tbis", Device="Mac", DeviceId="{device_id}", Version="{}""#,
+        r#"MediaBrowser Client="tbis", Device="{device}", DeviceId="{device_id}", Version="{}""#,
         env!("CARGO_PKG_VERSION")
     );
     if let Some(token) = token {
@@ -125,10 +133,78 @@ impl std::fmt::Display for SessionExpired {
 impl std::error::Error for SessionExpired {}
 
 #[cfg(test)]
-mod tests {
-    use super::{is_unencrypted_remote, normalize_server};
-    use std::io::{Read as _, Write as _};
+pub(crate) mod tests {
+    use super::{Api, Session, is_unencrypted_remote, normalize_server};
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
     use std::net::TcpListener;
+    use std::sync::Arc;
+
+    #[derive(Clone)]
+    pub(crate) struct Request {
+        pub(crate) method: String,
+        /// Path and query.
+        pub(crate) target: String,
+        pub(crate) body: String,
+    }
+
+    impl Request {
+        /// The JSON body; `Null` when there is none.
+        pub(crate) fn json(&self) -> serde_json::Value {
+            serde_json::from_str(&self.body).unwrap_or_default()
+        }
+    }
+
+    /// Serves one request at a time with `answer`'s status and body; returns its URL.
+    pub(crate) fn scripted_server(
+        mut answer: impl FnMut(&Request) -> (u16, String) + Send + 'static,
+    ) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut reader = BufReader::new(stream.unwrap());
+                let (mut head, mut line, mut length) = (String::new(), String::new(), 0);
+                while reader.read_line(&mut line).unwrap() > 2 {
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse().unwrap();
+                    }
+                    head.push_str(&line);
+                    line.clear();
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let mut words = head.split_whitespace().map(String::from);
+                let request = Request {
+                    method: words.next().unwrap_or_default(),
+                    target: words.next().unwrap_or_default(),
+                    body: String::from_utf8(body).unwrap(),
+                };
+                let (status, body) = answer(&request);
+                let response = format!(
+                    "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                reader.get_mut().write_all(response.as_bytes()).unwrap();
+            }
+        });
+        url
+    }
+
+    /// A signed-in client for `server`, and its session-expiry signal.
+    pub(crate) fn api_for(server: &str) -> (Api, futures::channel::mpsc::UnboundedReceiver<()>) {
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let session = Session {
+            server: server.into(),
+            user_id: "user".into(),
+            user_name: "test".into(),
+            token: "test-token".into(),
+        };
+        let http = Arc::new(reqwest_client::ReqwestClient::new());
+        let api = Api::new(http, session, server.into(), "device".into(), tx);
+        (api, rx)
+    }
 
     /// Minimal fake Jellyfin: accepts password "right", or empty for passwordless "guest".
     pub(super) fn fake_server() -> String {
@@ -172,6 +248,20 @@ mod tests {
             }
         });
         format!("{addr}/")
+    }
+
+    #[test]
+    fn client_header_names_this_platform_and_keeps_the_device_id() {
+        let device = match std::env::consts::OS {
+            "macos" => "Mac",
+            "windows" => "Windows",
+            _ => "Linux",
+        };
+        for token in [None, Some("fake-token")] {
+            let header = super::auth_header("stable-id", token);
+            assert!(header.contains(&format!(r#"Device="{device}", DeviceId="stable-id""#)));
+            assert_eq!(header.contains(r#"Token="fake-token""#), token.is_some());
+        }
     }
 
     #[test]

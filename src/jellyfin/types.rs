@@ -149,22 +149,28 @@ impl Item {
     }
 }
 
-/// Format facts of one stream, read for the detail page's media tags.
+/// One audio/video/subtitle stream: format facts for media tags, and what a sidecar
+/// subtitle needs.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct StreamInfo {
+pub(super) struct StreamInfo {
     #[serde(rename = "Type")]
-    kind: String,
+    pub(super) kind: String,
+    #[serde(default)]
+    pub(super) index: i64,
+    #[serde(default)]
+    pub(super) is_external: bool,
+    pub(super) language: Option<String>,
     codec: Option<String>,
     profile: Option<String>,
-    display_title: Option<String>,
+    pub(super) display_title: Option<String>,
     width: Option<i32>,
     height: Option<i32>,
     channels: Option<i32>,
     video_range: Option<String>,
     video_range_type: Option<String>,
     #[serde(default)]
-    is_default: bool,
+    pub(super) is_default: bool,
 }
 
 /// Tags only for formats worth calling out, best first: 4K, HDR kind, premium audio,
@@ -309,55 +315,94 @@ pub struct PlaybackItem {
     pub series_id: Option<String>,
     #[serde(default)]
     pub(super) media_sources: Vec<MediaSource>,
+    /// Which of `media_sources` this play uses; negotiation may move it off the first.
+    #[serde(skip)]
+    pub(super) selected_source: usize,
     #[serde(default)]
     pub user_data: UserData,
     #[serde(default)]
     pub chapters: Vec<Chapter>,
     #[serde(default)]
     trickplay: HashMap<String, HashMap<String, TrickplayInfo>>,
-    #[serde(default)]
-    media_streams: Vec<StreamInfo>,
     /// How this play streams; filled in by `Api::playback_item`.
     #[serde(skip)]
     pub stream: Stream,
 }
 
-/// URL mpv plays, and whether it is a server transcode.
+/// URL mpv plays, and the route it takes.
 #[derive(Clone, Debug, Default)]
 pub struct Stream {
     pub url: String,
-    /// Server's PlaySessionId of a transcode; `None` for direct play.
+    /// Server's PlaySessionId of its ffmpeg job (remux or transcode); `None` for
+    /// direct play.
     pub transcode: Option<String>,
+    /// The server's job is a Direct Stream remux, not a conversion.
+    pub remux: bool,
+    /// Index of the subtitle stream the server draws into a transcode's picture.
+    pub burned: Option<i64>,
+}
+
+impl Stream {
+    /// Jellyfin's `PlayMethod` name for this route.
+    pub fn play_method(&self) -> &'static str {
+        match (&self.transcode, self.remux) {
+            (None, _) => "DirectPlay",
+            (Some(_), true) => "DirectStream",
+            (Some(_), false) => "Transcode",
+        }
+    }
 }
 
 impl PlaybackItem {
-    /// Special format tags shown beside the Player's clock; see `media_tags`.
+    /// Special format tags shown beside the Player's clock; see `media_tags`. None for
+    /// a conversion, which no longer has the file's formats.
     pub fn media_tags(&self) -> Vec<&'static str> {
-        media_tags(&self.media_streams)
+        if self.stream.transcode.is_some() && !self.stream.remux {
+            return Vec::new();
+        }
+        self.source()
+            .map_or_else(Vec::new, |s| media_tags(&s.media_streams))
     }
+
+    /// The playing source's subtitles as Direct Play numbers them: the file's own
+    /// streams first, then the sidecars.
+    pub fn subtitle_streams(&self) -> Vec<SubtitleStream> {
+        let mut streams: Vec<_> = self
+            .source()
+            .into_iter()
+            .flat_map(|source| &source.media_streams)
+            .filter(|s| s.kind == "Subtitle")
+            .map(|s| SubtitleStream {
+                index: s.index,
+                title: s.display_title.clone().unwrap_or_default(),
+                lang: s.language.clone(),
+                external: s.is_external,
+            })
+            .collect();
+        streams.sort_by_key(|s| s.external);
+        streams
+    }
+
+    /// The subtitle stream the server would pick for this user.
+    pub fn default_subtitle_index(&self) -> Option<i64> {
+        self.source()?.default_subtitle_stream_index
+    }
+}
+
+pub struct SubtitleStream {
+    pub index: i64,
+    pub title: String,
+    pub lang: Option<String>,
+    pub external: bool,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub(super) struct MediaSource {
     pub(super) id: String,
+    pub(super) default_subtitle_stream_index: Option<i64>,
     #[serde(default)]
-    pub(super) media_streams: Vec<MediaStream>,
-}
-
-/// One audio/video/subtitle stream of a `MediaSource`; only subtitle fields are read.
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub(super) struct MediaStream {
-    #[serde(rename = "Type")]
-    pub(super) kind: String,
-    pub(super) index: i64,
-    #[serde(default)]
-    pub(super) is_external: bool,
-    #[serde(default)]
-    pub(super) is_default: bool,
-    pub(super) display_title: Option<String>,
-    pub(super) language: Option<String>,
+    pub(super) media_streams: Vec<StreamInfo>,
 }
 
 /// A chapter marker; Jellyfin's own (possibly auto-generated), not mpv's embedded ones --
@@ -426,8 +471,16 @@ pub struct ExternalSubtitle {
 }
 
 impl PlaybackItem {
+    pub(super) fn source(&self) -> Option<&MediaSource> {
+        self.media_sources.get(self.selected_source)
+    }
+
+    pub(super) fn source_position(&self, id: &str) -> Option<usize> {
+        self.media_sources.iter().position(|m| m.id == id)
+    }
+
     pub fn media_source_id(&self) -> &str {
-        self.media_sources.first().map_or(&self.id, |m| &m.id)
+        self.source().map_or(&self.id, |m| &m.id)
     }
 
     pub fn resume_seconds(&self) -> f64 {
@@ -508,6 +561,26 @@ mod tests {
             "S04E15 · Show - S04E15 - "
         );
         assert_eq!(label("Pilot", 1, 1), "S01E01 · Pilot");
+    }
+
+    #[test]
+    fn a_converted_stream_claims_none_of_the_files_formats() {
+        let mut item: super::PlaybackItem = serde_json::from_value(serde_json::json!({
+            "Id": "m",
+            "MediaSources": [{"Id": "m", "MediaStreams": [
+                {"Type": "Video", "Width": 3840, "Height": 1600, "VideoRangeType": "HDR10"},
+            ]}]
+        }))
+        .unwrap();
+        for (transcode, remux, tags) in [
+            (false, false, &["4K", "HDR10"][..]),
+            (true, true, &["4K", "HDR10"]),
+            (true, false, &[]),
+        ] {
+            item.stream.transcode = transcode.then(|| "job".into());
+            item.stream.remux = remux;
+            assert_eq!(item.media_tags(), tags);
+        }
     }
 
     #[test]

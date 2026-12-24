@@ -1,15 +1,19 @@
-//! Video Player. Split by concern: this file is lifecycle (open/load/close/quit) and
-//! the `PlayerView` type itself; [`playback`] is the current item's state and its
-//! server reports; [`controls`] is the actions, overlays and `Render` impl, with the
-//! top and bottom bars and their menus in `controls::chrome`;
-//! [`clock`] is the small pure time-formatting helpers; [`pip`] is Picture-in-Picture.
+//! Video Player. Split by concern: this file is lifecycle (open/load/close) and
+//! the `PlayerView` type itself; [`playback`] is the current item's state;
+//! [`report`] is the queue of server reports; [`controls`] is the actions, overlays
+//! and `Render` impl, with the top and bottom bars and their menus in
+//! `controls::chrome`;
+//! [`clock`] is the small pure time-formatting helpers; [`pip`] is Picture-in-Picture;
+//! [`scrub`] holds the scrub-preview sprite sheets.
 
 mod clock;
 mod controls;
 mod pip;
 mod playback;
+mod report;
+mod scrub;
+mod subtitles;
 
-use std::future::Future;
 use std::time::Duration;
 
 use futures::StreamExt as _;
@@ -27,6 +31,7 @@ use crate::platform::power::Awake;
 use crate::platform::video::SUPPORTS_PIP;
 use crate::shaders::ShaderProfile;
 use playback::{LOAD_FAILED, Playback, PlayerError, START_FAILED, STOPPED};
+pub use report::Reporter;
 
 actions!(
     player,
@@ -129,6 +134,8 @@ const CLOCK_EVERY: Duration = Duration::from_secs(30);
 
 pub struct PlayerView {
     api: Api,
+    /// The session's report queue, shared with whoever opens the next Player.
+    reports: Reporter,
     mpv: Option<Mpv>,
     playback: Playback,
     /// Picture-in-Picture window currently showing this Player's video.
@@ -181,6 +188,7 @@ impl EventEmitter<Closed> for PlayerView {}
 impl PlayerView {
     pub fn new(
         api: Api,
+        reports: Reporter,
         item: &Item,
         config: &Config,
         window: &mut Window,
@@ -296,6 +304,7 @@ impl PlayerView {
         focus.focus(window, cx);
         let mut this = Self {
             api,
+            reports,
             mpv,
             playback,
             pip: None,
@@ -314,7 +323,7 @@ impl PlayerView {
             wheel: 0.,
             hud: None,
             menu_open: false,
-            track_prefs: config.track_prefs.clone(),
+            track_prefs: config.track_prefs(),
             language: config.language.clone(),
             max_bitrate_mbps: config.max_bitrate_mbps,
             default_bitrate_mbps: config.max_bitrate_mbps,
@@ -350,8 +359,10 @@ impl PlayerView {
         let api = self.api.clone();
         let artwork_url = self.playback.artwork_url.clone();
         let max_mbps = self.max_bitrate_mbps;
+        let (prefs, preferred) = (self.track_prefs.clone(), self.language.clone());
         self.playback._load = cx.spawn(async move |this, cx| {
-            let result = api.playback_item(&item_id, max_mbps).await;
+            let burn = |item: &PlaybackItem| subtitles::burn_in(item, &prefs, &preferred);
+            let result = api.playback_item(&item_id, max_mbps, burn).await;
             let loaded = result.is_ok();
             let series_id = result.as_ref().ok().and_then(|i| i.series_id.clone());
             if this
@@ -421,34 +432,14 @@ impl PlayerView {
             return;
         };
         let start = start_at.unwrap_or_else(|| item.resume_seconds());
+        // the position until mpv reports one: ending before then must not report 0
+        self.playback.time = start;
         match mpv.load(&item.stream.url, start) {
             Ok(load) => self.playback.load = Some(load),
             Err(err) => self.fail(STOPPED, err),
         }
         self.playback.item = result.ok().map(std::sync::Arc::new);
         cx.notify();
-    }
-
-    /// Best-effort final report for `cx.on_app_quit`: cmd-Q skips `close`/`end_current`,
-    /// so without this Stopped/Played never reaches the server. Sent directly with the
-    /// current session id, bypassing the queued reporter, since its background task
-    /// isn't guaranteed to run during shutdown.
-    pub fn quit_report(&self) -> Option<impl Future<Output = ()> + use<>> {
-        let item = self.playback.item.clone()?;
-        if !self.playback.started {
-            return None;
-        }
-        let api = self.api.clone();
-        let session = self.playback.play_session_id.clone();
-        let (time, paused, finished) = (self.playback.time, self.paused, self.playback.finished);
-        Some(async move {
-            let _ = api
-                .report(Report::Stopped, &item, &session, time, paused)
-                .await;
-            if finished {
-                let _ = api.set_played(&item.id, true).await;
-            }
-        })
     }
 
     /// Volume/mute to persist on quit, mirroring what `Closed` carries on a normal close.
@@ -481,13 +472,19 @@ fn fit_video(video: &VideoSize, window: &Window) {
 }
 
 impl PlayerView {
+    /// Ends the load and closes PiP, whose window would outlive the Player. The caller
+    /// then drops the Player.
+    pub fn tear_down(&mut self, cx: &mut App) {
+        self.end_current();
+        self.drop_pip(cx);
+    }
+
     /// Reports stop and asks the app to leave the Player. Tears down mpv on drop.
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if window.is_fullscreen() {
             window.toggle_fullscreen();
         }
-        self.end_current();
-        self.drop_pip(cx);
+        self.tear_down(cx);
         cx.emit(Closed {
             volume: self.volume,
             muted: self.muted,

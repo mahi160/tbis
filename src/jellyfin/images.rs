@@ -13,14 +13,13 @@ impl Api {
         info: &TrickplayInfo,
         tile: i32,
     ) -> String {
+        // trickplay (unlike Images) requires auth: fetch with `image_bytes`, not `img()`
         format!(
-            // img() can't send headers; trickplay (unlike Images) requires auth
-            "{}/Videos/{}/Trickplay/{}/{tile}.jpg?mediaSourceId={}&api_key={}",
+            "{}/Videos/{}/Trickplay/{}/{tile}.jpg?mediaSourceId={}",
             self.server,
             item.id,
             info.width,
-            item.media_source_id(),
-            self.session.token
+            item.media_source_id()
         )
     }
 
@@ -61,7 +60,8 @@ impl Api {
         ))
     }
 
-    /// Raw bytes of an image URL from this API (e.g. Now Playing artwork).
+    /// Raw bytes of an image URL from this API (e.g. Now Playing artwork), fetched
+    /// with the session header.
     pub async fn image_bytes(&self, url: &str) -> Result<Vec<u8>> {
         let request = Request::builder()
             .uri(url)
@@ -156,6 +156,59 @@ mod tests {
                 .as_deref(),
             Some("http://s/Items/i/Images/Logo?maxWidth=800&quality=90&tag=l")
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn scrub_tiles_authenticate_by_header_not_url() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let request = std::thread::spawn(move || {
+            let mut reader = BufReader::new(listener.accept().unwrap().0);
+            let mut head = String::new();
+            while reader.read_line(&mut head).unwrap() > 0 && !head.ends_with("\r\n\r\n") {}
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+            head
+        });
+        let (tx, _rx) = futures::channel::mpsc::unbounded();
+        let session = Session {
+            server: server.clone(),
+            user_id: "u1".into(),
+            user_name: "mahi".into(),
+            token: "fake-token".into(),
+        };
+        let http = Arc::new(crate::http_client());
+        let api = Api::new(http, session, server.clone(), "dev".into(), tx);
+        let item: crate::jellyfin::PlaybackItem =
+            serde_json::from_value(serde_json::json!({"Id": "i"})).unwrap();
+        let info = crate::jellyfin::TrickplayInfo {
+            width: 320,
+            height: 180,
+            tile_width: 10,
+            tile_height: 10,
+            thumbnail_count: 100,
+            interval: 10_000,
+        };
+
+        let url = api.trickplay_tile_url(&item, &info, 3);
+        assert_eq!(
+            url,
+            format!("{server}/Videos/i/Trickplay/320/3.jpg?mediaSourceId=i")
+        );
+        assert_eq!(
+            futures::executor::block_on(api.image_bytes(&url)).unwrap(),
+            b"ok"
+        );
+        let head = request.join().unwrap().to_ascii_lowercase();
+        let (line, headers) = head.split_once("\r\n").unwrap();
+        assert!(!line.contains("fake-token") && !line.contains("api_key"));
+        assert!(headers.contains("authorization: mediabrowser"));
+        assert!(headers.contains(r#"token="fake-token""#));
     }
 
     #[::core::prelude::v1::test]
