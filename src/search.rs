@@ -9,7 +9,7 @@ use gpui_kit::*;
 use crate::components::browse::{self, Cursor, Key, Move, reveal_nested, step};
 use crate::components::button::{VegaSize as _, ghost_button};
 use crate::components::episode::{episode_result, recent_query};
-use crate::components::image_cache::{LruImages, lru_images};
+use crate::components::image_cache::{LruImages, cached_images};
 use crate::components::layout::{card_grid, centered, header_row, poster_columns, scroll_page};
 use crate::components::section::section;
 use crate::components::status::{Status, empty_panel, error_banner, inline_status};
@@ -557,7 +557,8 @@ impl Render for SearchView {
         }
 
         // the view owns the cache, so reopening Search shows images at once
-        image_cache(lru_images(&self.images)).size_full().child(
+        cached_images(
+            &self.images,
             scroll_page("search")
                 .track_scroll(&self.scroll)
                 .gap(gap::group())
@@ -573,6 +574,7 @@ impl Render for SearchView {
                 })
                 .children(sections),
         )
+        .size_full()
     }
 }
 

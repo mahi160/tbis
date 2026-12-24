@@ -9,7 +9,7 @@ use crate::language::same_language;
 
 use super::types::{
     ExternalSubtitle, Item, Kind, Library, PlaybackItem, Segment, SegmentKind, Session, Sort,
-    StreamInfo, ticks_to_seconds,
+    StreamInfo, file_index, ticks_to_seconds,
 };
 use super::{HttpStatus, SessionExpired, auth_header, read_json, read_json_within, send};
 
@@ -444,9 +444,9 @@ fn own_url(server: &str, url: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// Jellyfin's index of the embedded text subtitle mpv calls `ff_index`. Both read the
-/// container's stream order; the track's language, when both sides know it, must
-/// agree too, so a mismatch shows no lines rather than another track's.
+/// Jellyfin's index of the embedded text subtitle mpv calls `ff_index` (see
+/// `file_index`). The track's language, when both sides know it, must agree too, so a
+/// mismatch shows no lines rather than another track's.
 fn embedded_text_subtitle(
     streams: &[StreamInfo],
     ff_index: i64,
@@ -454,7 +454,9 @@ fn embedded_text_subtitle(
 ) -> Option<i64> {
     streams
         .iter()
-        .find(|s| s.kind == "Subtitle" && !s.is_external && s.index == ff_index)
+        .find(|s| {
+            s.kind == "Subtitle" && !s.is_external && file_index(streams, s.index) == ff_index
+        })
         .filter(|s| s.is_text_subtitle_stream)
         .filter(|s| match (s.language.as_deref(), lang) {
             (Some(a), Some(b)) => same_language(a, b),
@@ -515,6 +517,20 @@ mod tests {
         assert_eq!(embedded_text_subtitle(&streams, 3, None), None);
         assert_eq!(embedded_text_subtitle(&streams, 1, None), None);
         assert_eq!(embedded_text_subtitle(&streams, 9, None), None);
+    }
+
+    #[test]
+    fn subtitle_files_numbered_first_do_not_shift_the_embedded_tracks() {
+        let streams: Vec<StreamInfo> = serde_json::from_value(serde_json::json!([
+            {"Type": "Subtitle", "Index": 0, "IsExternal": true, "IsTextSubtitleStream": true},
+            {"Type": "Video", "Index": 1},
+            {"Type": "Subtitle", "Index": 2, "IsTextSubtitleStream": true, "Language": "eng"},
+            {"Type": "Subtitle", "Index": 3, "IsTextSubtitleStream": true, "Language": "eng"},
+        ]))
+        .unwrap();
+        // mpv does not count the file beside the video, so the server's 2 is its 1
+        assert_eq!(embedded_text_subtitle(&streams, 1, Some("eng")), Some(2));
+        assert_eq!(embedded_text_subtitle(&streams, 2, Some("eng")), Some(3));
     }
 
     #[test]

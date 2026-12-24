@@ -8,10 +8,10 @@ use gpui_kit::http_client::Method;
 use serde::Deserialize;
 
 use super::api::Api;
-use super::read_json;
 use super::types::{
     Conversion, PlaybackItem, Report, Route, Stream, normalize_id, seconds_to_ticks,
 };
+use super::{Picks, read_json};
 
 /// The Player's quality setting, as negotiated with the server.
 #[derive(Clone, Copy)]
@@ -36,9 +36,9 @@ impl Quality {
         }
     }
 
-    /// PlaybackInfo's request for `item_id` under this quality. `burn` names the
-    /// subtitle stream a capped conversion should draw into the picture.
-    fn request(self, user_id: &str, item_id: &str, burn: Option<i64>) -> serde_json::Value {
+    /// PlaybackInfo's request for `item_id` under this quality. `picks` names the
+    /// streams a capped conversion should carry.
+    fn request(self, user_id: &str, item_id: &str, picks: Picks) -> serde_json::Value {
         let mut body = serde_json::json!({
             "UserId": user_id,
             "MaxStreamingBitrate": self.bitrate(),
@@ -54,7 +54,10 @@ impl Quality {
             // mpv handles subtitles locally; they need not force conversion.
             Self::Original => body["SubtitleStreamIndex"] = (-1).into(),
             Self::Capped(_) => {
-                body["SubtitleStreamIndex"] = burn.unwrap_or(-1).into();
+                if let Some(audio) = picks.audio {
+                    body["AudioStreamIndex"] = audio.into();
+                }
+                body["SubtitleStreamIndex"] = picks.subtitle.unwrap_or(-1).into();
                 // text tracks too: a conversion carries no subtitle tracks of its own
                 body["AlwaysBurnInSubtitleWhenTranscoding"] = true.into();
             }
@@ -160,13 +163,13 @@ struct NegotiatedSource {
 
 impl Api {
     /// Play details and an approved route for the item's own file. `max_mbps: None` is
-    /// Original: no client bitrate cap. Under a cap, `burn` picks the subtitle stream a
-    /// conversion should draw into the picture.
+    /// Original: no client bitrate cap. Under a cap, `picks` chooses the streams a
+    /// conversion should carry: it holds one audio track, and its subtitle is drawn in.
     pub async fn playback_item(
         &self,
         item_id: &str,
         max_mbps: Option<u32>,
-        burn: impl FnOnce(&PlaybackItem) -> Option<i64>,
+        picks: impl FnOnce(&PlaybackItem) -> Picks,
     ) -> Result<PlaybackItem> {
         let mut item: PlaybackItem = self
             .get(&format!(
@@ -177,9 +180,9 @@ impl Api {
         if item.id != item_id || item.source().is_none() {
             bail!("The requested version of this item is unavailable");
         }
-        let burn = max_mbps.and_then(|_| burn(&item));
+        let picks = max_mbps.map(|_| picks(&item)).unwrap_or_default();
         item.stream = self
-            .negotiate_stream(&item.id, Quality::from_mbps(max_mbps), burn)
+            .negotiate_stream(&item.id, Quality::from_mbps(max_mbps), picks)
             .await?;
         Ok(item)
     }
@@ -190,9 +193,9 @@ impl Api {
         &self,
         item_id: &str,
         quality: Quality,
-        burn: Option<i64>,
+        picks: Picks,
     ) -> Result<Stream> {
-        let body = quality.request(&self.session.user_id, item_id, burn);
+        let body = quality.request(&self.session.user_id, item_id, picks);
         let path = format!("/Items/{item_id}/PlaybackInfo");
         let request = self.json_request(Method::POST, &path, body)?;
         let info: PlaybackInfoResult = read_json(self.send(request).await?).await?;
@@ -221,7 +224,7 @@ impl Api {
             url: url.into(),
             session_id: session,
             route: Route::Server(conversion),
-            drawn: quality.bitrate().map(|_| burn),
+            drawn: quality.bitrate().map(|_| picks.subtitle),
         })
     }
 
@@ -375,6 +378,7 @@ fn conversion(query: &HashMap<String, String>, path: &str, quality: Quality) -> 
 #[cfg(test)]
 mod tests {
     use super::Api;
+    use crate::jellyfin::Picks;
     use crate::jellyfin::{Conversion, PlaybackItem, Report, Route, Session};
     use std::sync::Arc;
 
@@ -476,6 +480,11 @@ mod tests {
         })
     }
 
+    const PICKS: Picks = Picks {
+        audio: Some(1),
+        subtitle: Some(2),
+    };
+
     #[test]
     fn original_requires_approval_for_the_items_own_file_without_a_client_cap() {
         let (api, requests) = scripted_api(vec![
@@ -486,7 +495,8 @@ mod tests {
             ),
             (204, serde_json::Value::Null),
         ]);
-        let item = futures::executor::block_on(api.playback_item("i", None, |_| None)).unwrap();
+        let item = futures::executor::block_on(api.playback_item("i", None, |_| Picks::default()))
+            .unwrap();
         assert!(next_request(&requests).0.starts_with("GET /Items/i?"));
         let (line, body) = next_request(&requests);
         assert_eq!(line, "POST /Items/i/PlaybackInfo HTTP/1.1");
@@ -532,7 +542,9 @@ mod tests {
                 answer["PlaySessionId"] = session.into();
             }
             let (api, _requests) = scripted_api(vec![(200, item_json(&["i"])), (200, answer)]);
-            let item = futures::executor::block_on(api.playback_item("i", None, |_| None)).unwrap();
+            let item =
+                futures::executor::block_on(api.playback_item("i", None, |_| Picks::default()))
+                    .unwrap();
             assert_eq!(item.stream.session_id.len(), 32, "{session:?}");
         }
     }
@@ -542,9 +554,10 @@ mod tests {
         let (api, requests) =
             scripted_api(vec![(200, item_json(&["other"])), (200, item_json(&[]))]);
         for _ in 0..2 {
-            let err = futures::executor::block_on(api.playback_item("i", None, |_| None))
-                .err()
-                .expect("missing edition must be rejected");
+            let err =
+                futures::executor::block_on(api.playback_item("i", None, |_| Picks::default()))
+                    .err()
+                    .expect("missing edition must be rejected");
             assert_eq!(
                 err.to_string(),
                 "The requested version of this item is unavailable"
@@ -599,7 +612,10 @@ mod tests {
         ];
         for response in cases {
             let (api, requests) = scripted_api(vec![(200, item_json(&["i"])), response]);
-            assert!(futures::executor::block_on(api.playback_item("i", None, |_| None)).is_err());
+            assert!(
+                futures::executor::block_on(api.playback_item("i", None, |_| Picks::default()))
+                    .is_err()
+            );
             next_request(&requests);
             assert_eq!(
                 next_request(&requests).0,
@@ -634,7 +650,7 @@ mod tests {
             let (api, requests) =
                 scripted_api(vec![(200, item_json(&["i"])), (200, server_offer(&path))]);
             let item =
-                futures::executor::block_on(api.playback_item("i", Some(8), |_| Some(2))).unwrap();
+                futures::executor::block_on(api.playback_item("i", Some(8), |_| PICKS)).unwrap();
             assert!(item.stream.url.ends_with(&path));
             assert_eq!(item.stream.route, Route::Server(conversion));
             assert_eq!(item.stream.session_id, "ps");
@@ -642,6 +658,7 @@ mod tests {
             next_request(&requests);
             let body: serde_json::Value = serde_json::from_str(&next_request(&requests).1).unwrap();
             assert_eq!(body["MaxStreamingBitrate"], 8_000_000);
+            assert_eq!(body["AudioStreamIndex"], 1);
             assert_eq!(body["SubtitleStreamIndex"], 2);
             assert_eq!(body["AlwaysBurnInSubtitleWhenTranscoding"], true);
             assert_eq!(item.stream.drawn, Some(Some(2)));
@@ -682,7 +699,8 @@ mod tests {
             let path = format!("/Videos/i/{endpoint}?MediaSourceId=i&PlaySessionId=ps&{hints}");
             let (api, _requests) =
                 scripted_api(vec![(200, item_json(&["i"])), (200, server_offer(&path))]);
-            let result = futures::executor::block_on(api.playback_item("i", None, |_| None));
+            let result =
+                futures::executor::block_on(api.playback_item("i", None, |_| Picks::default()));
             if let Some(expected) = expected {
                 let item = result.unwrap();
                 assert_eq!(item.stream.route, Route::Server(expected));
@@ -704,8 +722,7 @@ mod tests {
             (200, server_offer(path)),
             (204, serde_json::Value::Null),
         ]);
-        let item =
-            futures::executor::block_on(api.playback_item("i", Some(8), |_| Some(2))).unwrap();
+        let item = futures::executor::block_on(api.playback_item("i", Some(8), |_| PICKS)).unwrap();
         futures::executor::block_on(api.stop_encoder(&item)).unwrap();
         next_request(&requests);
         next_request(&requests);

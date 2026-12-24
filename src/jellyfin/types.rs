@@ -451,14 +451,27 @@ impl PlaybackItem {
 
     /// The playing source's subtitles as Direct Play numbers them: the file's own
     /// streams first, then the sidecars.
-    pub fn subtitle_streams(&self) -> Vec<SubtitleStream> {
-        let mut streams: Vec<_> = self
+    pub fn subtitle_streams(&self) -> Vec<ServerStream> {
+        self.streams("Subtitle")
+    }
+
+    /// The playing source's audio streams inside the file, as Direct Play lists them.
+    pub fn audio_streams(&self) -> Vec<ServerStream> {
+        let mut streams = self.streams("Audio");
+        streams.retain(|s| !s.external);
+        streams
+    }
+
+    fn streams(&self, kind: &str) -> Vec<ServerStream> {
+        let all = self
             .source()
-            .into_iter()
-            .flat_map(|source| &source.media_streams)
-            .filter(|s| s.kind == "Subtitle")
-            .map(|s| SubtitleStream {
+            .map_or(&[][..], |source| source.media_streams.as_slice());
+        let mut streams: Vec<_> = all
+            .iter()
+            .filter(|s| s.kind == kind)
+            .map(|s| ServerStream {
                 index: s.index,
+                file_index: (!s.is_external).then(|| file_index(all, s.index)),
                 title: s.display_title.clone().unwrap_or_default(),
                 name: s.title.clone(),
                 lang: s.language.clone(),
@@ -475,8 +488,26 @@ impl PlaybackItem {
     }
 }
 
-pub struct SubtitleStream {
+/// The streams a conversion should carry, by Jellyfin's numbers. No audio leaves the
+/// server's default; no subtitle draws none.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Picks {
+    pub audio: Option<i64>,
+    pub subtitle: Option<i64>,
+}
+
+/// The number mpv gives the file's stream that Jellyfin calls `index`. Jellyfin also
+/// counts the files beside the video, and may number them first.
+pub(super) fn file_index(streams: &[StreamInfo], index: i64) -> i64 {
+    let beside = |s: &&StreamInfo| s.is_external && s.index < index;
+    index - streams.iter().filter(beside).count() as i64
+}
+
+pub struct ServerStream {
+    /// Jellyfin's number, which its requests take.
     pub index: i64,
+    /// mpv's number for a track inside the file.
+    pub file_index: Option<i64>,
     pub title: String,
     /// The container's own title tag.
     pub name: Option<String>,
