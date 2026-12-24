@@ -43,7 +43,7 @@ Decode, name index and a Search needle that matches nothing, median of 9 runs on
 Reading:
 
 - At these sizes the network is the cost. Decode and search give no reason to page (82).
-- The app does not ask for compression and this server offers it: a quarter of the bytes for Movies.
+- The app did not ask for compression and this server offers it: a quarter of the bytes for Movies. It asks for gzip now; its client got compressed replies from this server and unpacked them to the uncompressed size. The limits count unpacked bytes. No new timing was taken in the app.
 - At 807 B per item, a 32 MB cap on the Library response would stop near 40,000 items. A cap on it (90) needs to be far higher than the metadata one.
 - Unavailable: a real Library above 656 items, watch history size, retained memory and refresh-to-poster time (both need the screen, as does 81).
 
