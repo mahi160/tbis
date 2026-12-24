@@ -383,15 +383,9 @@ impl PlayerView {
         let max_mbps = self.max_bitrate_mbps;
         let (prefs, preferred) = (self.track_prefs.clone(), self.language.clone());
         self.playback._load = cx.spawn(async move |this, cx| {
-            let picks = |item: &PlaybackItem| {
-                let subtitle = subtitles::burn_in(item, &prefs, &preferred);
-                let streams = item.subtitle_streams();
-                Picks {
-                    audio: tracks::converted_audio(item, &prefs, &preferred),
-                    subtitle,
-                    loads_apart: (streams.iter())
-                        .any(|s| Some(s.index) == subtitle && s.loads_apart),
-                }
+            let picks = |item: &PlaybackItem| Picks {
+                audio: tracks::converted_audio(item, &prefs, &preferred),
+                subtitle: subtitles::burn_in(item, &prefs, &preferred),
             };
             let result = api.playback_item(&item_id, max_mbps, picks).await;
             let Ok(item) = &result else {
@@ -531,12 +525,7 @@ impl PlayerView {
     /// then drops the Player.
     pub fn tear_down(&mut self, cx: &mut App) {
         self.playback._load = Task::ready(());
-        // the copy of a subtitle track is only good for the load that fetched it
-        if (self.playback.item.as_ref()).is_some_and(|item| item.loaded_apart().is_some()) {
-            let _ = std::fs::remove_file(
-                crate::support_dir::app_support_dir().join(subtitles::LOADED_APART_FILE),
-            );
-        }
+        subtitles::remove_copies(&crate::support_dir::app_support_dir());
         self.end_current();
         self.drop_pip(cx);
     }

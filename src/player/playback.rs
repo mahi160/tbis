@@ -147,6 +147,10 @@ pub(super) struct Playback {
     /// Fails a retried open that never starts.
     retry_timeout: Task<()>,
     pub(super) subtitle_readiness: SubtitleReadiness,
+    /// mpv's own track list, which `tracks` presents.
+    pub(super) mpv_tracks: Vec<Track>,
+    /// The conversion's subtitle being fetched, by stream index; dropping it cancels.
+    pub(super) fetching: Option<(i64, Task<()>)>,
     /// Reading the stream warned or failed at some point during this load.
     read_failed: bool,
     pub(super) finished: bool,
@@ -204,6 +208,8 @@ impl Playback {
             retried_open: false,
             retry_timeout: Task::ready(()),
             subtitle_readiness: SubtitleReadiness::default(),
+            mpv_tracks: Vec::new(),
+            fetching: None,
             read_failed: false,
             finished: false,
             time: 0.,
@@ -309,7 +315,7 @@ impl PlayerView {
             }
             FileEvent::CoreIdle(idle) => self.core_idle = idle,
             FileEvent::Tracks(tracks) => {
-                self.tracks_changed(tracks);
+                self.tracks_changed(tracks, cx);
                 self.sync_lines(cx);
             }
             FileEvent::FileLoaded => {
@@ -336,7 +342,7 @@ impl PlayerView {
                 }
                 self.add_external_subtitles(cx);
             }
-            FileEvent::SubtitleAdded(result) => self.subtitle_added(result),
+            FileEvent::SubtitleAdded(result) => self.subtitle_added(result, cx),
             FileEvent::ReadFailed => {
                 self.playback.read_failed = true;
                 return;
@@ -414,6 +420,8 @@ impl PlayerView {
         self.playback.load = None;
         self.playback.read_failed = false;
         self.playback.tracks.clear();
+        self.playback.mpv_tracks.clear();
+        self.playback.fetching = None;
         self.playback.info_static = None;
         if let Some(load) = self.open(self.playback.time) {
             self.playback.retry_timeout = cx.spawn(async move |this, cx| {

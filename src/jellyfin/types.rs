@@ -183,17 +183,31 @@ pub(super) struct StreamInfo {
 }
 
 impl StreamInfo {
-    /// A `VobSub` track inside the file that declares no canvas size. The server draws it
-    /// on a canvas the size of the picture, which puts the text of a cropped film off
-    /// screen, so the player loads the track itself.
-    fn loads_apart(&self) -> bool {
+    /// Whether the player can load this subtitle itself over a conversion, and how.
+    /// `fonts`: the file carries fonts for its styled tracks. `hd`: its picture is.
+    fn fetched(&self, fonts: bool, hd: bool) -> Option<Fetched> {
+        if self.is_external || !self.supports_external_stream {
+            return None;
+        }
         let codec = self.codec.as_deref().unwrap_or_default();
-        !self.is_external
-            && self.supports_external_stream
-            && self.width.is_none()
-            && ["dvdsub", "dvd_subtitle"]
-                .iter()
-                .any(|vobsub| codec.eq_ignore_ascii_case(vobsub))
+        let is = |names: &[&str]| names.iter().any(|name| codec.eq_ignore_ascii_case(name));
+        if is(&["ass", "ssa"]) {
+            // the fonts stay in the file, so only the server draws these as intended
+            (!fonts).then_some(Fetched::Ass)
+        } else if is(&["dvdsub", "dvd_subtitle"]) {
+            match (self.width, hd) {
+                (Some(_), _) => Some(Fetched::VobSub {
+                    declare_canvas: false,
+                }),
+                // only a 1080p canvas is known to be what no declared size means
+                (None, true) => Some(Fetched::VobSub {
+                    declare_canvas: true,
+                }),
+                (None, false) => None,
+            }
+        } else {
+            self.is_text_subtitle_stream.then_some(Fetched::Srt)
+        }
     }
 }
 
@@ -402,10 +416,8 @@ pub struct Stream {
     pub session_id: String,
     pub route: Route,
     /// Set for a capped conversion, which carries none of the file's subtitle tracks:
-    /// the stream index of the one shown with it, if any.
+    /// the stream index of the one drawn into its picture, if any.
     pub drawn: Option<Option<i64>>,
-    /// The `drawn` track is loaded by the player, not drawn into the picture.
-    pub loads_apart: bool,
     /// The audio stream index a capped conversion holds, when the server names it.
     pub audio: Option<i64>,
 }
@@ -491,6 +503,9 @@ impl PlaybackItem {
         let hd = all
             .iter()
             .any(|s| s.kind == "Video" && s.width.is_some_and(|width| width > 1024));
+        let fonts = self
+            .source()
+            .is_some_and(|source| source.media_attachments.iter().any(Attachment::is_font));
         let mut streams: Vec<_> = all
             .iter()
             .filter(|s| s.kind == kind)
@@ -501,20 +516,11 @@ impl PlaybackItem {
                 name: s.title.clone(),
                 lang: s.language.clone(),
                 external: s.is_external,
-                // only a 1080p canvas is known to be what its absence means
-                loads_apart: s.loads_apart() && hd,
+                fetched: s.fetched(fonts, hd),
             })
             .collect();
         streams.sort_by_key(|s| s.external);
         streams
-    }
-
-    /// The subtitle stream the player is loading itself for this conversion.
-    pub fn loaded_apart(&self) -> Option<i64> {
-        self.stream
-            .drawn
-            .flatten()
-            .filter(|_| self.stream.loads_apart)
     }
 
     /// The subtitle stream the server would pick for this user.
@@ -529,8 +535,6 @@ impl PlaybackItem {
 pub struct Picks {
     pub audio: Option<i64>,
     pub subtitle: Option<i64>,
-    /// The player loads `subtitle` itself: the server is not to draw it.
-    pub loads_apart: bool,
 }
 
 /// The number mpv gives the file's stream that Jellyfin calls `index`. Jellyfin also
@@ -550,8 +554,31 @@ pub struct ServerStream {
     pub name: Option<String>,
     pub lang: Option<String>,
     pub external: bool,
-    /// The player loads it rather than have the server draw it.
-    pub loads_apart: bool,
+    /// Set when the player can load it over a conversion, instead of the server
+    /// drawing it into the picture.
+    pub fetched: Option<Fetched>,
+}
+
+/// The form a subtitle is loaded in over a conversion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fetched {
+    Srt,
+    Ass,
+    /// Image subtitles; `declare_canvas` when the track names no size for them.
+    VobSub {
+        declare_canvas: bool,
+    },
+}
+
+impl Fetched {
+    /// The `Stream.{}` the server is asked for.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Srt => "srt",
+            Self::Ass => "ass",
+            Self::VobSub { .. } => "mks",
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -561,6 +588,22 @@ pub(super) struct MediaSource {
     pub(super) default_subtitle_stream_index: Option<i64>,
     #[serde(default)]
     pub(super) media_streams: Vec<StreamInfo>,
+    #[serde(default)]
+    media_attachments: Vec<Attachment>,
+}
+
+/// A file carried inside the video's container.
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Attachment {
+    mime_type: Option<String>,
+}
+
+impl Attachment {
+    fn is_font(&self) -> bool {
+        let mime = self.mime_type.as_deref().unwrap_or_default();
+        mime.contains("font") || mime.contains("opentype")
+    }
 }
 
 /// A chapter marker; Jellyfin's own (possibly auto-generated), not mpv's embedded ones --

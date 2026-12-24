@@ -4,7 +4,7 @@
 use gpui_kit::Context;
 
 use crate::config::{LanguagePref, TrackKey, TrackPrefs};
-use crate::jellyfin::{ExternalSubtitle, PlaybackItem, Stream, loaded_apart_path};
+use crate::jellyfin::{Fetched, PlaybackItem, Stream};
 use crate::language::same_language;
 use crate::mpv::{Track, TrackKind};
 use crate::support_dir::app_support_dir;
@@ -52,13 +52,28 @@ impl SubtitleReadiness {
 }
 
 impl PlayerView {
-    pub(super) fn tracks_changed(&mut self, tracks: Vec<Track>) {
+    pub(super) fn tracks_changed(&mut self, tracks: Vec<Track>, cx: &mut Context<Self>) {
+        // the fetched track has arrived
+        if (self.playback.fetching.as_ref())
+            .is_some_and(|(index, _)| subtitles::copy(&tracks, *index).is_some())
+        {
+            self.playback.fetching = None;
+        }
+        self.playback.mpv_tracks = tracks;
+        self.relist();
+        self.apply_tracks_if_ready(cx);
+    }
+
+    fn relist(&mut self) {
+        let tracks = self.playback.mpv_tracks.clone();
         self.playback.tracks = match &self.playback.item {
-            Some(item) => subtitles::listed(item, tracks),
+            Some(item) => {
+                let fetching = self.playback.fetching.as_ref().map(|(index, _)| *index);
+                subtitles::listed(item, tracks, fetching)
+            }
             None => tracks,
         };
         self.playback.info_static = None;
-        self.apply_tracks_if_ready();
     }
 
     /// Adds the item's external subtitles, once per load. `sub-add` before FILE_LOADED
@@ -75,69 +90,126 @@ impl PlayerView {
         if !self.playback.subtitle_readiness.begin(subtitles.len()) {
             return;
         }
-        let apart = item
-            .loaded_apart()
-            .map(|index| loaded_apart_path(&item.id, index));
         for sub in subtitles {
-            if apart.as_ref().is_some_and(|path| sub.url.ends_with(path)) {
-                self.add_loaded_apart(sub, load, cx);
-                continue;
-            }
             let Some(mpv) = &self.mpv else {
                 return;
             };
             if let Err(err) =
                 mpv.add_subtitle(&sub.url, &sub.title, &sub.lang, sub.is_default, load)
             {
-                crate::log::write(&format!("external subtitle addition failed: {err}"));
+                logged::<(), _>("add_subtitle", Err(err));
                 self.playback.subtitle_readiness.settle();
             }
         }
-        self.apply_tracks_if_ready();
+        self.apply_tracks_if_ready(cx);
     }
 
-    /// Fetches the track loaded apart, declares its canvas and adds that copy.
-    fn add_loaded_apart(&self, sub: ExternalSubtitle, load: i64, cx: &mut Context<Self>) {
+    /// Shows the conversion's subtitle `index`, which the player loads itself: fetched
+    /// once per load, then switched to like any of mpv's own.
+    fn show_fetched(&mut self, index: i64, cx: &mut Context<Self>) {
+        let (Some(mpv), Some(item), Some(load)) =
+            (&self.mpv, &self.playback.item, self.playback.load)
+        else {
+            return;
+        };
+        if let Some(sid) = subtitles::copy(&self.playback.mpv_tracks, index) {
+            logged(
+                "select_track",
+                mpv.select_track(TrackKind::Subtitle, Some(sid)),
+            );
+            self.playback.fetching = None;
+            return;
+        }
+        if (self.playback.fetching.as_ref()).is_some_and(|(at, _)| *at == index) {
+            return;
+        }
+        let Some(stream) = (item.subtitle_streams().into_iter()).find(|s| s.index == index) else {
+            return;
+        };
+        let Some(format) = stream.fetched else {
+            return;
+        };
+        // nothing shows while it comes
+        logged("select_track", mpv.select_track(TrackKind::Subtitle, None));
+        let url = self.api.subtitle_url(item, index, format.extension());
         let api = self.api.clone();
-        cx.spawn(async move |this, cx| {
-            let fetched = api.bytes(&sub.url).await;
-            let _ = this.update(cx, |this, _| {
-                // a later load owns the track list, and the file, by now
-                let Some(mpv) = this
-                    .mpv
-                    .as_ref()
-                    .filter(|_| this.playback.load == Some(load))
-                else {
+        let task = cx.spawn(async move |this, cx| {
+            let fetched = api.bytes(&url).await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(mpv) = &this.mpv else {
                     return;
                 };
-                let file = app_support_dir().join(subtitles::LOADED_APART_FILE);
+                let file = app_support_dir().join(subtitles::copy_name(index, format));
                 let added = fetched
                     .map_err(|err| err.to_string())
                     .and_then(|mut bytes| {
-                        subtitles::declare_canvas(&mut bytes);
+                        if format
+                            == (Fetched::VobSub {
+                                declare_canvas: true,
+                            })
+                        {
+                            subtitles::declare_canvas(&mut bytes);
+                        }
                         std::fs::write(&file, bytes).map_err(|err| err.to_string())
                     })
                     .and_then(|()| {
                         let file = file.to_string_lossy();
-                        mpv.add_subtitle(&file, &sub.title, &sub.lang, true, load)
+                        let lang = stream.lang.as_deref().unwrap_or_default();
+                        mpv.add_subtitle(&file, &stream.title, lang, true, load)
                     });
                 if let Err(err) = added {
-                    this.subtitle_added(Err(err));
+                    this.subtitle_added(Err(err), cx);
                 }
             });
-        })
-        .detach();
+        });
+        self.playback.fetching = Some((index, task));
     }
 
-    pub(super) fn subtitle_added(&mut self, result: Result<(), String>) {
+    /// A subtitle pick under a bitrate cap, where the list is the file's description
+    /// rather than mpv's tracks.
+    fn select_converted_subtitle(&mut self, id: Option<i64>, cx: &mut Context<Self>) {
+        let Some(item) = &self.playback.item else {
+            return;
+        };
+        let drawn = item.stream.drawn.flatten();
+        let stream = id.and_then(|id| subtitles::own(item, id));
+        let sidecar = subtitles::mpv_id(item, id);
+        // before any reload, which draws what is remembered
+        self.remember_track(TrackKind::Subtitle, id);
+        // only a new stream changes what the server draws into the picture
+        let draw = stream.as_ref().filter(|s| s.fetched.is_none());
+        if draw.map(|s| s.index) != drawn {
+            self.reload_current(cx);
+            return;
+        }
+        match stream.filter(|s| s.fetched.is_some()) {
+            Some(stream) => self.show_fetched(stream.index, cx),
+            None => {
+                self.playback.fetching = None;
+                if let Some(mpv) = &self.mpv {
+                    logged(
+                        "select_track",
+                        mpv.select_track(TrackKind::Subtitle, sidecar),
+                    );
+                }
+            }
+        }
+        self.relist();
+    }
+
+    pub(super) fn subtitle_added(&mut self, result: Result<(), String>, cx: &mut Context<Self>) {
         if let Err(err) = result {
             crate::log::write(&format!("external subtitle addition failed: {err}"));
+            // nothing is coming: stop showing it as picked
+            if self.playback.fetching.take().is_some() {
+                self.relist();
+            }
         }
         self.playback.subtitle_readiness.settle();
-        self.apply_tracks_if_ready();
+        self.apply_tracks_if_ready(cx);
     }
 
-    fn apply_tracks_if_ready(&mut self) {
+    fn apply_tracks_if_ready(&mut self, cx: &mut Context<Self>) {
         let expects_external = (self.playback.item.as_ref())
             .is_some_and(|item| !self.api.external_subtitles(item).is_empty());
         if self
@@ -145,7 +217,7 @@ impl PlayerView {
             .subtitle_readiness
             .take_ready(!self.playback.tracks.is_empty(), expects_external)
         {
-            self.apply_remembered_tracks();
+            self.apply_remembered_tracks(cx);
         }
     }
 
@@ -171,31 +243,16 @@ impl PlayerView {
             return;
         }
         if kind == TrackKind::Subtitle
-            && let Some(item) = &self.playback.item
-            && subtitles::is_loaded_apart(item, id)
+            && (self.playback.item.as_ref()).is_some_and(|item| item.stream.drawn.is_some())
         {
-            self.remember_track(kind, id);
+            self.select_converted_subtitle(id, cx);
             return;
         }
-        let mpv_id = match &self.playback.item {
-            Some(item) if kind == TrackKind::Subtitle => subtitles::mpv_id(item, id),
-            _ => id,
-        };
-        let result = mpv.select_track(kind, mpv_id);
+        let result = mpv.select_track(kind, id);
         let changed = result.is_ok();
         logged("select_track", result);
-        if !changed {
-            return;
-        }
-        // before any reload, which draws what is remembered
-        self.remember_track(kind, id);
-        // only a new stream changes what the server draws into the picture
-        if kind == TrackKind::Subtitle
-            && let Some(item) = &self.playback.item
-            && let Some(drawn) = item.stream.drawn
-            && id.and_then(|id| subtitles::burnable(item, id)) != drawn
-        {
-            self.reload_current(cx);
+        if changed {
+            self.remember_track(kind, id);
         }
     }
 
@@ -299,7 +356,7 @@ impl PlayerView {
     /// this Series' own pick, then Settings' preference, then the app-wide last pick
     /// (a Movie, or a Series never configured, skips the first). Matches mpv's own
     /// current selection otherwise, i.e. does nothing.
-    fn apply_remembered_tracks(&mut self) {
+    fn apply_remembered_tracks(&mut self, cx: &mut Context<Self>) {
         let Some(item) = self.playback.item.clone() else {
             return;
         };
@@ -318,20 +375,28 @@ impl PlayerView {
             logged("select_track", mpv.select_track(TrackKind::Audio, Some(id)));
         }
 
-        let primary = subtitles::wanted(
+        let wanted = subtitles::wanted(
             &self.playback.tracks,
             &item,
             &self.track_prefs,
             &self.language,
-        )
-        // a track drawn into the picture leaves mpv none to add over it
-        .or(item.stream.drawn.flatten().map(|_| None));
-        // a track loaded apart was selected as it was added
-        if let Some(id) = primary.filter(|_| item.loaded_apart().is_none()) {
+        );
+        // with no opinion, a conversion shows the server's default, as Direct Play does
+        let primary = wanted
+            .or_else(|| subtitles::default_entry(&item).map(Some))
+            // a track drawn into the picture leaves mpv none to add over it
+            .or(item.stream.drawn.flatten().map(|_| None));
+        let fetched = (primary.flatten())
+            .filter(|_| item.stream.drawn.is_some())
+            .and_then(|id| subtitles::own(&item, id))
+            .filter(|s| s.fetched.is_some());
+        if let Some(id) = primary.filter(|_| fetched.is_none()) {
             let id = subtitles::mpv_id(&item, id);
             logged("select_track", mpv.select_track(TrackKind::Subtitle, id));
         }
-        if let Some(key) = remembered.and_then(|r| r.secondary_key.as_ref()) {
+        // after the last use of `remembered` and `mpv`
+        let secondary_key = remembered.and_then(|r| r.secondary_key.clone());
+        if let Some(key) = secondary_key.as_ref() {
             let primary = primary.unwrap_or_else(|| {
                 self.playback
                     .tracks
@@ -346,6 +411,10 @@ impl PlayerView {
                 "select_secondary_subtitle",
                 mpv.select_secondary_subtitle(subtitles::mpv_id(&item, secondary)),
             );
+        }
+        if let Some(stream) = fetched {
+            self.show_fetched(stream.index, cx);
+            self.relist();
         }
     }
 
