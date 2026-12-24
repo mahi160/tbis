@@ -98,21 +98,10 @@ pub struct Config {
     pub series_sort: Sort,
     #[serde(default = "full_volume")]
     pub volume: f64,
-    /// Track memory per server URL, then Jellyfin user id (never the token).
+    /// Track memory per server URL, then Jellyfin user id (never the token). The shared
+    /// `track_prefs` map of older versions recorded no owner, so it is not read.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     account_track_prefs: HashMap<String, HashMap<String, TrackPrefs>>,
-    /// The one shared memory of older versions. `load` moves it to the saved session's
-    /// account, or to `unowned_track_prefs` without one.
-    #[serde(
-        default,
-        rename = "track_prefs",
-        skip_serializing_if = "Option::is_none"
-    )]
-    legacy_track_prefs: Option<TrackPrefs>,
-    /// Older memory saved with no session: its owner is unknown, so it is kept on disk
-    /// but never applied.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    unowned_track_prefs: Option<TrackPrefs>,
     #[serde(default)]
     pub muted: bool,
     /// Settings' preferred languages; below per-item/per-Series memory, above the
@@ -449,19 +438,6 @@ impl Config {
                 .insert(session.user_id.clone(), prefs);
         }
     }
-
-    /// Older versions recorded no owner and kept the memory across logouts, so it may
-    /// mix several accounts' picks; all of it goes to the saved session's account.
-    fn claim_legacy_track_prefs(&mut self) {
-        let Some(legacy) = self.legacy_track_prefs.take() else {
-            return;
-        };
-        if self.session.is_some() {
-            self.set_track_prefs(legacy);
-        } else {
-            self.unowned_track_prefs = Some(legacy);
-        }
-    }
 }
 
 fn full_volume() -> f64 {
@@ -480,7 +456,6 @@ fn load_from(path: &Path) -> Config {
     match fs::read(path) {
         Ok(bytes) => match serde_json::from_slice::<Config>(&bytes) {
             Ok(mut config) if !config.device_id.is_empty() => {
-                config.claim_legacy_track_prefs();
                 // an older build's logout left the searches behind
                 if config.session.is_none() {
                     config.recent_searches.clear();
@@ -505,8 +480,6 @@ fn defaults() -> Config {
         series_sort: Sort::default(),
         volume: full_volume(),
         account_track_prefs: HashMap::new(),
-        legacy_track_prefs: None,
-        unowned_track_prefs: None,
         muted: false,
         language: LanguagePref::default(),
         window: None,
@@ -1028,39 +1001,24 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
-    /// A config file as older versions wrote it: one shared `track_prefs` map.
-    fn legacy_file(session: Option<Session>) -> PathBuf {
+    #[test]
+    fn track_memory_without_an_owner_is_discarded() {
         let path = temp_path();
-        let mut json = serde_json::to_value(defaults()).unwrap();
-        json["session"] = serde_json::to_value(session).unwrap();
-        json["track_prefs"] = serde_json::to_value(prefs_with_pick(7)).unwrap();
-        fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
-        path
-    }
+        // older versions' shared map, and where one saved signed out was parked
+        for key in ["track_prefs", "unowned_track_prefs"] {
+            let mut json = serde_json::to_value(signed_in()).unwrap();
+            json[key] = serde_json::to_value(prefs_with_pick(7)).unwrap();
+            fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
 
-    #[test]
-    fn legacy_track_memory_goes_to_the_saved_account_only() {
-        let path = legacy_file(account("http://one", "a"));
-        let mut config = load_from(&path);
-        assert_eq!(picked(&config), Some(7));
-        save_to(&config, &path).unwrap();
-        config = load_from(&path);
-        assert_eq!(picked(&config), Some(7));
-        config.session = account("http://one", "b");
-        assert_eq!(picked(&config), None);
-        fs::remove_file(path).unwrap();
-    }
+            let config = load_from(&path);
 
-    #[test]
-    fn unowned_legacy_track_memory_is_kept_but_never_applied() {
-        let path = legacy_file(None);
-        let mut config = load_from(&path);
-        config.session = account("http://one", "a");
-        assert_eq!(picked(&config), None);
-        save_to(&config, &path).unwrap();
-        assert_eq!(picked(&load_from(&path)), None);
-        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(saved["unowned_track_prefs"]["memory"]["item"]["audio"], 7);
+            assert!(!config.load_failed);
+            assert_eq!(picked(&config), None, "{key}");
+            save_to(&config, &path).unwrap();
+            let saved: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(saved.get(key), None);
+        }
         fs::remove_file(path).unwrap();
     }
 

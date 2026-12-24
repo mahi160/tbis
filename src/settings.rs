@@ -835,7 +835,7 @@ mod tests {
             "series_sort": "Rating",
             "volume": 37.0,
             "muted": true,
-            "track_prefs": {
+            "account_track_prefs": {"http://server": {"user": {
                 "memory": {
                     "episode": {"audio": 2, "subtitle": 3, "subtitle_off": false}
                 },
@@ -859,7 +859,7 @@ mod tests {
                     "subtitle_lang": null,
                     "subtitles_enabled": false
                 }
-            },
+            }}},
             "recent_searches": ["remember this"],
             "window": null,
             "language": {

@@ -334,7 +334,7 @@ impl PlayerView {
                     self.playback.started = true;
                     self.report(Report::Start);
                 }
-                self.add_external_subtitles();
+                self.add_external_subtitles(cx);
             }
             FileEvent::SubtitleAdded(result) => self.subtitle_added(result),
             FileEvent::ReadFailed => {

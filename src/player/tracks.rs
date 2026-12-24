@@ -3,10 +3,11 @@
 
 use gpui_kit::Context;
 
-use crate::config::TrackKey;
-use crate::jellyfin::Stream;
+use crate::config::{LanguagePref, TrackKey, TrackPrefs};
+use crate::jellyfin::{ExternalSubtitle, PlaybackItem, Stream, loaded_apart_path};
 use crate::language::same_language;
 use crate::mpv::{Track, TrackKind};
+use crate::support_dir::app_support_dir;
 
 use super::PlayerView;
 use super::logged;
@@ -63,17 +64,28 @@ impl PlayerView {
     /// Adds the item's external subtitles, once per load. `sub-add` before FILE_LOADED
     /// races the core opening the file (mpv has no current file to attach the track to
     /// yet), so this runs on FILE_LOADED; a repeat one must not double the track menu.
-    pub(super) fn add_external_subtitles(&mut self) {
-        let (Some(mpv), Some(item), Some(load)) =
-            (&self.mpv, &self.playback.item, self.playback.load)
-        else {
+    pub(super) fn add_external_subtitles(&mut self, cx: &mut Context<Self>) {
+        let (Some(item), Some(load)) = (&self.playback.item, self.playback.load) else {
             return;
         };
+        if self.mpv.is_none() {
+            return;
+        }
         let subtitles = self.api.external_subtitles(item);
         if !self.playback.subtitle_readiness.begin(subtitles.len()) {
             return;
         }
+        let apart = item
+            .loaded_apart()
+            .map(|index| loaded_apart_path(&item.id, index));
         for sub in subtitles {
+            if apart.as_ref().is_some_and(|path| sub.url.ends_with(path)) {
+                self.add_loaded_apart(sub, load, cx);
+                continue;
+            }
+            let Some(mpv) = &self.mpv else {
+                return;
+            };
             if let Err(err) =
                 mpv.add_subtitle(&sub.url, &sub.title, &sub.lang, sub.is_default, load)
             {
@@ -82,6 +94,39 @@ impl PlayerView {
             }
         }
         self.apply_tracks_if_ready();
+    }
+
+    /// Fetches the track loaded apart, declares its canvas and adds that copy.
+    fn add_loaded_apart(&self, sub: ExternalSubtitle, load: i64, cx: &mut Context<Self>) {
+        let api = self.api.clone();
+        cx.spawn(async move |this, cx| {
+            let fetched = api.bytes(&sub.url).await;
+            let _ = this.update(cx, |this, _| {
+                // a later load owns the track list, and the file, by now
+                let Some(mpv) = this
+                    .mpv
+                    .as_ref()
+                    .filter(|_| this.playback.load == Some(load))
+                else {
+                    return;
+                };
+                let file = app_support_dir().join(subtitles::LOADED_APART_FILE);
+                let added = fetched
+                    .map_err(|err| err.to_string())
+                    .and_then(|mut bytes| {
+                        subtitles::declare_canvas(&mut bytes);
+                        std::fs::write(&file, bytes).map_err(|err| err.to_string())
+                    })
+                    .and_then(|()| {
+                        let file = file.to_string_lossy();
+                        mpv.add_subtitle(&file, &sub.title, &sub.lang, true, load)
+                    });
+                if let Err(err) = added {
+                    this.subtitle_added(Err(err));
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn subtitle_added(&mut self, result: Result<(), String>) {
@@ -113,6 +158,25 @@ impl PlayerView {
         let Some(mpv) = &self.mpv else {
             return;
         };
+        if kind == TrackKind::Audio
+            && let Some(item) = &self.playback.item
+            && let Some(stream) = id.and_then(|id| subtitles::server_audio(item, id))
+        {
+            // a conversion holds one audio track: another one needs a new stream
+            let carried = item.stream.audio == Some(stream);
+            self.remember_track(kind, id);
+            if !carried {
+                self.reload_current(cx);
+            }
+            return;
+        }
+        if kind == TrackKind::Subtitle
+            && let Some(item) = &self.playback.item
+            && subtitles::is_loaded_apart(item, id)
+        {
+            self.remember_track(kind, id);
+            return;
+        }
         let mpv_id = match &self.playback.item {
             Some(item) if kind == TrackKind::Subtitle => subtitles::mpv_id(item, id),
             _ => id,
@@ -172,13 +236,13 @@ impl PlayerView {
         Some(track_key(
             track,
             &self.playback.tracks,
-            indexed(&item.stream, kind),
+            indexed(&item.stream),
         ))
     }
 
     fn remembered_id(&self, kind: TrackKind, key: &TrackKey) -> Option<i64> {
         let stream = &self.playback.item.as_ref()?.stream;
-        find_track(&self.playback.tracks, kind, key, indexed(stream, kind))
+        find_track(&self.playback.tracks, kind, key, indexed(stream))
     }
 
     /// Records a manual track pick: this exact item's choice, plus (audio always;
@@ -240,25 +304,17 @@ impl PlayerView {
             return;
         };
         let remembered = self.track_prefs.memory.get(&item.id);
-        let series_pref = item
-            .series_id
-            .as_ref()
-            .and_then(|id| self.track_prefs.series.get(id))
-            .cloned();
-        let (preferred, global) = (&self.language, &self.track_prefs.global);
-        let audio_lang = series_pref
-            .as_ref()
-            .and_then(|p| p.audio_lang.clone())
-            .or_else(|| preferred.audio_lang.clone())
-            .or_else(|| global.audio_lang.clone());
         let Some(mpv) = self.mpv.as_ref() else {
             return;
         };
-        let audio = match remembered.and_then(|r| r.audio_key.as_ref()) {
-            Some(key) => self.remembered_id(TrackKind::Audio, key),
-            None => self.track_by_lang(TrackKind::Audio, audio_lang.as_deref()),
-        };
-        if let Some(id) = audio {
+        let audio = wanted_audio(
+            &self.playback.tracks,
+            &item,
+            &self.track_prefs,
+            &self.language,
+        );
+        // a conversion already holds the audio that was asked for
+        if let Some(id) = audio.filter(|id| subtitles::server_audio(&item, *id).is_none()) {
             logged("select_track", mpv.select_track(TrackKind::Audio, Some(id)));
         }
 
@@ -270,7 +326,8 @@ impl PlayerView {
         )
         // a track drawn into the picture leaves mpv none to add over it
         .or(item.stream.drawn.flatten().map(|_| None));
-        if let Some(id) = primary {
+        // a track loaded apart was selected as it was added
+        if let Some(id) = primary.filter(|_| item.loaded_apart().is_none()) {
             let id = subtitles::mpv_id(&item, id);
             logged("select_track", mpv.select_track(TrackKind::Subtitle, id));
         }
@@ -290,10 +347,6 @@ impl PlayerView {
                 mpv.select_secondary_subtitle(subtitles::mpv_id(&item, secondary)),
             );
         }
-    }
-
-    fn track_by_lang(&self, kind: TrackKind, lang: Option<&str>) -> Option<i64> {
-        track_by_lang(&self.playback.tracks, kind, lang)
     }
 
     pub(super) fn toggle_subtitle(&mut self, cx: &mut Context<Self>) {
@@ -357,10 +410,48 @@ impl PlayerView {
     }
 }
 
-/// Whether `kind`'s stream indexes in `stream` are the file's own: the unchanged file,
-/// or the subtitles listed for a conversion, which are read from the file's description.
-pub(super) fn indexed(stream: &Stream, kind: TrackKind) -> bool {
-    stream.route.uses_source_indexes() || kind == TrackKind::Subtitle && stream.drawn.is_some()
+/// The audio this item's remembered pick, else a language preference, asks for; `None`
+/// leaves what is playing. The language comes from this Series' own pick, then
+/// Settings, then the app-wide last pick.
+fn wanted_audio(
+    tracks: &[Track],
+    item: &PlaybackItem,
+    prefs: &TrackPrefs,
+    preferred: &LanguagePref,
+) -> Option<i64> {
+    if let Some(key) = (prefs.memory.get(&item.id)).and_then(|c| c.audio_key.as_ref()) {
+        let by_index = indexed(&item.stream);
+        return find_track(tracks, TrackKind::Audio, key, by_index);
+    }
+    let series = (item.series_id.as_ref()).and_then(|id| prefs.series.get(id));
+    let lang = series
+        .and_then(|p| p.audio_lang.as_deref())
+        .or(preferred.audio_lang.as_deref())
+        .or(prefs.global.audio_lang.as_deref());
+    track_by_lang(tracks, TrackKind::Audio, lang)
+}
+
+/// The stream index of the audio a conversion should carry; `None` for the server's
+/// default.
+pub(super) fn converted_audio(
+    item: &PlaybackItem,
+    prefs: &TrackPrefs,
+    preferred: &LanguagePref,
+) -> Option<i64> {
+    let streams = item.audio_streams();
+    let tracks: Vec<Track> = (1..)
+        .zip(&streams)
+        .map(|(id, stream)| subtitles::track(TrackKind::Audio, id, stream, false))
+        .collect();
+    let id = wanted_audio(&tracks, item, prefs, preferred)?;
+    let at = usize::try_from(id - 1).ok()?;
+    streams.get(at).map(|stream| stream.index)
+}
+
+/// Whether the listed stream indexes are the file's own: the unchanged file, or a
+/// conversion's lists, which are read from the file's description.
+pub(super) fn indexed(stream: &Stream) -> bool {
+    stream.route.uses_source_indexes() || stream.drawn.is_some()
 }
 
 pub(super) fn track_by_lang(tracks: &[Track], kind: TrackKind, lang: Option<&str>) -> Option<i64> {
@@ -421,7 +512,8 @@ pub(super) fn find_track(
 
 #[cfg(test)]
 mod tests {
-    use super::{SubtitleReadiness, find_track, track_key};
+    use super::{SubtitleReadiness, converted_audio, find_track, track_key};
+    use crate::config::{LanguagePref, TrackChoice, TrackKey, TrackPrefs};
     use crate::mpv::{FileEvent, MpvEvent, Track, TrackKind};
 
     fn audio(id: i64, index: i64, title: Option<&str>) -> Track {
@@ -436,6 +528,45 @@ mod tests {
             external: None,
             ff_index: Some(index),
         }
+    }
+
+    #[test]
+    fn a_conversion_carries_the_picked_audio_else_the_preferred_language() {
+        // the subtitle file is numbered first, so the server is one ahead of mpv
+        let item = serde_json::from_value(serde_json::json!({
+            "Id": "m",
+            "MediaSources": [{"Id": "m", "MediaStreams": [
+                {"Type": "Subtitle", "Index": 0, "IsExternal": true},
+                {"Type": "Video", "Index": 1},
+                {"Type": "Audio", "Index": 2, "Language": "eng", "IsDefault": true},
+                {"Type": "Audio", "Index": 3, "Language": "fre"},
+            ]}]
+        }))
+        .unwrap();
+        let french = LanguagePref {
+            audio_lang: Some("fra".into()),
+            ..Default::default()
+        };
+        let none = TrackPrefs::default();
+        assert_eq!(
+            converted_audio(&item, &none, &LanguagePref::default()),
+            None
+        );
+        assert_eq!(converted_audio(&item, &none, &french), Some(3));
+
+        // a pick of mpv's stream 1, the English track, outranks the preference
+        let mut picked = TrackPrefs::default();
+        let choice = TrackChoice {
+            audio_key: Some(TrackKey {
+                source_index: Some(1),
+                title: None,
+                lang: Some("eng".into()),
+                external: false,
+            }),
+            ..Default::default()
+        };
+        picked.memory.insert("m".into(), choice);
+        assert_eq!(converted_audio(&item, &picked, &french), Some(2));
     }
 
     #[test]
