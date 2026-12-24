@@ -1,8 +1,10 @@
-use std::ffi::OsStr;
+use std::ffi::{CString, OsStr};
+use std::io;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, anyhow, ensure};
 
 use crate::update::Installed;
 
@@ -24,7 +26,8 @@ pub fn installed() -> Option<Box<dyn Installed>> {
 }
 
 /// Removes staging folders an earlier update left beside `bundle` (it crashed or was
-/// killed mid-update), except one holding the only backup of the app.
+/// killed mid-update), except one holding the only backup of the app, which versions
+/// that moved the app aside before replacing it could leave.
 pub(super) fn clean_up_stale_staging(bundle: &Path) {
     let Some(parent) = bundle.parent() else {
         return;
@@ -81,7 +84,7 @@ fn create_staging(parent: &Path) -> Result<PathBuf> {
     Ok(staging)
 }
 
-/// Removes `staging` unless it holds `old.app`, the app's only backup after a failed rollback.
+/// Removes `staging` unless it holds `old.app`, an older version's only backup of the app.
 fn cleanup_staging(staging: &Path) {
     if matches!(staging.join("old.app").try_exists(), Ok(false))
         && let Err(err) = std::fs::remove_dir_all(staging)
@@ -109,33 +112,34 @@ fn swap_in(bundle: &Path, staging: &Path, zip: &[u8]) -> Result<()> {
     ];
     run("codesign", &verify).context("downloaded app failed its signature check")?;
 
-    replace_bundle(bundle, staging, |from, to| std::fs::rename(from, to))
+    replace_bundle(bundle, staging, swap)
 }
 
+/// Exchanges the downloaded app and the installed one in a single step, so an
+/// interruption leaves a whole app in place. The old one ends up in `staging`.
 fn replace_bundle(
     bundle: &Path,
     staging: &Path,
-    rename: impl Fn(&Path, &Path) -> std::io::Result<()>,
+    swap: impl Fn(&Path, &Path) -> io::Result<()>,
 ) -> Result<()> {
-    let new = staging.join("tbis.app");
-    let old = staging.join("old.app");
-    rename(bundle, &old).context("can't move the current app aside")?;
-    if let Err(err) = rename(&new, bundle) {
-        if let Err(rollback_err) = rename(&old, bundle) {
-            bail!(
-                "can't move the new app into place: {err}; rollback failed: {rollback_err}; current app backup is at {}",
-                old.display()
-            );
-        }
-        bail!("can't move the new app into place: {err}");
+    swap(&staging.join("tbis.app"), bundle).map_err(|err| {
+        // only some filesystems can swap; anything less risks leaving no app at all
+        let hint = match err.raw_os_error() {
+            Some(libc::ENOTSUP) => " (this disk can't; download the new version instead)",
+            _ => "",
+        };
+        anyhow!("can't swap the new app into place{hint}: {err}")
+    })
+}
+
+fn swap(a: &Path, b: &Path) -> io::Result<()> {
+    let c_path = |path: &Path| CString::new(path.as_os_str().as_bytes());
+    let (a, b) = (c_path(a)?, c_path(b)?);
+    // SAFETY: both are NUL-terminated paths that outlive the call
+    match unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
     }
-    if let Err(err) = std::fs::remove_dir_all(&old) {
-        crate::log::write(&format!(
-            "new app installed, but old app backup at {} could not be removed: {err}",
-            old.display()
-        ));
-    }
-    Ok(())
 }
 
 fn run(program: &str, args: &[&OsStr]) -> Result<String> {
@@ -150,8 +154,7 @@ fn run(program: &str, args: &[&OsStr]) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{clean_up_stale_staging, cleanup_staging, create_staging, replace_bundle};
-    use std::cell::Cell;
+    use super::{clean_up_stale_staging, cleanup_staging, create_staging, replace_bundle, swap};
     use std::fs;
     use std::io;
     use std::path::{Path, PathBuf};
@@ -188,78 +191,46 @@ mod tests {
         }
     }
 
-    fn replace_with_failures(bundles: &Bundles, failures: &[usize]) -> anyhow::Result<()> {
-        let calls = Cell::new(0);
-        replace_bundle(
-            &bundles.bundle,
-            &bundles.staging,
-            |from: &Path, to: &Path| {
-                let call = calls.get() + 1;
-                calls.set(call);
-                if failures.contains(&call) {
-                    Err(io::Error::other(format!("rename {call} failed")))
-                } else {
-                    fs::rename(from, to)
-                }
-            },
-        )
+    fn version_at(bundle: &Path) -> String {
+        fs::read_to_string(bundle.join("version")).unwrap()
     }
 
     #[test]
-    fn replacement_succeeds_and_cleans_staging() {
+    fn replacement_swaps_the_apps_and_cleans_staging() {
         let bundles = Bundles::new();
-        replace_with_failures(&bundles, &[]).unwrap();
+        replace_bundle(&bundles.bundle, &bundles.staging, swap).unwrap();
+        // both apps stay whole until the staging goes
+        assert_eq!(version_at(&bundles.bundle), "new");
+        assert_eq!(version_at(&bundles.staging.join("tbis.app")), "old");
         cleanup_staging(&bundles.staging);
-        assert_eq!(
-            fs::read_to_string(bundles.bundle.join("version")).unwrap(),
-            "new"
-        );
         assert!(!bundles.staging.exists());
     }
 
     #[test]
-    fn failure_moving_current_app_leaves_it_intact() {
+    fn an_interruption_after_the_swap_is_cleared_at_the_next_start() {
         let bundles = Bundles::new();
-        let err = replace_with_failures(&bundles, &[1]).unwrap_err();
-        assert!(err.to_string().contains("can't move the current app aside"));
-        cleanup_staging(&bundles.staging);
-        assert_eq!(
-            fs::read_to_string(bundles.bundle.join("version")).unwrap(),
-            "old"
-        );
+        replace_bundle(&bundles.bundle, &bundles.staging, swap).unwrap();
+        clean_up_stale_staging(&bundles.bundle);
+        assert_eq!(version_at(&bundles.bundle), "new");
         assert!(!bundles.staging.exists());
     }
 
     #[test]
-    fn failed_replacement_restores_current_app() {
-        let bundles = Bundles::new();
-        let err = replace_with_failures(&bundles, &[2]).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("can't move the new app into place")
-        );
-        cleanup_staging(&bundles.staging);
-        assert_eq!(
-            fs::read_to_string(bundles.bundle.join("version")).unwrap(),
-            "old"
-        );
-        assert!(!bundles.staging.exists());
-    }
-
-    #[test]
-    fn failed_rollback_preserves_backup_through_cleanup_and_retry() {
-        let bundles = Bundles::new();
-        let backup = bundles.staging.join("old.app");
-        let err = replace_with_failures(&bundles, &[2, 3]).unwrap_err();
-        let message = err.to_string();
-        assert!(message.contains("rename 2 failed"));
-        assert!(message.contains("rename 3 failed"));
-        assert!(message.contains(&backup.display().to_string()));
-        cleanup_staging(&bundles.staging);
-        let retry = create_staging(&bundles.root).unwrap();
-        cleanup_staging(&retry);
-        assert_eq!(fs::read_to_string(backup.join("version")).unwrap(), "old");
-        assert!(!bundles.bundle.exists());
+    fn a_failed_swap_leaves_the_current_app() {
+        for code in [libc::EACCES, libc::ENOTSUP] {
+            let bundles = Bundles::new();
+            let err = replace_bundle(&bundles.bundle, &bundles.staging, |_, _| {
+                Err(io::Error::from_raw_os_error(code))
+            })
+            .unwrap_err();
+            assert_eq!(
+                err.to_string().contains("download the new version"),
+                code == libc::ENOTSUP
+            );
+            cleanup_staging(&bundles.staging);
+            assert_eq!(version_at(&bundles.bundle), "old");
+            assert!(!bundles.staging.exists());
+        }
     }
 
     #[test]

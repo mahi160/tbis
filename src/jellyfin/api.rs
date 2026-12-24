@@ -5,11 +5,13 @@ use futures::channel::mpsc::UnboundedSender;
 use gpui_kit::http_client::{AsyncBody, HttpClient, Method, Request, Response};
 use serde::{Deserialize, de::DeserializeOwned};
 
+use crate::language::same_language;
+
 use super::types::{
-    ExternalSubtitle, Item, Kind, Library, MediaStream, PlaybackItem, Segment, SegmentKind,
-    Session, Sort, ticks_to_seconds,
+    ExternalSubtitle, Item, Kind, Library, PlaybackItem, Segment, SegmentKind, Session, Sort,
+    StreamInfo, ticks_to_seconds,
 };
-use super::{HttpStatus, SessionExpired, auth_header, read_json, send};
+use super::{HttpStatus, SessionExpired, auth_header, read_json, read_json_within, send};
 
 /// Tags needed by `Api::wide_image_url`.
 const WIDE_IMAGES: &str = "EnableImageTypes=Primary,Thumb,Backdrop&ImageTypeLimit=1";
@@ -126,6 +128,16 @@ impl Api {
         read_json(self.send(request).await?).await
     }
 
+    /// `get` for every item of a Library or of the watch history, whose size nothing
+    /// caps: no limit until real ones are measured.
+    async fn get_collection(&self, path_and_query: &str) -> Result<ItemsResult> {
+        let request = Request::builder()
+            .uri(format!("{}{path_and_query}", self.server))
+            .header("Authorization", self.auth_header())
+            .body(AsyncBody::empty())?;
+        read_json_within(self.send(request).await?, u64::MAX).await
+    }
+
     pub(super) async fn request(
         &self,
         method: Method,
@@ -157,12 +169,16 @@ impl Api {
 
     /// `items` asking for the image tags `images` names instead of the poster's.
     async fn items_with(&self, kind: Kind, images: &str, extra: &str) -> Result<Vec<Item>> {
-        let query = format!(
+        let query = self.items_path(kind, images, extra);
+        Ok(self.get::<ItemsResult>(&query).await?.items)
+    }
+
+    fn items_path(&self, kind: Kind, images: &str, extra: &str) -> String {
+        format!(
             "/Items?userId={}&IncludeItemTypes={}&Recursive=true&Fields=ProductionYear&{images}&{extra}",
             self.session.user_id,
             kind.as_str(),
-        );
-        Ok(self.get::<ItemsResult>(&query).await?.items)
+        )
     }
 
     pub fn auth_header(&self) -> String {
@@ -280,7 +296,8 @@ impl Api {
         sort: Sort,
         within: Option<&Library>,
     ) -> Result<Vec<Item>> {
-        self.items(kind, &library_query(kind, sort, within)).await
+        let query = self.items_path(kind, POSTER_IMAGES, &library_query(kind, sort, within));
+        Ok(self.get_collection(&query).await?.items)
     }
 
     /// Random items of `kind` (Movies and Series when `None`) that have a backdrop, for
@@ -300,7 +317,7 @@ impl Api {
             "/Items?userId={}&Recursive=true&IncludeItemTypes=Movie,Episode&Filters=IsPlayed&EnableImages=false",
             self.session.user_id
         );
-        Ok(self.get::<ItemsResult>(&path).await?.items)
+        Ok(self.get_collection(&path).await?.items)
     }
 
     /// Any item with its overview.
@@ -381,8 +398,10 @@ impl Api {
 
     /// Unplayed items of one kind, newest first (Series by newest Episode).
     pub async fn latest_unplayed(&self, kind: Kind, limit: usize) -> Result<Vec<Item>> {
-        self.items(
+        self.items_with(
             kind,
+            // the hero shows these before their full details arrive
+            HERO_IMAGES,
             &format!(
                 "isPlayed=false&Limit={limit}&{}",
                 Sort::DateAdded.query(kind)
@@ -429,7 +448,7 @@ fn own_url(server: &str, url: &str) -> bool {
 /// container's stream order; the track's language, when both sides know it, must
 /// agree too, so a mismatch shows no lines rather than another track's.
 fn embedded_text_subtitle(
-    streams: &[MediaStream],
+    streams: &[StreamInfo],
     ff_index: i64,
     lang: Option<&str>,
 ) -> Option<i64> {
@@ -438,7 +457,7 @@ fn embedded_text_subtitle(
         .find(|s| s.kind == "Subtitle" && !s.is_external && s.index == ff_index)
         .filter(|s| s.is_text_subtitle_stream)
         .filter(|s| match (s.language.as_deref(), lang) {
-            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            (Some(a), Some(b)) => same_language(a, b),
             _ => true,
         })
         .map(|s| s.index)
@@ -456,7 +475,7 @@ fn library_query(kind: Kind, sort: Sort, within: Option<&Library>) -> String {
 mod tests {
     use super::{Api, UserViewsResult, embedded_text_subtitle, library_query, own_url};
     use crate::jellyfin::tests::fake_server;
-    use crate::jellyfin::types::MediaStream;
+    use crate::jellyfin::types::StreamInfo;
     use crate::jellyfin::{
         Item, Kind, Library, Person, PlaybackItem, Segment, SegmentKind, Session, SessionExpired,
         Sort, TrickplayInfo,
@@ -478,7 +497,7 @@ mod tests {
 
     #[test]
     fn embedded_subtitle_matches_index_text_and_language() {
-        let streams: Vec<MediaStream> = serde_json::from_value(serde_json::json!([
+        let streams: Vec<StreamInfo> = serde_json::from_value(serde_json::json!([
             {"Type": "Audio", "Index": 1},
             {"Type": "Subtitle", "Index": 2, "IsTextSubtitleStream": true, "Language": "eng"},
             {"Type": "Subtitle", "Index": 3, "IsTextSubtitleStream": false},
@@ -487,6 +506,8 @@ mod tests {
         .unwrap();
         assert_eq!(embedded_text_subtitle(&streams, 2, Some("ENG")), Some(2));
         assert_eq!(embedded_text_subtitle(&streams, 2, None), Some(2));
+        // mpv and the server may name one language differently
+        assert_eq!(embedded_text_subtitle(&streams, 2, Some("en")), Some(2));
         assert_eq!(embedded_text_subtitle(&streams, 4, Some("fre")), Some(4));
         // the indexes disagree on what this track is
         assert_eq!(embedded_text_subtitle(&streams, 2, Some("fre")), None);

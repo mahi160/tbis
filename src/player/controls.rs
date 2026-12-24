@@ -3,20 +3,19 @@
 
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::slider::SliderEvent;
-use gpui_kit::component::{Icon, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, WindowExt as _, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::components::button::{VegaSize as _, button, ghost_button, primary_button, round_icon};
-use crate::components::status::{Tone, error_panel};
+use crate::components::OnClick;
+use crate::components::button::{VegaSize as _, button, round_icon};
 use crate::components::subtitle_sync::SYNC_CONTEXT;
-use crate::components::typography::{caption, strong};
 use crate::components::video::{
-    bottom_bar, info_panel, overlay_announcement, overlay_banner, overlay_card, overlay_corner,
-    overlay_spinner, video_surface,
+    bottom_bar, info_panel, overlay_announcement, overlay_corner, overlay_spinner, pip_notice,
+    playback_error, up_next_card, video_surface,
 };
 use crate::config::SeekSteps;
-use crate::design::{self, gap, overlay};
+use crate::design::overlay;
 use crate::jellyfin::SegmentKind;
 use crate::mpv::TrackKind;
 use crate::now_playing::{Info, NowPlaying, RemoteCommand};
@@ -29,12 +28,12 @@ mod chrome;
 use super::{
     AUDIO_DELAY_STEP, AudioDelayEarlier, AudioDelayLater, CONTEXT, ChapterNext, ChapterPrev,
     CycleAudio, CycleShaders, CycleSubtitle, Escape, FrameBack, FrameForward, HIDE_CONTROLS_AFTER,
-    NextEpisode, PlayNext, PlayerView, PreviousEpisode, SUB_DELAY_STEP, SUB_DELAY_STEP_LONG,
-    Screenshot, SeekBack, SeekBackLong, SeekBackNudge, SeekForward, SeekForwardLong,
-    SeekForwardNudge, SkipSegment, SpeedDown, SpeedReset, SpeedUp, SubDelayEarlier,
-    SubDelayEarlierLong, SubDelayLater, SubDelayLaterLong, ToggleFullscreen, ToggleMute,
-    TogglePause, TogglePip, TogglePlaybackInfo, ToggleSubtitle, VOLUME_STEP, VolumeDown, VolumeUp,
-    hide_cursor,
+    NextEpisode, PlayNext, PlayerView, PreviousEpisode, RevealControls, SUB_DELAY_STEP,
+    SUB_DELAY_STEP_LONG, Screenshot, SeekBack, SeekBackLong, SeekBackNudge, SeekForward,
+    SeekForwardLong, SeekForwardNudge, SkipSegment, SpeedDown, SpeedReset, SpeedUp,
+    SubDelayEarlier, SubDelayEarlierLong, SubDelayLater, SubDelayLaterLong, ToggleFullscreen,
+    ToggleMute, TogglePause, TogglePip, TogglePlaybackInfo, ToggleSubtitle, VOLUME_STEP,
+    VolumeDown, VolumeUp, hide_cursor,
 };
 use crate::platform::video::SUPPORTS_PIP;
 
@@ -123,9 +122,19 @@ impl PlayerView {
     }
 
     /// Controls keep focus on the Player so Space etc. never re-trigger a clicked button.
-    pub(super) fn refocus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn refocus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
         self.show_controls(window, cx);
+    }
+
+    /// Whether a Space or Enter shortcut is the Player's. A control the keyboard is on
+    /// keeps the key for itself; clicks never leave focus on one (sliders: `keeping_focus`).
+    fn surface_key(&self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let on_surface = self.focus.is_focused(window);
+        if !on_surface {
+            cx.propagate();
+        }
+        on_surface
     }
 
     fn pause_toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -220,12 +229,12 @@ impl PlayerView {
     }
 
     fn cycle_audio(&mut self, _: &CycleAudio, window: &mut Window, cx: &mut Context<Self>) {
-        self.cycle_track(TrackKind::Audio);
+        self.cycle_track(TrackKind::Audio, cx);
         self.refocus(window, cx);
     }
 
     fn cycle_subtitle(&mut self, _: &CycleSubtitle, window: &mut Window, cx: &mut Context<Self>) {
-        self.cycle_track(TrackKind::Subtitle);
+        self.cycle_track(TrackKind::Subtitle, cx);
         self.refocus(window, cx);
     }
 
@@ -235,7 +244,7 @@ impl PlayerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.toggle_subtitle();
+        self.toggle_subtitle(cx);
         self.refocus(window, cx);
     }
 
@@ -344,8 +353,13 @@ impl PlayerView {
         self.refocus(window, cx);
     }
 
-    /// Cancels Autoplay while its card shows, else leaves fullscreen.
+    /// Leaves a focused control first; then cancels Autoplay while its card shows, else
+    /// leaves fullscreen.
     fn escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus.is_focused(window) {
+            self.refocus(window, cx);
+            return;
+        }
         if self.up_next().is_some() {
             self.playback.next_cancelled = true;
         } else if window.is_fullscreen() {
@@ -393,7 +407,8 @@ impl PlayerView {
         }
     }
 
-    /// Creates, updates and drops Now Playing to match the Player; called every render and time update.
+    /// Creates, updates and drops Now Playing to match the Player; called on every
+    /// notification and time update.
     pub(super) fn sync_now_playing(&mut self, window: &Window, cx: &App) {
         let wanted = self.playback.item.is_some() && self.playback.error.is_none();
         if !wanted {
@@ -691,11 +706,24 @@ impl PlayerView {
         cx.notify();
     }
 
+    /// Whether a control-bar menu is open. An open menu holds focus, and one whose
+    /// button goes away on an Episode change closes without reporting it, so the flag
+    /// alone can be stale.
+    fn menu_showing(&self, window: &Window) -> bool {
+        self.menu_open && !self.focus.is_focused(window)
+    }
+
     fn arm_hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self._hide = cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(HIDE_CONTROLS_AFTER).await;
-            this.update(cx, |this, cx| {
-                let busy = this.paused || this.menu_open || this.playback.scrubbing.is_some();
+            this.update_in(cx, |this, window, cx| {
+                // controls stay under a keyboard user
+                let on_control =
+                    !this.focus.is_focused(window) && this.focus.contains_focused(window, cx);
+                let busy = this.paused
+                    || this.menu_showing(window)
+                    || on_control
+                    || this.playback.scrubbing.is_some();
                 if !busy && this.playback.error.is_none() {
                     this.controls_visible = false;
                     // the timeline goes with the controls, and no leave event follows
@@ -709,14 +737,25 @@ impl PlayerView {
     }
 }
 
-impl Render for PlayerView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // every pause/PiP/error change notifies, so render is the one sync point
+impl PlayerView {
+    /// Matches sleep inhibition, Now Playing and PiP to the Player's state. Run on every
+    /// notification, not from `render`: a minimized window is not redrawn, and PiP can
+    /// pause or fail meanwhile.
+    pub(super) fn sync_surroundings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let playing = self.playback.started && self.playback.error.is_none() && !self.paused;
         if playing != self.awake.is_some() {
             self.awake = playing.then(super::Awake::new);
         }
         self.sync_now_playing(window, cx);
+        // PiP shows no errors, so the video returns to the window that does
+        if self.playback.error.is_some() && self.pip.is_some() {
+            self.leave_pip(window, cx);
+        }
+    }
+}
+
+impl Render for PlayerView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // in PiP, its window sizes the video
         if let Some(mpv) = &self.mpv
             && self.pip.is_none()
@@ -744,27 +783,20 @@ impl Render for PlayerView {
         };
 
         let error = self.playback.error.clone().map(|error| {
-            let back = button("error-back", "Go back")
-                .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)))
-                .into_any_element();
-            let actions: Vec<AnyElement> = if self.mpv.is_some() {
-                let retry = button("error-retry", "Retry")
-                    .on_click(cx.listener(|this, _, _, cx| this.reload_current(cx)))
-                    .into_any_element();
-                vec![retry, back]
-            } else {
-                vec![back]
-            };
-            overlay_banner(
-                error_panel(error.title, error.detail, actions, Tone::Video, cx).p(gap::group()),
-            )
+            // without a renderer there is nothing to reload into
+            let retry: Option<OnClick> = self.mpv.is_some().then(|| {
+                Box::new(cx.listener(|this, _, _, cx| this.reload_current(cx))) as OnClick
+            });
+            let back = Box::new(cx.listener(|this, _, window, cx| this.close(window, cx)));
+            playback_error(error.title, error.detail, retry, back, cx)
         });
 
-        let pip_notice = self.pip.is_some().then(|| {
-            overlay_announcement(
-                "pip-notice",
-                "Playing in Picture-in-Picture \u{b7} press P to return".into(),
-            )
+        // the error panel takes this spot
+        let in_pip = (self.pip.is_some() && self.playback.error.is_none()).then(|| {
+            let back = button("pip-notice-return", "Return to Player")
+                .tooltip_with_action("Return to Player", &TogglePip, Some(CONTEXT))
+                .on_click(cx.listener(|this, _, window, cx| this.leave_pip(window, cx)));
+            pip_notice(back)
         });
         let buffering =
             (self.core_idle && !self.paused && self.pip.is_none() && self.playback.error.is_none())
@@ -799,32 +831,14 @@ impl Render for PlayerView {
         });
         let up_next = self.up_next().map(|next| {
             let left = (self.playback.duration - self.playback.time).max(0.).ceil() as u64;
-            overlay_corner(
-                overlay_card(overlay::CARD)
-                    .w(design::size::up_next_w())
-                    .gap(gap::item())
-                    .child(strong(format!("Next: {}", next.episode_label())))
-                    .child(
-                        caption(format!("Playing in {left}s"), cx).text_color(overlay::TEXT_MUTED),
-                    )
-                    .child(
-                        h_flex()
-                            .gap(gap::item())
-                            .child(primary_button("up-next-play", "Play now").on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.play_next_now(&PlayNext, window, cx)
-                                }),
-                            ))
-                            .child(
-                                ghost_button("up-next-cancel", "Cancel", cx)
-                                    .text_color(overlay::WHITE)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.playback.next_cancelled = true;
-                                        this.refocus(window, cx);
-                                    })),
-                            ),
-                    ),
-            )
+            let play = Box::new(
+                cx.listener(|this, _, window, cx| this.play_next_now(&PlayNext, window, cx)),
+            );
+            let cancel = Box::new(cx.listener(|this, _, window, cx| {
+                this.playback.next_cancelled = true;
+                this.refocus(window, cx);
+            }));
+            up_next_card(next.episode_label(), left, play, cancel, cx)
         });
 
         // under every overlay, so the chrome, banners and cards keep their own clicks
@@ -862,14 +876,28 @@ impl Render for PlayerView {
                 CONTEXT
             })
             .track_focus(&self.focus)
-            .on_action(
-                cx.listener(|this, _: &TogglePause, window, cx| this.pause_toggle(window, cx)),
-            )
+            .on_action(cx.listener(|this, _: &TogglePause, window, cx| {
+                if this.surface_key(window, cx) {
+                    this.pause_toggle(window, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &RevealControls, window, cx| {
+                if this.controls_visible || this.playback.error.is_some() {
+                    cx.propagate(); // on to the app's Tab
+                } else {
+                    this.show_controls(window, cx);
+                }
+            }))
+            // an open menu passes left/right on when it has no submenu to move to
             .on_action(cx.listener(|this, _: &SeekBack, window, cx| {
-                this.seek_step(false, false, window, cx)
+                if !this.menu_showing(window) {
+                    this.seek_step(false, false, window, cx)
+                }
             }))
             .on_action(cx.listener(|this, _: &SeekForward, window, cx| {
-                this.seek_step(true, false, window, cx)
+                if !this.menu_showing(window) {
+                    this.seek_step(true, false, window, cx)
+                }
             }))
             .on_action(cx.listener(|this, _: &SeekBackLong, window, cx| {
                 this.seek_step(false, true, window, cx)
@@ -886,7 +914,11 @@ impl Render for PlayerView {
                 this.fullscreen_toggle(window, cx)
             }))
             .on_action(cx.listener(Self::escape))
-            .on_action(cx.listener(Self::play_next_now))
+            .on_action(cx.listener(|this, action: &PlayNext, window, cx| {
+                if this.surface_key(window, cx) {
+                    this.play_next_now(action, window, cx)
+                }
+            }))
             .on_action(
                 cx.listener(|this, _: &VolumeUp, window, cx| this.nudge_volume(true, window, cx)),
             )
@@ -954,7 +986,7 @@ impl Render for PlayerView {
             }))
             .children(click_layer)
             .children(error)
-            .children(pip_notice)
+            .children(in_pip)
             .children(buffering)
             .children(
                 self.hud

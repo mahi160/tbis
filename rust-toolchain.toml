@@ -1,0 +1,5 @@
+# One compiler for local builds and CI, so a new stable release can't break either.
+# packaging/flatpak names the same version.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]

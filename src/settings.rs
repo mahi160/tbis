@@ -12,41 +12,12 @@ use crate::config::{
     AudioStyle, AutoSkip, BITRATE_CAPS, Config, HideSpoilers, HomeLayout, LanguagePref,
     LibraryGrouping, SeekSteps, ShowBackdrops, SubtitleStyle, VideoQuality,
 };
+use crate::language;
 use crate::mpv;
 use crate::nav::Nav;
 use crate::shaders::ShaderProfile;
 use crate::theme;
 use crate::theme_editor::ThemeEditor;
-
-/// Languages offered in Settings: canonical code (ISO 639-2/B, as most containers
-/// tag tracks), label, and the other codes the same language turns up as.
-const LANGUAGES: &[(&str, &str, &[&str])] = &[
-    ("eng", "English", &["en"]),
-    ("jpn", "Japanese", &["ja"]),
-    ("spa", "Spanish", &["es"]),
-    ("fre", "French", &["fra", "fr"]),
-    ("ger", "German", &["deu", "de"]),
-    ("ita", "Italian", &["it"]),
-    ("por", "Portuguese", &["pt"]),
-    ("rus", "Russian", &["ru"]),
-    ("kor", "Korean", &["ko"]),
-    ("chi", "Chinese", &["zho", "zh"]),
-    ("hin", "Hindi", &["hi"]),
-    ("ben", "Bengali", &["bn"]),
-    ("ara", "Arabic", &["ar"]),
-];
-
-/// Whether two track language codes name the same language (`eng` = `en`, `fre` = `fra`).
-pub fn same_language(a: &str, b: &str) -> bool {
-    let canonical = |code: &str| {
-        let code = code.to_ascii_lowercase();
-        LANGUAGES
-            .iter()
-            .find(|(c, _, aliases)| *c == code || aliases.contains(&code.as_str()))
-            .map_or(code, |(c, _, _)| c.to_string())
-    };
-    canonical(a) == canonical(b)
-}
 
 const NO_PREFERENCE: &str = "";
 /// Pause in typing before mpv.conf is written.
@@ -93,6 +64,20 @@ impl Settings {
         }
     }
 
+    /// Publishes the preferences running views read as globals; given what was in force
+    /// before, only those that changed.
+    pub fn set_globals(&self, old: Option<&Self>, cx: &mut App) {
+        if old.is_none_or(|old| old.seek != self.seek) {
+            cx.set_global(self.seek);
+        }
+        if old.is_none_or(|old| old.hide_spoilers != self.hide_spoilers) {
+            cx.set_global(self.hide_spoilers);
+        }
+        if old.is_none_or(|old| old.auto_skip != self.auto_skip) {
+            cx.set_global(self.auto_skip);
+        }
+    }
+
     pub fn write_to(&self, config: &mut Config) {
         config.language = self.language.clone();
         config.subtitles = self.subtitles.clone();
@@ -135,92 +120,170 @@ impl Default for Settings {
 /// A setting changed; the app saves it.
 pub struct SettingsChanged(pub Settings);
 
+/// One device-wide draft, owned by the app rather than any Settings page.
+#[derive(Default)]
+pub(crate) struct MpvConfigDraft {
+    editor: Option<WeakEntity<TextareaState>>,
+    _edit: Option<Subscription>,
+    // Keep the editor (including its latest text) alive even after navigation.
+    pending: Option<Entity<TextareaState>>,
+    /// The file's text the edits started from; a save replaces nothing else.
+    base: String,
+    /// What the file held when a save was refused for having changed.
+    changed: Option<String>,
+    error: Option<SharedString>,
+    // Replacing the previous task restarts the debounce.
+    _write: Option<Task<()>>,
+}
+
+impl MpvConfigDraft {
+    fn editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Entity<TextareaState>, SharedString> {
+        // Only unsaved edits outrank the file.
+        if let Some(editor) = &self.pending {
+            return Ok(editor.clone());
+        }
+        let text = mpv::user_config().map_err(|err| {
+            // an editor still alive must not save over a file that can't be read
+            self.editor = None;
+            self._edit = None;
+            crate::log::write(&format!("reading mpv.conf failed: {err}"));
+            SharedString::from(format!(
+                "Couldn't read {}: {err}. The file is left unchanged. Fix its \
+                 permissions or save it as UTF-8 text, then reopen Settings.",
+                mpv::user_config_path().display()
+            ))
+        })?;
+        self.base = text.clone();
+        // gpui can keep a focused editor alive after its page closed: refresh it
+        if let Some(editor) = self.editor.as_ref().and_then(WeakEntity::upgrade) {
+            editor.update(cx, |editor, cx| editor.set_value(text, window, cx));
+            return Ok(editor);
+        }
+        let editor = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(6, 20)
+                .default_value(text)
+        });
+        self.editor = Some(editor.downgrade());
+        let edit = cx.subscribe(&editor, |draft, editor, event: &InputEvent, cx| {
+            if let InputEvent::Change = event {
+                draft.pending = Some(editor);
+                draft._write = Some(cx.spawn(async |draft, cx| {
+                    cx.background_executor().timer(MPV_CONF_DEBOUNCE).await;
+                    draft.update(cx, Self::flush).ok();
+                }));
+            }
+        });
+        self._edit = Some(edit);
+        Ok(editor)
+    }
+
+    pub(crate) fn error(&self) -> Option<SharedString> {
+        self.error.clone()
+    }
+
+    pub(crate) fn flush(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(editor) = &self.pending else {
+            return true;
+        };
+        // Read, save and acknowledge in one foreground update. A timer never owns
+        // a snapshot that could overwrite or acknowledge newer text.
+        let text = editor.read(cx).value().to_string();
+        match mpv::save_user_config(&text, &self.base) {
+            Ok(()) => {
+                self.base = if text.trim().is_empty() {
+                    String::new()
+                } else {
+                    text
+                };
+                self.clear_pending(cx);
+            }
+            Err(err) => {
+                // the file's text stays out of the log: it can hold credentials
+                let message = match err {
+                    mpv::SaveError::Changed(current) => {
+                        crate::log::write("saving mpv.conf refused: changed outside tbis");
+                        self.changed = Some(current);
+                        "mpv.conf was changed outside tbis, so your edits weren't saved. Retry \
+                         replaces the file with them; to keep the file, quit without saving."
+                            .into()
+                    }
+                    mpv::SaveError::Io(err) => {
+                        crate::log::write(&format!("saving mpv.conf failed: {err}"));
+                        format!(
+                            "Couldn't save mpv.conf ({}). Your edits are still available in Settings.",
+                            err.kind()
+                        )
+                    }
+                };
+                self.error = Some(message.into());
+                cx.notify();
+            }
+        }
+        self.pending.is_none()
+    }
+
+    /// Saves again, at the user's request: after a refusal for an outside change, over it.
+    pub(crate) fn retry(&mut self, cx: &mut Context<Self>) {
+        if let Some(current) = self.changed.take() {
+            self.base = current;
+        }
+        self.flush(cx);
+    }
+
+    pub(crate) fn clear_pending(&mut self, cx: &mut Context<Self>) {
+        self.pending = None;
+        self.changed = None;
+        self.error = None;
+        cx.notify();
+    }
+}
+
 pub struct SettingsView {
     settings: Entity<Settings>,
-    shown: Settings,
-    mpv_conf: Entity<TextareaState>,
+    /// The mpv.conf editor, or why the file can't be read; then nothing writes it.
+    mpv_conf: Result<Entity<TextareaState>, SharedString>,
     /// Reset was clicked once; a second click within a few seconds resets.
     confirm_reset: bool,
     _confirm_reset: Task<()>,
     _observe: Subscription,
-    _save_mpv_conf: Subscription,
-    /// Text not yet written; saved on drop so leaving Settings mid-debounce keeps it.
-    mpv_conf_pending: Option<String>,
-    /// Debounced mpv.conf write; replacing it restarts the wait.
-    _write_mpv_conf: Task<()>,
-}
-
-impl Drop for SettingsView {
-    fn drop(&mut self) {
-        self.flush_mpv_conf();
-    }
-}
-
-fn save_mpv_conf(text: &str) {
-    if let Err(err) = mpv::save_user_config(text) {
-        crate::log::write(&format!("saving mpv.conf failed: {err}"));
-    }
 }
 
 impl EventEmitter<Nav> for SettingsView {}
 impl EventEmitter<SettingsChanged> for SettingsView {}
 
 impl SettingsView {
-    pub fn new(config: &Config, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let shown = Settings::from_config(config);
-        let settings = cx.new(|_| shown.clone());
-        let mpv_conf = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(6, 20)
-                .default_value(mpv::user_config())
-        });
-        let _save_mpv_conf = cx.subscribe(&mpv_conf, |this, state, event: &InputEvent, cx| {
-            if let InputEvent::Change = event {
-                let text = state.read(cx).value().to_string();
-                this.mpv_conf_pending = Some(text.clone());
-                this._write_mpv_conf = cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(MPV_CONF_DEBOUNCE).await;
-                    save_mpv_conf(&text);
-                    this.update(cx, |this, _| this.mpv_conf_pending = None).ok();
-                });
-            }
-        });
-        cx.on_app_quit(|this, _| {
-            this.flush_mpv_conf();
-            async {}
-        })
-        .detach();
-        let _observe = cx.observe(&settings, |this, settings, cx| {
+    pub(crate) fn new(
+        config: &Config,
+        draft: &Entity<MpvConfigDraft>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let settings = cx.new(|_| Settings::from_config(config));
+        let mpv_conf = draft.update(cx, |draft, cx| draft.editor(window, cx));
+        // the app applies what changed; this page only edits
+        let _observe = cx.observe(&settings, |_, settings, cx| {
             let mut new = settings.read(cx).clone();
-            if new.theme != this.shown.theme || new.custom_theme != this.shown.custom_theme {
-                let applied = theme::apply(&new.theme, new.custom_theme.as_deref(), cx);
-                if applied != new.theme {
-                    // e.g. Custom whose JSON no longer parses: name the theme showing
-                    crate::log::write(&format!("theme {:?} shown as {applied:?}", new.theme));
-                    new.theme = applied.into();
-                    settings.update(cx, |settings, _| settings.theme = applied.into());
-                }
+            let shown = theme::shown(&new.theme, new.custom_theme.as_deref());
+            if shown != new.theme {
+                // e.g. Custom whose JSON no longer parses: name the theme showing
+                crate::log::write(&format!("theme {:?} shown as {shown:?}", new.theme));
+                new.theme = shown.into();
+                settings.update(cx, |settings, _| settings.theme = shown.into());
             }
-            this.shown = new.clone();
             cx.notify();
             cx.emit(SettingsChanged(new));
         });
         Self {
             settings,
-            shown,
             mpv_conf,
             confirm_reset: false,
             _confirm_reset: Task::ready(()),
             _observe,
-            _save_mpv_conf,
-            mpv_conf_pending: None,
-            _write_mpv_conf: Task::ready(()),
-        }
-    }
-
-    fn flush_mpv_conf(&mut self) {
-        if let Some(text) = self.mpv_conf_pending.take() {
-            save_mpv_conf(&text);
         }
     }
 
@@ -493,11 +556,14 @@ impl SettingsView {
     }
 
     fn mpv_group(&self) -> SettingGroup {
-        let conf = SettingItem::new("mpv.conf", SettingField::code(self.mpv_conf.clone()))
-            .description(
-                "Any mpv option, one per line, such as deband=yes or tone-mapping=hable. \
-                 Overrides the settings above.",
-            );
+        let conf = match &self.mpv_conf {
+            Ok(state) => SettingItem::new("mpv.conf", SettingField::code(state.clone()))
+                .description(
+                    "Any mpv option, one per line, such as deband=yes or \
+                     tone-mapping=hable. Overrides the settings above.",
+                ),
+            Err(why) => SettingItem::new("mpv.conf", SettingField::Note).description(why.clone()),
+        };
         SettingGroup::new()
             .title("mpv")
             .description("Applies from the next playback.")
@@ -645,7 +711,7 @@ impl SettingsView {
             .iter()
             .map(|(value, label)| (SharedString::from(*value), SharedString::from(*label)))
             .chain(
-                LANGUAGES.iter().map(|(code, label, _)| {
+                language::OFFERED.iter().map(|(code, label, _)| {
                     (SharedString::from(*code), SharedString::from(*label))
                 }),
             )
@@ -740,7 +806,7 @@ impl Render for SettingsView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Settings, same_language};
+    use super::Settings;
     use crate::config::Config;
     use crate::theme;
     use serde_json::{Value, json};
@@ -904,14 +970,5 @@ mod tests {
         assert_eq!(Settings::from_config(&config).theme, theme::NAMES[0]);
         config.theme = Some("unknown theme".into());
         assert_eq!(Settings::from_config(&config).theme, theme::NAMES[0]);
-    }
-
-    #[test]
-    fn language_codes_match_across_forms() {
-        assert!(same_language("eng", "en"));
-        assert!(same_language("FRA", "fre"));
-        assert!(same_language("ger", "de"));
-        assert!(!same_language("eng", "jpn"));
-        assert!(same_language("xyz", "XYZ"), "unknown codes compare as-is");
     }
 }

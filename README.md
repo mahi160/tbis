@@ -119,12 +119,18 @@ These numbers are rough. Energy Impact is an estimate from macOS, not a measurem
 
 ## Build from source
 
-On macOS, you need Rust and Homebrew's mpv (`brew install mpv`).
+On macOS, you need stable Rust and Homebrew. From the repository root, use the same native prerequisites and libarchive discovery path as Release CI:
 
 ```sh
+brew install mpv pkgconf
+export PKG_CONFIG_PATH="$(brew --prefix libarchive)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+cargo build --release --locked
+cargo test --release --locked
 cargo run --release         # run straight from the build
 sh scripts/bundle.sh        # build a self-contained target/tbis.app
 ```
+
+Homebrew does not link libarchive into its prefix, but mpv's pkg-config metadata requires it. The export makes it discoverable in the current shell while preserving any existing `PKG_CONFIG_PATH`; no global linking or hardcoded Homebrew path is needed.
 
 On Windows, run this in PowerShell 7 from an x64 Visual Studio developer environment. See [Windows builds and releases](docs/windows-build.md) for prerequisites:
 
@@ -152,13 +158,21 @@ cargo build --release --locked
 cargo test --release --locked
 ```
 
-The Linux CI job uses the same Ubuntu version, native dependencies, and Rust toolchain. The setup installs the native compiler, CMake for AWS-LC, Fontconfig and XCB/XKB for GPUI, and libmpv for playback. Ubuntu's `libmpv-dev` also pulls in the Wayland and EGL development packages. The current Cargo build does not use `vendor/libtailscale`, so submodule initialization and Go are not required.
+The Linux CI job uses the same Ubuntu version, native dependencies, and Rust toolchain. The setup installs the native compiler, CMake for AWS-LC, Fontconfig and XCB/XKB for GPUI, and libmpv for playback. Ubuntu's `libmpv-dev` also pulls in the Wayland and EGL development packages.
 
 This is a build and test check, not verification of playback on a Linux desktop. See the [Flatpak instructions](docs/linux-flatpak-candidate.md) for native Wayland testing.
 
+### Platform development notes
+
+- [Render Windows video beneath gpui with D3D11 and DirectComposition](docs/adr/0007-windows-video-surface.md) is proposed pending native hardware evidence. Use [Windows builds and releases](docs/windows-build.md) for current native build requirements.
+
 ## Releases
 
-Pushing to the `prod` branch (or deliberately dispatching Release on `prod`) runs `.github/workflows/release.yml`. It first tags the next version and creates the GitHub release, then builds macOS, Windows and Linux in parallel from that same revision. Each platform attaches its download (macOS also its GPL source archive) as soon as its own build succeeds, so a failing platform doesn't hold back the others; rerun its job to attach it later. The updater skips any release that doesn't have its platform's download yet. The version is bumped from the commit messages since the last release:
+Pushing to the `prod` branch (or deliberately dispatching Release on `prod`) runs `.github/workflows/release.yml`. It works out the next version, then builds macOS, Windows and Linux in parallel from that one revision. Only when all three succeed does it sign the macOS and Windows zips, push the tag and publish the release with every download (macOS also its GPL source archive).
+
+The app installs an update only if its `.sig` matches `assets/update-public-key.hex`. `scripts/sign-release.sh` signs with the private key in the `TBIS_UPDATE_SIGNING_KEY` secret; `.scratch/setup-update-signing.sh` creates the pair. Keep a copy of the private key: installed apps can't update to a release signed with any other.
+
+The version is bumped from the commit messages since the last release:
 
 - a breaking change (`feat!:` or `BREAKING CHANGE`) bumps the major version
 - any `feat:` commit bumps the minor version

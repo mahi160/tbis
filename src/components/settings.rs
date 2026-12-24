@@ -15,7 +15,7 @@ use gpui_kit::*;
 
 use super::button::{outline_button, select_button};
 use super::input::{code_area, search_box};
-use super::list::{ItemSize, item};
+use super::list::{ItemSize, item, tab_stop};
 use super::menu::choice_menu;
 use super::typography::{caption, subheading};
 use crate::design::{color, gap, page, radius, sp, text};
@@ -37,6 +37,8 @@ pub enum SettingField {
     Code(Entity<TextareaState>),
     /// A button with `label` that calls `run`.
     Action(SharedString, Run),
+    /// No control: the row only tells the user something.
+    Note,
 }
 
 impl SettingField {
@@ -102,6 +104,7 @@ impl SettingField {
                     .on_click(move |_, window, cx| run(window, cx))
                     .into_any_element()
             }
+            Self::Note => div().into_any_element(),
         }
     }
 }
@@ -287,7 +290,7 @@ fn nav_item(
     on_click: impl Fn(&mut App) + 'static,
     cx: &App,
 ) -> AnyElement {
-    item(id, ItemSize::Sm, cx)
+    tab_stop(item(id, ItemSize::Sm, cx), cx)
         .when(indent, |row| row.pl(gap::group() + gap::item()))
         .when(active, |row| {
             row.bg(color::active(cx)).font_weight(FontWeight::MEDIUM)

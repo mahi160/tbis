@@ -4,7 +4,10 @@ use std::io::{self, Write as _};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
 
+use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 use gpui_kit::{Bounds, Pixels, Size, WindowBounds, size};
 use serde::{Deserialize, Serialize};
 
@@ -63,10 +66,10 @@ pub struct ItemPlaybackPrefs {
     pub subtitle_delay: Option<f64>,
 }
 
-/// Audio/subtitle memory across the whole app: exact per-item picks, a per-series
+/// One account's audio/subtitle and playback memory: exact per-item picks, a per-series
 /// language (an Episode never played before still comes up in the language the rest
 /// of its Series was watched in, without dragging that pick into an unrelated Series
-/// or Movie), and an app-wide language of last resort for content with no series
+/// or Movie), and an account-wide language of last resort for content with no series
 /// (Movies) or no pick yet.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct TrackPrefs {
@@ -80,7 +83,7 @@ pub struct TrackPrefs {
     pub global: LanguagePref,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Config {
     /// Survives Log out, so the server sees one device per install.
     pub device_id: String,
@@ -95,8 +98,21 @@ pub struct Config {
     pub series_sort: Sort,
     #[serde(default = "full_volume")]
     pub volume: f64,
-    #[serde(default)]
-    pub track_prefs: TrackPrefs,
+    /// Track memory per server URL, then Jellyfin user id (never the token).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    account_track_prefs: HashMap<String, HashMap<String, TrackPrefs>>,
+    /// The one shared memory of older versions. `load` moves it to the saved session's
+    /// account, or to `unowned_track_prefs` without one.
+    #[serde(
+        default,
+        rename = "track_prefs",
+        skip_serializing_if = "Option::is_none"
+    )]
+    legacy_track_prefs: Option<TrackPrefs>,
+    /// Older memory saved with no session: its owner is unknown, so it is kept on disk
+    /// but never applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unowned_track_prefs: Option<TrackPrefs>,
     #[serde(default)]
     pub muted: bool,
     /// Settings' preferred languages; below per-item/per-Series memory, above the
@@ -414,6 +430,40 @@ impl WindowState {
     }
 }
 
+impl Config {
+    /// The signed-in account's track memory; empty for a new account or signed out.
+    pub fn track_prefs(&self) -> TrackPrefs {
+        self.session
+            .as_ref()
+            .and_then(|s| self.account_track_prefs.get(&s.server)?.get(&s.user_id))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Remembers `prefs` for the signed-in account; dropped when signed out.
+    pub fn set_track_prefs(&mut self, prefs: TrackPrefs) {
+        if let Some(session) = &self.session {
+            self.account_track_prefs
+                .entry(session.server.clone())
+                .or_default()
+                .insert(session.user_id.clone(), prefs);
+        }
+    }
+
+    /// Older versions recorded no owner and kept the memory across logouts, so it may
+    /// mix several accounts' picks; all of it goes to the saved session's account.
+    fn claim_legacy_track_prefs(&mut self) {
+        let Some(legacy) = self.legacy_track_prefs.take() else {
+            return;
+        };
+        if self.session.is_some() {
+            self.set_track_prefs(legacy);
+        } else {
+            self.unowned_track_prefs = Some(legacy);
+        }
+    }
+}
+
 fn full_volume() -> f64 {
     100.
 }
@@ -429,7 +479,14 @@ pub fn load() -> Config {
 fn load_from(path: &Path) -> Config {
     match fs::read(path) {
         Ok(bytes) => match serde_json::from_slice::<Config>(&bytes) {
-            Ok(config) if !config.device_id.is_empty() => config,
+            Ok(mut config) if !config.device_id.is_empty() => {
+                config.claim_legacy_track_prefs();
+                // an older build's logout left the searches behind
+                if config.session.is_none() {
+                    config.recent_searches.clear();
+                }
+                config
+            }
             Ok(_) => failed_config("configuration has an empty device identity"),
             Err(_) => failed_config("configuration is invalid JSON"),
         },
@@ -447,7 +504,9 @@ fn defaults() -> Config {
         movies_sort: Sort::default(),
         series_sort: Sort::default(),
         volume: full_volume(),
-        track_prefs: TrackPrefs::default(),
+        account_track_prefs: HashMap::new(),
+        legacy_track_prefs: None,
+        unowned_track_prefs: None,
         muted: false,
         language: LanguagePref::default(),
         window: None,
@@ -479,25 +538,112 @@ pub fn load_error(config: &Config) -> Option<&str> {
     config.load_error.as_deref()
 }
 
+/// How long login, logout and quit wait for the configuration to reach disk.
+const BARRIER: Duration = Duration::from_secs(5);
+
+/// How an ordinary save ended.
+pub type Saved = Result<(), io::ErrorKind>;
+
+struct Job {
+    config: Box<Config>,
+    what: &'static str,
+    /// Set by a barrier, whose caller is waiting for this very write.
+    done: Option<mpsc::Sender<io::Result<()>>>,
+}
+
+/// The one thread that writes the configuration. Snapshots reach disk in the order they
+/// were given, so an older one can't undo a newer one, and an ordinary one a newer one
+/// has already replaced is skipped. Dropping it lets the thread finish and exit.
+pub struct Writer {
+    jobs: mpsc::Sender<Job>,
+}
+
+impl Writer {
+    /// The writer of the user's configuration, and how each ordinary save ended.
+    pub fn new() -> (Self, UnboundedReceiver<Saved>) {
+        let path = path();
+        Self::writing(move |config| save_to(config, &path))
+    }
+
+    fn writing(
+        mut write: impl FnMut(&Config) -> io::Result<()> + Send + 'static,
+    ) -> (Self, UnboundedReceiver<Saved>) {
+        let (jobs, queue) = mpsc::channel::<Job>();
+        let (saved, results) = unbounded();
+        // should the thread not start, every save reports the closed channel
+        let thread = std::thread::Builder::new().name("config-writer".into());
+        let started = thread.spawn(move || {
+            while let Ok(mut job) = queue.recv() {
+                while job.done.is_none() {
+                    let Ok(newer) = queue.try_recv() else { break };
+                    job = newer;
+                }
+                let result = write(&job.config);
+                if let Err(err) = &result {
+                    // the kind only: an error can quote the configuration
+                    crate::log::write(&format!("failed to save {}: {}", job.what, err.kind()));
+                }
+                match job.done {
+                    Some(done) => drop(done.send(result)),
+                    None => drop(saved.unbounded_send(result.map_err(|err| err.kind()))),
+                }
+            }
+        });
+        if let Err(err) = started {
+            crate::log::write(&format!(
+                "failed to start the config writer: {}",
+                err.kind()
+            ));
+        }
+        (Self { jobs }, results)
+    }
+
+    /// Queues an ordinary change; the result arrives on the receiver.
+    pub fn save(&self, config: &Config, what: &'static str) {
+        let job = Job {
+            config: Box::new(config.clone()),
+            what,
+            done: None,
+        };
+        // only fails without a thread, which the next barrier reports
+        drop(self.jobs.send(job));
+    }
+
+    /// Writes `config` after everything queued and waits for it, up to `BARRIER`.
+    pub fn save_now(&self, config: &Config, what: &'static str) -> io::Result<()> {
+        self.save_within(config, what, BARRIER)
+    }
+
+    fn save_within(&self, config: &Config, what: &'static str, wait: Duration) -> io::Result<()> {
+        let (done, result) = mpsc::channel();
+        let job = Job {
+            config: Box::new(config.clone()),
+            what,
+            done: Some(done),
+        };
+        let stopped = || io::Error::other("the configuration writer stopped");
+        self.jobs.send(job).map_err(|_| stopped())?;
+        match result.recv_timeout(wait) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(io::ErrorKind::TimedOut.into()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(stopped()),
+        }
+    }
+
+    /// Drops the session and its recent searches in memory and on disk. `Err` is the
+    /// user-facing reason logout is not durably complete: the saved session may remain
+    /// on disk.
+    pub fn forget_session(&self, config: &mut Config) -> Result<(), String> {
+        config.session = None;
+        config.recent_searches.clear();
+        self.save_now(config, "logout").map_err(|err| {
+            format!("Logout is not durably complete: the saved session may remain on disk ({err}).")
+        })
+    }
+}
+
 /// Holds the access token in plaintext, so only the user may read it. On Windows the
 /// per-user %APPDATA% ACL already restricts it.
-pub fn save(config: &Config) -> io::Result<()> {
-    save_to(config, &path())
-}
-
-/// Drops the session in memory and on disk. `Err` is the user-facing reason logout is
-/// not durably complete: the saved session may remain on disk.
-pub fn forget_session(config: &mut Config) -> Result<(), String> {
-    forget_session_at(config, &path())
-}
-
-fn forget_session_at(config: &mut Config, path: &Path) -> Result<(), String> {
-    config.session = None;
-    save_to(config, path).map_err(|err| {
-        format!("Logout is not durably complete: the saved session may remain on disk ({err}).")
-    })
-}
-
 fn save_to(config: &Config, path: &Path) -> io::Result<()> {
     if config.load_failed {
         return Err(io::Error::other(
@@ -524,14 +670,71 @@ fn save_to(config: &Config, path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AudioStyle, Config, HomeLayout, LibraryGrouping, VideoQuality, WindowState, defaults,
-        forget_session_at, load_from, save_to,
+        AudioStyle, Config, HomeLayout, LibraryGrouping, VideoQuality, WindowState, Writer,
+        defaults, load_from, save_to,
     };
     use crate::jellyfin::Session;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     use gpui_kit::{Bounds, WindowBounds, point, px, size};
+
+    fn forget_session_at(config: &mut super::Config, path: &Path) -> Result<(), String> {
+        let path = path.to_path_buf();
+        Writer::writing(move |config| save_to(config, &path))
+            .0
+            .forget_session(config)
+    }
+
+    /// A writer whose disk waits for a release per write, and the volumes and sessions
+    /// it wrote.
+    fn gated_writer() -> (Writer, mpsc::Receiver<(f64, bool)>, mpsc::Sender<()>) {
+        let (wrote, written) = mpsc::channel();
+        let (release, gate) = mpsc::channel::<()>();
+        let (writer, _) = Writer::writing(move |config| {
+            wrote
+                .send((config.volume, config.session.is_some()))
+                .unwrap();
+            gate.recv().map_err(std::io::Error::other)
+        });
+        (writer, written, release)
+    }
+
+    #[test]
+    fn a_slow_disk_skips_replaced_saves_and_never_restores_a_session() {
+        let (writer, written, release) = gated_writer();
+        let mut config = signed_in();
+        config.volume = 1.;
+        writer.save(&config, "test");
+        // the first write is now stuck on the disk
+        assert_eq!(written.recv().unwrap(), (1., true));
+        for volume in [2., 3.] {
+            config.volume = volume;
+            writer.save(&config, "test");
+        }
+        for _ in 0..3 {
+            release.send(()).unwrap();
+        }
+        writer.forget_session(&mut config).unwrap();
+        // 2 is never written, 3 only if the disk got to it before the logout did, and
+        // nothing follows the logout
+        let writes: Vec<_> = written.try_iter().collect();
+        assert!(
+            matches!(writes[..], [(3., false)] | [(3., true), (3., false)]),
+            "{writes:?}"
+        );
+    }
+
+    #[test]
+    fn a_barrier_gives_up_on_a_stuck_disk() {
+        let (writer, _written, _release) = gated_writer();
+        let err = writer
+            .save_within(&signed_in(), "test", Duration::from_millis(20))
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
 
     fn temp_path() -> PathBuf {
         std::env::temp_dir().join(format!("tbis-config-test-{}", uuid::Uuid::new_v4()))
@@ -730,6 +933,129 @@ mod tests {
             "leaves the user's mpv.conf in charge"
         );
         assert_eq!(exclusive(true).as_deref(), Some("yes"));
+    }
+
+    fn account(server: &str, user_id: &str) -> Option<Session> {
+        Some(Session {
+            server: server.into(),
+            user_id: user_id.into(),
+            user_name: "Me".into(),
+            token: TOKEN.into(),
+        })
+    }
+
+    fn prefs_with_pick(audio: i64) -> super::TrackPrefs {
+        serde_json::from_value(serde_json::json!({
+            "memory": {"item": {"audio": audio, "subtitle": null}},
+            "series": {"show": {"audio": "jpn", "subtitle": null}},
+            "global": {}
+        }))
+        .unwrap()
+    }
+
+    fn picked(config: &Config) -> Option<i64> {
+        config.track_prefs().memory.get("item")?.audio
+    }
+
+    #[test]
+    fn logout_clears_recent_searches_and_keeps_device_settings() {
+        let path = temp_path();
+        let mut config = signed_in();
+        config.recent_searches = vec!["private title".into()];
+        config.theme = Some("picked theme".into());
+        config.window = Some(WindowState {
+            bounds: Bounds::new(point(px(1.), px(2.)), size(px(900.), px(600.))),
+            maximized: true,
+        });
+        let device_id = config.device_id.clone();
+        save_to(&config, &path).unwrap();
+
+        forget_session_at(&mut config, &path).unwrap();
+
+        assert!(config.recent_searches.is_empty());
+        let restarted = load_from(&path);
+        assert!(restarted.recent_searches.is_empty());
+        assert_eq!(restarted.theme.as_deref(), Some("picked theme"));
+        assert_eq!(restarted.device_id, device_id);
+        assert!(restarted.window.is_some_and(|w| w.maximized));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn searches_left_without_a_session_are_dropped() {
+        let path = temp_path();
+        // what an older build's logout wrote
+        let mut config = defaults();
+        config.recent_searches = vec!["private title".into()];
+        save_to(&config, &path).unwrap();
+        assert!(load_from(&path).recent_searches.is_empty());
+
+        let mut config = signed_in();
+        config.recent_searches = vec!["mine".into()];
+        save_to(&config, &path).unwrap();
+        assert_eq!(load_from(&path).recent_searches, ["mine"]);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn track_memory_belongs_to_one_server_and_user() {
+        let path = temp_path();
+        let mut config = defaults();
+        config.session = account("http://one", "a");
+        config.set_track_prefs(prefs_with_pick(1));
+        for (server, user) in [("http://one", "b"), ("http://two", "a")] {
+            config.session = account(server, user);
+            assert_eq!(picked(&config), None, "{server} {user}");
+            assert!(config.track_prefs().series.is_empty());
+        }
+        config.set_track_prefs(prefs_with_pick(2));
+
+        forget_session_at(&mut config, &path).unwrap();
+        assert_eq!(picked(&config), None, "signed out");
+        config.set_track_prefs(prefs_with_pick(9));
+
+        let mut restarted = load_from(&path);
+        restarted.session = account("http://one", "a");
+        assert_eq!(picked(&restarted), Some(1));
+        restarted.session = account("http://two", "a");
+        assert_eq!(picked(&restarted), Some(2));
+        fs::remove_file(path).unwrap();
+    }
+
+    /// A config file as older versions wrote it: one shared `track_prefs` map.
+    fn legacy_file(session: Option<Session>) -> PathBuf {
+        let path = temp_path();
+        let mut json = serde_json::to_value(defaults()).unwrap();
+        json["session"] = serde_json::to_value(session).unwrap();
+        json["track_prefs"] = serde_json::to_value(prefs_with_pick(7)).unwrap();
+        fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        path
+    }
+
+    #[test]
+    fn legacy_track_memory_goes_to_the_saved_account_only() {
+        let path = legacy_file(account("http://one", "a"));
+        let mut config = load_from(&path);
+        assert_eq!(picked(&config), Some(7));
+        save_to(&config, &path).unwrap();
+        config = load_from(&path);
+        assert_eq!(picked(&config), Some(7));
+        config.session = account("http://one", "b");
+        assert_eq!(picked(&config), None);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn unowned_legacy_track_memory_is_kept_but_never_applied() {
+        let path = legacy_file(None);
+        let mut config = load_from(&path);
+        config.session = account("http://one", "a");
+        assert_eq!(picked(&config), None);
+        save_to(&config, &path).unwrap();
+        assert_eq!(picked(&load_from(&path)), None);
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["unowned_track_prefs"]["memory"]["item"]["audio"], 7);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

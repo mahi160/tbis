@@ -4,6 +4,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::live_region::LiveRegion;
@@ -12,8 +13,23 @@ use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::components::OnClick;
+use crate::components::button::{button, ghost_button, primary_button};
+use crate::components::status::{Tone, error_panel};
+use crate::components::typography::{caption, strong};
 use crate::design::overlay::{self, black, white};
 use crate::design::{gap, radius, shadow, size, sp, text};
+
+/// `slider`, giving `focus` back after the pointer presses it. gpui-kit's sliders take
+/// focus on mouse-down, which would strand the player's Space and Enter on the slider.
+/// Tab still reaches it.
+pub fn keeping_focus(focus: &FocusHandle, slider: impl IntoElement) -> Div {
+    let focus = focus.clone();
+    // a parent's listener runs after its child's, so this one has the last word
+    div()
+        .child(slider)
+        .on_any_mouse_down(move |_, window, cx| focus.focus(window, cx))
+}
 
 /// Bare layer filling the video, for mouse input on the video itself. Chrome built
 /// here blocks the mouse, so the layer only sees clicks that reach the picture.
@@ -201,6 +217,67 @@ pub fn overlay_card(fill: Hsla) -> Div {
         .border_color(white(0.08))
 }
 
+/// Bottom-right card offering the next Episode. The Player owns the countdown and what
+/// the two buttons do.
+pub fn up_next_card(
+    title: String,
+    seconds_left: u64,
+    on_play: OnClick,
+    on_cancel: OnClick,
+    cx: &App,
+) -> Div {
+    overlay_corner(
+        overlay_card(overlay::CARD)
+            .w(size::up_next_w())
+            .gap(gap::item())
+            .child(strong(format!("Next: {title}")))
+            .child(
+                caption(format!("Playing in {seconds_left}s"), cx).text_color(overlay::TEXT_MUTED),
+            )
+            .child(
+                h_flex()
+                    .gap(gap::item())
+                    .child(primary_button("up-next-play", "Play now").on_click(on_play))
+                    .child(
+                        ghost_button("up-next-cancel", "Cancel", cx)
+                            .text_color(overlay::WHITE)
+                            .on_click(on_cancel),
+                    ),
+            ),
+    )
+}
+
+/// Why playback failed, over the video: "Retry" when `on_retry` is given, and "Go back".
+pub fn playback_error(
+    title: impl Into<SharedString>,
+    detail: SharedString,
+    on_retry: Option<OnClick>,
+    on_back: OnClick,
+    cx: &App,
+) -> AnyElement {
+    let retry = on_retry.map(|retry| button("error-retry", "Retry").on_click(retry));
+    let back = button("error-back", "Go back").on_click(on_back);
+    let actions = retry
+        .into_iter()
+        .chain([back])
+        .map(IntoElement::into_any_element);
+    overlay_banner(error_panel(title, detail, actions, Tone::Video, cx).p(gap::group()))
+}
+
+/// Stands in for the video while it plays in Picture-in-Picture; `back` returns it.
+pub fn pip_notice(back: impl IntoElement) -> AnyElement {
+    overlay_banner(
+        v_flex()
+            .items_center()
+            .gap(gap::item())
+            .child(LiveRegion::new(
+                "pip-notice",
+                "Playing in Picture-in-Picture",
+            ))
+            .child(back),
+    )
+}
+
 /// One titled group of label/value rows in the `info_panel`.
 pub type InfoGroup = (&'static str, Vec<(&'static str, String)>);
 
@@ -358,8 +435,14 @@ pub fn hover_reveal(
     )
 }
 
-/// Scrub-preview tile cropped from a sprite sheet at `offset` px, already scaled.
-pub fn sprite_thumb(url: String, tile: Size<f32>, sprite: Size<f32>, offset: Point<f32>) -> Div {
+/// Scrub-preview tile cropped from a sprite sheet at `offset` px, already scaled;
+/// empty while `image` is missing.
+pub fn sprite_thumb(
+    image: Option<Arc<RenderImage>>,
+    tile: Size<f32>,
+    sprite: Size<f32>,
+    offset: Point<f32>,
+) -> Div {
     div()
         .w(px(tile.width))
         .h(px(tile.height))
@@ -367,12 +450,12 @@ pub fn sprite_thumb(url: String, tile: Size<f32>, sprite: Size<f32>, offset: Poi
         .overflow_hidden()
         .relative()
         .shadow(shadow::lg())
-        .child(
-            img(url)
+        .children(image.map(|image| {
+            img(image)
                 .absolute()
                 .top(px(-offset.y))
                 .left(px(-offset.x))
                 .w(px(sprite.width))
-                .h(px(sprite.height)),
-        )
+                .h(px(sprite.height))
+        }))
 }

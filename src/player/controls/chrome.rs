@@ -10,8 +10,8 @@ use crate::components::button::{round_ghost_button, round_icon, round_icon_butto
 use crate::components::layout::spacer;
 use crate::components::menu::{choice_menu, choice_menu_with_submenu};
 use crate::components::video::{
-    bottom_bar, hover_reveal, scrub_preview, sprite_thumb, timeline, top_bar, video_meta,
-    video_tag, video_title,
+    bottom_bar, hover_reveal, keeping_focus, scrub_preview, sprite_thumb, timeline, top_bar,
+    video_meta, video_tag, video_title,
 };
 use crate::config::BITRATE_CAPS;
 use crate::design::{self, color, font, gap, overlay, text};
@@ -24,7 +24,7 @@ use super::super::{
     TogglePip, TogglePlaybackInfo,
 };
 use super::SPEEDS;
-use crate::player::logged;
+use crate::player::{logged, subtitles};
 
 /// Menu rows for `tracks`: (mpv track id, label, checked); `with_off` leads with "Off" (id None).
 fn track_choices(
@@ -94,7 +94,8 @@ impl PlayerView {
             .scrubbing
             .or(self.playback.hover_time)
             .map(|seconds| {
-                let preview = scrub_preview(self.trickplay_preview(seconds), format_time(seconds));
+                let preview =
+                    scrub_preview(self.trickplay_preview(seconds, cx), format_time(seconds));
                 (
                     (seconds / duration.max(1.)) as f32,
                     preview.into_any_element(),
@@ -103,11 +104,14 @@ impl PlayerView {
 
         let timeline = timeline(
             format_time(time),
-            Slider::new(&self.seek)
-                .accessibility_label("Seek")
-                .bg(color::primary(cx))
-                .text_color(overlay::WHITE)
-                .disabled(self.playback.duration <= 0.),
+            keeping_focus(
+                &self.focus,
+                Slider::new(&self.seek)
+                    .accessibility_label("Seek")
+                    .bg(color::primary(cx))
+                    .text_color(overlay::WHITE)
+                    .disabled(self.playback.duration <= 0.),
+            ),
             (self.playback.buffered_until / self.playback.duration.max(1.)) as f32,
             preview,
             format_time(duration),
@@ -201,9 +205,12 @@ impl PlayerView {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.toggle_mute(&ToggleMute, window, cx)
                         })),
-                    Slider::new(&self.volume_slider)
-                        .accessibility_label("Volume")
-                        .text_color(overlay::WHITE),
+                    keeping_focus(
+                        &self.focus,
+                        Slider::new(&self.volume_slider)
+                            .accessibility_label("Volume")
+                            .text_color(overlay::WHITE),
+                    ),
                     self.volume_hud,
                 ),
             )
@@ -252,18 +259,20 @@ impl PlayerView {
         );
 
         let strip = strip.map(|strip| div().mb(gap::group()).child(strip));
+        // in PiP its window has the timeline; two would fight over the slider's bounds
+        let timeline = self.pip.is_none().then_some(timeline);
         bottom_bar(
             v_flex()
                 .w_full()
                 .children(strip)
-                .child(timeline)
+                .children(timeline)
                 .child(controls),
         )
         .into_any_element()
     }
 
     /// Scrub-preview thumbnail for `seconds`, cropped from the server's sprite sheet.
-    fn trickplay_preview(&self, seconds: f64) -> Option<AnyElement> {
+    fn trickplay_preview(&self, seconds: f64, cx: &mut Context<Self>) -> Option<AnyElement> {
         let item = self.playback.item.as_ref()?;
         let info = item.trickplay().filter(|i| i.width > 0 && i.height > 0)?;
         let (tile, x, y) = info.thumbnail_at(seconds);
@@ -273,9 +282,13 @@ impl PlayerView {
         let sprite_w = tile_w * info.tile_width as f32;
         let sprite_h = tile_h * info.tile_height as f32;
         let url = self.api.trickplay_tile_url(item, &info, tile);
+        let image = self
+            .playback
+            .scrub_tiles
+            .update(cx, |tiles, cx| tiles.get(url, &self.api, cx));
         Some(
             sprite_thumb(
-                url,
+                image,
                 size(tile_w, tile_h),
                 size(sprite_w, sprite_h),
                 point(x as f32 * scale, y as f32 * scale),
@@ -323,13 +336,17 @@ impl PlayerView {
                 true,
                 move |ix, cx| {
                     let track_id = choices[ix].0;
-                    on_load(cx, &|this, _| this.select_track(kind, track_id));
+                    on_load(cx, &|this, cx| this.select_track(kind, track_id, cx));
                 },
                 self.on_menu_open(cx),
             ));
         }
-        // submenu: same tracks, mpv's `secondary-sid`
-        let secondary_choices = track_choices(&tracks, true, |t| t.secondary);
+        // submenu: mpv's `secondary-sid`, so only tracks mpv has itself
+        let mut own = tracks;
+        if let Some(item) = &self.playback.item {
+            own.retain(|t| subtitles::mpv_id(item, Some(t.id)).is_some());
+        }
+        let secondary_choices = track_choices(&own, true, |t| t.secondary);
         let secondary_options = secondary_choices
             .iter()
             .map(|(_, l, c)| (l.clone(), *c))
@@ -342,7 +359,7 @@ impl PlayerView {
             true,
             move |list, ix, cx| {
                 on_load(cx, &|this, cx| match list {
-                    0 => this.select_track(kind, choices[ix].0),
+                    0 => this.select_track(kind, choices[ix].0, cx),
                     1 => this.select_secondary_subtitle(secondary_choices[ix].0),
                     _ => this.toggle_sync(cx),
                 });

@@ -13,24 +13,21 @@ impl AppView {
         let Screen::Main(main) = &self.screen else {
             return title_bar(cx);
         };
-        // Search, Settings and Watch stats belong to no tab; Movie/Series details stay under theirs
-        let off_tab = main.searching(cx)
-            || (main.search_open && main.search.read(cx).has_recent())
-            || main.details.shown().is_some_and(|view| {
-                let page = view.entity_type();
-                page == std::any::TypeId::of::<SettingsView>()
-                    || page == std::any::TypeId::of::<StatsPage>()
-            });
+        let visible = main.visible(cx);
+        let under_tab = matches!(visible, Visible::Detail(_) | Visible::Tab(_));
         let selected = TABS
             .iter()
             .position(|(t, _)| *t == main.tab)
-            .filter(|_| !off_tab);
+            .filter(|_| under_tab);
         let this = cx.entity().downgrade();
 
         let user_name = main.session.user_name.clone();
 
-        let search = if main.search_open || main.searching(cx) {
-            search_input(&main.search_input, cx).into_any_element()
+        // a suspended search keeps its text, but shows no field
+        let search = if main.search_open || matches!(visible, Visible::Search) {
+            search_input(&main.search_input, cx)
+                .on_action(cx.listener(Self::tab_from_search))
+                .into_any_element()
         } else {
             surface_icon_button("search", IconName::Search, "Search", cx)
                 .tooltip_with_action("Search", &FocusSearch, None)

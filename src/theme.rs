@@ -38,12 +38,13 @@ fn resolve(name: &str) -> &'static str {
 /// The theme `config` selects: [`CUSTOM`] while its JSON parses, else a bundled one.
 pub fn active(config: &Config) -> &'static str {
     let name = config.theme.as_deref().unwrap_or_default();
-    if name == CUSTOM
-        && config
-            .custom_theme
-            .as_deref()
-            .is_some_and(|json| parse_custom(json).is_ok())
-    {
+    shown(name, config.custom_theme.as_deref())
+}
+
+/// The theme that selecting `name` shows: [`CUSTOM`] while `custom` parses, else a
+/// bundled one.
+pub fn shown(name: &str, custom: Option<&str>) -> &'static str {
+    if name == CUSTOM && custom.is_some_and(|json| parse_custom(json).is_ok()) {
         CUSTOM
     } else {
         resolve(name)

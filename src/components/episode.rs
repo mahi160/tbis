@@ -6,7 +6,7 @@ use gpui_kit::*;
 
 use super::OnClick;
 use super::art;
-use super::list::{ItemSize, item};
+use super::list::{ItemSize, focus_frame, item, tab_stop};
 use super::tag::star_rating;
 use super::typography::paragraph;
 use crate::design::{color, gap, icon, sp, text};
@@ -24,16 +24,18 @@ pub struct EpisodeRow {
 }
 
 /// Still (plays, with scrim/progress/check), title, runtime · rating, overview;
-/// the row opens the Episode and `trailing` sits on the right.
+/// the row opens the Episode and `trailing` sits on the right. `focused` while the
+/// keyboard is on it.
 pub fn episode_row(
     row: EpisodeRow,
+    focused: bool,
     on_open: OnClick,
     on_play: OnClick,
     trailing: impl IntoElement,
     cx: &App,
 ) -> AnyElement {
     let muted_fg = color::muted_foreground(cx);
-    item(row.id.clone(), ItemSize::Sm, cx)
+    focus_frame(item(row.id.clone(), ItemSize::Sm, cx), focused, cx)
         .on_click(on_open)
         .child(
             art::art_tile("episode-still", sp(48.), sp(27.), cx)
@@ -41,7 +43,7 @@ pub fn episode_row(
                 .flex_shrink_0()
                 .on_click(on_play)
                 .child(art::image(row.still, cx))
-                .child(art::play_scrim("episode-still", None))
+                .child(art::play_scrim("episode-still", None).shown(focused))
                 .when_some(row.progress, |this, percent| {
                     this.child(art::progress_bar(
                         ElementId::Name(format!("episode-progress-{}", row.id).into()),
@@ -77,11 +79,12 @@ pub fn episode_result(
     still: Option<String>,
     series: String,
     label: String,
+    focused: bool,
     on_open: OnClick,
     cx: &App,
 ) -> AnyElement {
     let muted_fg = color::muted_foreground(cx);
-    item(id.into(), ItemSize::Sm, cx)
+    focus_frame(item(id.into(), ItemSize::Sm, cx), focused, cx)
         .on_click(on_open)
         .child(art::thumb(still, sp(40.), sp(22.5), cx))
         .child(
@@ -100,10 +103,14 @@ pub fn episode_result(
         .into_any_element()
 }
 
-/// Recent-search row: muted icon, the query.
+/// Recent-search row: muted icon, the query. A tab stop; a press leaves focus where it was.
 pub fn recent_query(id: impl Into<ElementId>, query: SharedString, cx: &App) -> Stateful<Div> {
     use gpui_kit::component::{Icon, IconName};
-    item(id, ItemSize::Xs, cx)
+    let focused = color::hover(cx);
+    let row = tab_stop(item(id, ItemSize::Xs, cx), cx);
+    let ring = color::ring(cx);
+    row.focus_visible(move |this| this.bg(focused).border_color(ring))
+        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
         .child(
             Icon::new(IconName::Search)
                 .size(icon::default())

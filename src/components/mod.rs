@@ -5,6 +5,7 @@
 pub mod art;
 pub mod avatar;
 pub mod backdrop;
+pub mod browse;
 pub mod button;
 pub mod card;
 pub mod chart;
@@ -32,6 +33,7 @@ pub mod title_bar;
 pub mod toggle_button;
 pub mod typography;
 pub mod video;
+pub mod windowed;
 
 pub type OnClick = Box<dyn Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App)>;
 /// Pointer entered (`true`) or left an element.

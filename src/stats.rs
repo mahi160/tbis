@@ -158,10 +158,16 @@ pub struct StatsView {
 impl StatsView {
     pub fn new(api: Api, cx: &mut Context<Self>) -> Self {
         let _load = cx.spawn(async move |this, cx| {
-            let result = api.played_items().await;
+            // a long history is slow to decode and add up; dropping the page cancels both
+            let result = cx
+                .background_spawn(async move {
+                    let items = api.played_items().await?;
+                    anyhow::Ok(WatchStats::compute(&items, today()))
+                })
+                .await;
             this.update(cx, |this, cx| {
                 match result {
-                    Ok(items) => this.stats = Some(WatchStats::compute(&items, today())),
+                    Ok(stats) => this.stats = Some(stats),
                     Err(err) => this.error = Some(format!("Could not load stats: {err}").into()),
                 }
                 cx.notify();

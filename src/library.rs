@@ -1,11 +1,14 @@
+use std::borrow::Borrow;
 use std::ops::Range;
+use std::rc::Rc;
 
 use gpui_kit::component::v_flex;
 use gpui_kit::*;
 
 use crate::components::OnClick;
+use crate::components::browse::{self, Cursor, Key, step};
 use crate::components::button::menu_button;
-use crate::components::card::poster_card;
+use crate::components::card::{CardSlot, poster_card};
 use crate::components::image_cache::{LruImages, lru_images};
 use crate::components::layout::{counted_title, grid_row, grow, header_row, poster_columns};
 use crate::components::menu::choice_menu;
@@ -14,7 +17,9 @@ use crate::components::tabs::scrolling_tabs;
 use crate::config::LibraryGrouping;
 use crate::design::{gap, page, size};
 use crate::freshness::Freshness;
-use crate::jellyfin::{Api, Item, Kind, Library, Sort, UserDataChange, apply_user_data};
+use crate::jellyfin::{
+    Api, Item, Kind, Library, Sort, UserDataChange, apply_user_data, apply_user_data_shared,
+};
 use crate::nav::Nav;
 
 /// Decoded posters kept per grid: a few full screens' worth (each ~0.6 MB), so
@@ -28,7 +33,11 @@ pub struct SortChanged(pub Sort);
 pub struct LibraryView {
     kind: Kind,
     api: Api,
+    /// The order `items` are in, and the saved preference.
     sort: Sort,
+    /// A picked order not loaded yet; saved only once it is. Stays after a failure, so
+    /// Retry asks for it again.
+    requested: Option<Sort>,
     grouping: LibraryGrouping,
     /// This kind's Libraries, in server order; loaded only with `Separate` grouping.
     libraries: Vec<Library>,
@@ -36,7 +45,8 @@ pub struct LibraryView {
     picked: Option<Library>,
     /// The Library `items` came from; a failed load puts `picked` back to it.
     shown: Option<Library>,
-    items: Vec<Item>,
+    /// Shared with their cards, which would otherwise copy each one per frame.
+    items: Vec<Rc<Item>>,
     images: Entity<LruImages>,
     /// `items` names lowercased once per load, for Search's per-keystroke matching.
     names: Vec<String>,
@@ -44,6 +54,8 @@ pub struct LibraryView {
     pending_user_data: Vec<UserDataChange>,
     error: Option<SharedString>,
     scroll: UniformListScrollHandle,
+    /// The keyboard's place in the grid.
+    cursor: Cursor,
     columns: usize,
     card_width: Pixels,
     freshness: Freshness,
@@ -65,6 +77,7 @@ impl LibraryView {
             kind,
             api,
             sort,
+            requested: None,
             grouping,
             libraries: Vec::new(),
             picked: None,
@@ -76,6 +89,7 @@ impl LibraryView {
             pending_user_data: Vec::new(),
             error: None,
             scroll: UniformListScrollHandle::new(),
+            cursor: Cursor::new(cx),
             columns: 1,
             card_width: size::poster_min_w(),
             freshness: Freshness::default(),
@@ -85,7 +99,7 @@ impl LibraryView {
 
     /// Loaded items whose name contains `needle` (already lowercase); empty until the
     /// tab is first opened.
-    pub fn name_matches(&self, needle: &str) -> impl Iterator<Item = &Item> {
+    pub fn name_matches(&self, needle: &str) -> impl Iterator<Item = &Rc<Item>> {
         self.items
             .iter()
             .zip(&self.names)
@@ -109,7 +123,7 @@ impl LibraryView {
         visible: bool,
         cx: &mut Context<Self>,
     ) {
-        if apply_user_data(&mut self.items, changes) {
+        if apply_user_data_shared(&mut self.items, changes) {
             cx.notify();
         }
         if self.kind == Kind::Series
@@ -154,9 +168,11 @@ impl LibraryView {
 
     /// Keeps showing the current list until fresh data arrives.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        let (api, kind, sort) = (self.api.clone(), self.kind, self.sort);
+        let (api, kind) = (self.api.clone(), self.kind);
+        let sort = self.requested.unwrap_or(self.sort);
         let separate = self.grouping == LibraryGrouping::Separate;
         let picked = self.picked.clone();
+        let known = self.libraries.clone();
         self.pending_user_data.clear();
         self.loading = true;
         cx.notify();
@@ -165,40 +181,47 @@ impl LibraryView {
             // whole-Library JSON is large; decode it off the UI thread
             let result = cx
                 .background_spawn(async move {
-                    // the grid can still show All without the tabs
-                    let libraries = if separate {
-                        let mut libraries = api.libraries().await.unwrap_or_else(|err| {
-                            crate::log::write(&format!("libraries lookup failed: {err}"));
-                            Vec::new()
-                        });
-                        libraries.retain(|library| library.kind == kind);
-                        libraries
+                    let lookup = if separate {
+                        api.libraries().await.map(|mut libraries| {
+                            libraries.retain(|library| library.kind == kind);
+                            libraries
+                        })
                     } else {
-                        Vec::new()
+                        Ok(Vec::new())
                     };
-                    // a picked Library that's gone (or the only one left) falls back to All
-                    let picked = picked.filter(|p| libraries.len() > 1 && libraries.contains(p));
+                    let (libraries, picked, lookup_error) = after_lookup(lookup, known, picked);
                     let items = api.library(kind, sort, picked.as_ref()).await?;
                     let names = items.iter().map(|item| item.name.to_lowercase()).collect();
-                    anyhow::Ok((libraries, picked, items, names))
+                    anyhow::Ok((libraries, picked, items, names, lookup_error))
                 })
                 .await;
             this.update(cx, |this, cx| {
                 this.loading = false;
                 let pending = std::mem::take(&mut this.pending_user_data);
                 match result {
-                    Ok((libraries, picked, mut items, names)) => {
+                    Ok((libraries, picked, mut items, names, lookup_error)) => {
                         apply_user_data(&mut items, &pending);
-                        if picked != this.picked {
+                        if picked != this.picked || sort != this.sort {
                             this.scroll.scroll_to_item(0, ScrollStrategy::Top);
                         }
                         this.libraries = libraries;
                         this.picked = picked.clone();
                         this.shown = picked;
-                        this.items = items;
+                        this.items = items.into_iter().map(Rc::new).collect();
                         this.names = names;
-                        this.error = None;
-                        this.freshness.mark_loaded();
+                        this.requested = None;
+                        if sort != this.sort {
+                            this.sort = sort;
+                            cx.emit(SortChanged(sort));
+                        }
+                        // a failed lookup leaves the view stale, so the next visit asks again
+                        if lookup_error.is_none() {
+                            this.freshness.mark_loaded();
+                        } else {
+                            this.freshness.mark_stale();
+                        }
+                        this.error = lookup_error
+                            .map(|err| format!("Could not load Libraries: {err}").into());
                     }
                     Err(err) => {
                         this.picked = this.shown.clone();
@@ -212,23 +235,49 @@ impl LibraryView {
     }
 
     fn set_sort(&mut self, sort: Sort, cx: &mut Context<Self>) {
-        if sort == self.sort {
+        let requested = (sort != self.sort).then_some(sort);
+        // nothing pending to drop, or already on its way
+        if requested == self.requested && (requested.is_none() || self.loading) {
             return;
         }
-        self.sort = sort;
-        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
-        cx.emit(SortChanged(sort));
+        self.requested = requested;
         self.refresh(cx);
     }
 
-    fn render_rows(&self, rows: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn cursor_index(&self) -> Option<usize> {
+        self.cursor.index(self.items.iter().map(|i| i.id.as_str()))
+    }
+
+    fn key(&mut self, key: Key, cx: &mut Context<Self>) {
+        let Some(ix) = self.cursor_index() else {
+            return;
+        };
+        match key {
+            Key::Move(to) => {
+                if let Some(next) = step(ix, self.items.len(), self.columns, to) {
+                    self.cursor.set(&self.items[next].id, next);
+                    cx.notify();
+                }
+            }
+            Key::Open => cx.emit(Nav::Open(Item::clone(&self.items[ix]))),
+            Key::Play => cx.emit(Nav::Play(Item::clone(&self.items[ix]))),
+        }
+    }
+
+    fn render_rows(
+        &self,
+        rows: Range<usize>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let focused = self.cursor_index().filter(|_| self.cursor.shown(window));
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let start = row * self.columns;
             let end = (start + self.columns).min(self.items.len());
             let mut cards = Vec::with_capacity(end - start);
-            for item in &self.items[start..end] {
-                cards.push(self.render_card(item, cx));
+            for ix in start..end {
+                cards.push(self.render_card(ix, focused == Some(ix), window, cx));
             }
             out.push(grid_row(cards).into_any_element());
         }
@@ -243,16 +292,30 @@ impl LibraryView {
         }
     }
 
-    fn render_card(&self, item: &Item, cx: &mut Context<Self>) -> AnyElement {
-        let item_ = item.clone();
-        let open: OnClick = Box::new(
-            cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(Nav::Open(item_.clone()))),
-        );
-        let item_ = item.clone();
-        let play: OnClick = Box::new(
-            cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(Nav::Play(item_.clone()))),
-        );
-        poster_card(&self.api, item, self.card_width, play, open, cx)
+    fn render_card(
+        &self,
+        ix: usize,
+        focused: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let item = &self.items[ix];
+        // a click moves the keyboard here too, so it is here again after Back
+        let item_ = Rc::clone(item);
+        let open: OnClick = Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            this.cursor.set(&item_.id, ix);
+            cx.emit(Nav::Open(Item::clone(&item_)))
+        }));
+        let item_ = Rc::clone(item);
+        let play: OnClick = Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            this.cursor.set(&item_.id, ix);
+            cx.emit(Nav::Play(Item::clone(&item_)))
+        }));
+        let slot = CardSlot {
+            width: self.card_width,
+            focused,
+        };
+        poster_card(&self.api, item, slot, play, open, window, cx)
     }
 
     /// All, then one tab per Library; none unless there are two or more to pick from.
@@ -282,9 +345,14 @@ impl LibraryView {
 
     fn render_sort_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity().downgrade();
-        let current = self.sort;
+        let pending = self.requested.filter(|_| self.loading);
+        let current = pending.unwrap_or(self.sort);
+        let label = match pending {
+            Some(sort) => format!("Sorting by {}…", sort.label()),
+            None => format!("Sort: {}", self.sort.label()),
+        };
         choice_menu(
-            menu_button("library-sort", cx).label(format!("Sort: {}", current.label())),
+            menu_button("library-sort", cx).label(label),
             Sort::ALL
                 .iter()
                 .map(|sort| (sort.label().into(), *sort == current))
@@ -299,15 +367,42 @@ impl LibraryView {
     }
 }
 
-fn names_unknown(items: &[Item], changes: &[UserDataChange]) -> bool {
+/// The tabs, the picked Library, and why the lookup failed, if it did. A failed lookup
+/// keeps what was confirmed last; only a successful one can drop the pick.
+fn after_lookup(
+    lookup: anyhow::Result<Vec<Library>>,
+    known: Vec<Library>,
+    picked: Option<Library>,
+) -> (Vec<Library>, Option<Library>, Option<anyhow::Error>) {
+    match lookup {
+        Ok(libraries) => {
+            // a picked Library that's gone (or the only one left) falls back to All
+            let picked = picked.filter(|p| libraries.len() > 1 && libraries.contains(p));
+            (libraries, picked, None)
+        }
+        Err(err) => (known, picked, Some(err)),
+    }
+}
+
+fn names_unknown(items: &[impl Borrow<Item>], changes: &[UserDataChange]) -> bool {
     changes
         .iter()
-        .any(|change| !items.iter().any(|item| item.id == change.item_id))
+        .any(|change| !items.iter().any(|item| item.borrow().id == change.item_id))
 }
 
 impl Render for LibraryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        (self.columns, self.card_width) = poster_columns(window);
+        let (columns, card_width) = poster_columns(window);
+        if columns != self.columns {
+            self.cursor.reveal_next();
+        }
+        (self.columns, self.card_width) = (columns, card_width);
+        if self.cursor.take_reveal(window)
+            && let Some(ix) = self.cursor_index()
+        {
+            self.scroll
+                .scroll_to_item(ix / self.columns, ScrollStrategy::Nearest);
+        }
 
         let count = (!self.items.is_empty()).then_some(self.items.len());
         let header = header_row(
@@ -340,13 +435,24 @@ impl Render for LibraryView {
                 .flex_1()
                 .min_h_0()
                 .child(
-                    uniform_list(
-                        "library-grid",
-                        rows,
-                        cx.processor(|this, range, _, cx| this.render_rows(range, cx)),
-                    )
+                    browse::group("library-browse", &self.cursor, {
+                        let this = cx.entity().downgrade();
+                        move |key, _, cx| {
+                            this.update(cx, |this, cx| this.key(key, cx)).ok();
+                        }
+                    })
                     .size_full()
-                    .track_scroll(&self.scroll),
+                    .child(
+                        uniform_list(
+                            "library-grid",
+                            rows,
+                            cx.processor(|this, range, window, cx| {
+                                this.render_rows(range, window, cx)
+                            }),
+                        )
+                        .size_full()
+                        .track_scroll(&self.scroll),
+                    ),
                 )
                 .into_any_element()
         };
@@ -373,6 +479,46 @@ impl Render for LibraryView {
 
 #[cfg(test)]
 mod tests {
+    use super::after_lookup;
+    use crate::jellyfin::{Kind, Library};
+
+    fn library(id: &str) -> Library {
+        Library {
+            id: id.into(),
+            name: id.into(),
+            kind: Kind::Movie,
+        }
+    }
+
+    #[test]
+    fn only_a_successful_lookup_can_drop_the_picked_library() {
+        let both = vec![library("a"), library("b")];
+        let picked = Some(library("b"));
+
+        let (tabs, kept, error) = after_lookup(
+            Err(anyhow::anyhow!("offline")),
+            both.clone(),
+            picked.clone(),
+        );
+        assert!(tabs == both && kept == picked && error.is_some());
+
+        let (_, kept, error) = after_lookup(Ok(both.clone()), Vec::new(), picked.clone());
+        assert!(kept == picked && error.is_none());
+
+        // gone, or the only one left: back to All
+        let others = vec![library("a"), library("c")];
+        assert!(
+            after_lookup(Ok(others), both.clone(), picked.clone())
+                .1
+                .is_none()
+        );
+        assert!(
+            after_lookup(Ok(vec![library("b")]), both, picked)
+                .1
+                .is_none()
+        );
+    }
+
     use super::{Item, UserDataChange, names_unknown};
 
     #[test]

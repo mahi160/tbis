@@ -6,7 +6,7 @@
 
 **Blocked by:** The owner creating and storing the keys.
 
-**Status:** needs-human. The owner selected free self-managed Ed25519 signatures for both platforms. `.scratch/setup-update-signing.sh` generates a private key outside the repository, asks before uploading it as `TBIS_UPDATE_SIGNING_KEY`, and writes only the public key to `assets/update-public-key.hex`. Key setup is not yet confirmed; release signing and updater verification must wait for the trusted public key. No private key is requested in chat. `bash -n` passes. ShellCheck passes with SC1087 and SC2329 excluded; those diagnostics originate in the unchanged wizard-template library, not its setup stages. The wizard has not been run by the agent.
+**Status:** code landed; unproven until a release runs. The owner selected free self-managed Ed25519 signatures for both platforms and created the key with `.scratch/setup-update-signing.sh`: the private half is the `TBIS_UPDATE_SIGNING_KEY` secret, the public half `assets/update-public-key.hex`. `scripts/sign-release.sh` signs the `shasum -a 256` line of each app zip, so a signature holds for one version and platform; `src/update.rs` refuses a download without a matching one. Builds released before this don't check signatures.
 
 **Read first:** `src/update.rs`, `src/update/bundle.rs`, `src/platform/macos/update.rs`, `.github/workflows/release.yml`, `.scratch/p3-gaps/issues/05-distribution-bundled-libmpv-and-updates.md`.
 
@@ -25,5 +25,5 @@
 ## Done when
 
 - [ ] A release carries a signature per app zip
-- [ ] The updater refuses a zip whose signature does not match the embedded key
-- [ ] The three tests pass
+- [x] The updater refuses a zip whose signature does not match the embedded key
+- [x] The three tests pass

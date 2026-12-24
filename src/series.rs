@@ -1,20 +1,25 @@
+use std::collections::HashMap;
+
 use gpui_kit::component::button::Button;
-use gpui_kit::component::{IconName, h_flex, v_flex};
+use gpui_kit::component::{IconName, h_flex};
 use gpui_kit::*;
 
+use crate::components::OnClick;
 use crate::components::backdrop::backdrop;
+use crate::components::browse::{self, Cursor, Key, step};
 use crate::components::button::primary_button;
 use crate::components::detail::{
     cast_row, detail_header, genres_line, header_body, media_tags, meta_line,
 };
 use crate::components::episode::{EpisodeRow, episode_row};
 use crate::components::layout::scroll_page;
-use crate::components::status::{Status, episode_skeletons, inline_status};
+use crate::components::status::{Status, episode_skeletons, error_banner, inline_status};
 use crate::components::tabs::scrolling_tabs;
 use crate::components::toggle_button::{Toggle, toggle_button};
 use crate::components::typography::{paragraph, title};
+use crate::components::windowed::{RowsHandle, windowed_rows};
 use crate::config::HideSpoilers;
-use crate::design::{gap, size};
+use crate::design::{gap, page, size};
 use crate::detail::{self, UserDataView};
 use crate::jellyfin::{Api, Item, UserData, blurred, episode_code};
 use crate::nav::Nav;
@@ -33,6 +38,9 @@ pub struct SeriesView {
     mutation_error: Option<(String, bool, SharedString)>,
     /// Kept by the view so Back from an Episode page lands where the user was.
     scroll: ScrollHandle,
+    /// The keyboard's place in the Episode list, and where that list is on the page.
+    cursor: Cursor,
+    rows: RowsHandle,
     mutations: detail::UserDataMutations,
     _load: Task<()>,
     _next_up: Task<()>,
@@ -101,6 +109,8 @@ impl SeriesView {
             error: None,
             mutation_error: None,
             scroll: ScrollHandle::new(),
+            cursor: Cursor::new(cx),
+            rows: RowsHandle::default(),
             mutations: detail::UserDataMutations::default(),
             _load: Task::ready(()),
             _next_up: Task::ready(()),
@@ -131,6 +141,8 @@ impl SeriesView {
         let id = self.series.id.clone();
         let mutation_snapshot = self.mutations.snapshot();
         let watched_revision = self.mutations.watched_revision();
+        self.loading = true;
+        cx.notify();
         self._load = cx.spawn(async move |this, cx| {
             let (details, seasons, next_up) =
                 futures::join!(api.item(&id), api.seasons(&id), api.next_up(&id));
@@ -162,6 +174,7 @@ impl SeriesView {
                         })
                         .unwrap_or(0);
                     this.seasons = seasons;
+                    this.error = None;
                     this.load_episodes(cx);
                 }
                 Err(err) => {
@@ -198,13 +211,44 @@ impl SeriesView {
         });
     }
 
+    /// Asks again for whichever load failed.
+    fn retry(&mut self, cx: &mut Context<Self>) {
+        if self.loading {
+            return;
+        }
+        if self.seasons.is_empty() {
+            self.load_series(cx);
+        } else {
+            self.load_episodes(cx);
+        }
+    }
+
     fn select_season(&mut self, index: usize, cx: &mut Context<Self>) {
         if index == self.selected || index >= self.seasons.len() {
             return;
         }
         self.selected = index;
         self.episodes.clear();
+        self.cursor.clear();
+        self.error = None;
+        self.scroll_to_seasons();
         self.load_episodes(cx);
+    }
+
+    /// Scrolled past the season tabs, comes back up to them, so the new season starts
+    /// at its first Episode.
+    fn scroll_to_seasons(&self) {
+        // the page's children: the backdrop when there is one, the header, the tabs
+        let tabs = usize::from(self.api.backdrop_url(&self.series).is_some()) + 1;
+        let Some(bounds) = self.scroll.bounds_for_item(tabs) else {
+            return;
+        };
+        let top = bounds.top() - self.scroll.bounds().top() - gap::group();
+        let mut offset = self.scroll.offset();
+        if -offset.y > top {
+            offset.y = -top;
+            self.scroll.set_offset(offset);
+        }
     }
 
     fn load_episodes(&mut self, cx: &mut Context<Self>) {
@@ -223,12 +267,14 @@ impl SeriesView {
                 this.loading = false;
                 match result {
                     Ok(mut episodes) => {
+                        // a long season would otherwise be searched once per Episode
+                        let previous: HashMap<&str, &UserData> = this
+                            .episodes
+                            .iter()
+                            .map(|item| (item.id.as_str(), &item.user_data))
+                            .collect();
                         for episode in &mut episodes {
-                            let current = this
-                                .episodes
-                                .iter()
-                                .find(|item| item.id == episode.id)
-                                .map(|item| &item.user_data);
+                            let current = previous.get(episode.id.as_str()).copied();
                             this.mutations.preserve_refresh(
                                 &episode.id,
                                 &mutation_snapshot,
@@ -344,15 +390,48 @@ impl SeriesView {
         )
     }
 
-    fn render_episode(&self, episode: &Item, cx: &mut Context<Self>) -> AnyElement {
+    fn cursor_index(&self) -> Option<usize> {
+        self.cursor
+            .index(self.episodes.iter().map(|e| e.id.as_str()))
+    }
+
+    fn key(&mut self, key: Key, cx: &mut Context<Self>) {
+        let Some(at) = self.cursor_index() else {
+            return;
+        };
+        match key {
+            Key::Move(to) => {
+                if let Some(next) = step(at, self.episodes.len(), 1, to) {
+                    self.cursor.set(&self.episodes[next].id, next);
+                    cx.notify();
+                }
+            }
+            Key::Open => cx.emit(Nav::Open(self.episodes[at].clone())),
+            Key::Play => cx.emit(Nav::Play(self.episodes[at].clone())),
+        }
+    }
+
+    /// `current` is the row the keyboard would act on, `focused` whether to show it.
+    fn render_episode(
+        &self,
+        at: usize,
+        current: bool,
+        focused: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let episode = &self.episodes[at];
         let open = {
             let episode = episode.clone();
-            cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(Nav::Open(episode.clone())))
+            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.cursor.set(&episode.id, at);
+                cx.emit(Nav::Open(episode.clone()))
+            })
         };
         let play = {
             let episode = episode.clone();
-            cx.listener(move |_, _: &ClickEvent, _, cx| {
+            cx.listener(move |this, _: &ClickEvent, _, cx| {
                 cx.stop_propagation(); // row itself opens the Episode page
+                this.cursor.set(&episode.id, at);
                 cx.emit(Nav::Play(episode.clone()))
             })
         };
@@ -380,18 +459,28 @@ impl SeriesView {
             progress,
             played: episode.user_data.played,
         };
-        let toggle = self.toggle_button(
-            episode,
-            ElementId::Name(format!("episode-played-{}", episode.id).into()),
-            Toggle::Played,
-            cx,
-        );
-        episode_row(row, Box::new(open), Box::new(play), toggle, cx)
+        let toggle = self
+            .toggle_button(
+                episode,
+                ElementId::Name(format!("episode-played-{}", episode.id).into()),
+                Toggle::Played,
+                cx,
+            )
+            // one Tab stop after the list, for the current row, not one per Episode
+            .tab_stop(current);
+        episode_row(row, focused, Box::new(open), Box::new(play), toggle, cx)
     }
 }
 
 impl Render for SeriesView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self.cursor_index();
+        if self.cursor.take_reveal(window)
+            && let Some(at) = current
+        {
+            self.rows.reveal(&self.scroll, at, page());
+        }
+        let focused = current.filter(|_| self.cursor.shown(window));
         let seasons = (!self.seasons.is_empty()).then(|| {
             scrolling_tabs(
                 "seasons",
@@ -405,16 +494,40 @@ impl Render for SeriesView {
         let status = Status::pick(
             self.mutation_error
                 .as_ref()
-                .map(|(_, _, error)| error.clone())
-                .or_else(|| self.error.clone()),
+                .map(|(_, _, error)| error.clone()),
             self.loading && none,
-            none.then(|| "No episodes".into()),
+            // a failed load says so itself, with a Retry
+            (none && self.error.is_none()).then(|| "No episodes".into()),
         );
+        let retry: OnClick = Box::new(cx.listener(|this, _, _, cx| this.retry(cx)));
+        let failure = self
+            .error
+            .clone()
+            .map(|error| error_banner(error, retry, self.loading, cx));
 
-        let mut episodes = Vec::with_capacity(self.episodes.len());
-        for episode in &self.episodes {
-            episodes.push(self.render_episode(episode, cx));
-        }
+        // only the Episodes in view are built, however long the season
+        let rows = windowed_rows(
+            &self.scroll,
+            &self.rows,
+            self.episodes.len(),
+            current,
+            gap::tight(),
+            {
+                let this = cx.entity();
+                move |at, _, cx| {
+                    this.update(cx, |this, cx| {
+                        this.render_episode(at, current == Some(at), focused == Some(at), cx)
+                    })
+                }
+            },
+        );
+        let episodes = browse::group("episodes", &self.cursor, {
+            let this = cx.entity().downgrade();
+            move |key, _, cx| {
+                this.update(cx, |this, cx| this.key(key, cx)).ok();
+            }
+        })
+        .child(rows);
 
         scroll_page("series-detail")
             .relative()
@@ -427,11 +540,12 @@ impl Render for SeriesView {
             )
             .child(self.render_header(cx))
             .children(seasons)
+            .children(failure)
             .children(match status {
                 Some(Status::Loading) => Some(episode_skeletons().into_any_element()),
                 status => inline_status(status, cx),
             })
-            .child(v_flex().gap(gap::tight()).children(episodes))
+            .child(episodes)
             .children(cast_row(&self.api, &self.series, cx))
     }
 }

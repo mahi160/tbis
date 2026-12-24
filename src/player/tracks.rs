@@ -1,11 +1,16 @@
 //! Audio and subtitle tracks: external subtitles, manual picks, and the remembered
 //! picks applied once a load's track list is complete.
 
+use gpui_kit::Context;
+
 use crate::config::TrackKey;
+use crate::jellyfin::Stream;
+use crate::language::same_language;
 use crate::mpv::{Track, TrackKind};
 
 use super::PlayerView;
 use super::logged;
+use super::subtitles;
 
 /// When remembered tracks may be applied for one load: once, after every external
 /// subtitle it adds has settled (added or failed).
@@ -47,7 +52,10 @@ impl SubtitleReadiness {
 
 impl PlayerView {
     pub(super) fn tracks_changed(&mut self, tracks: Vec<Track>) {
-        self.playback.tracks = tracks;
+        self.playback.tracks = match &self.playback.item {
+            Some(item) => subtitles::listed(item, tracks),
+            None => tracks,
+        };
         self.playback.info_static = None;
         self.apply_tracks_if_ready();
     }
@@ -96,35 +104,58 @@ impl PlayerView {
         }
     }
 
-    pub(super) fn select_track(&mut self, kind: TrackKind, id: Option<i64>) {
-        let Some(result) = self.mpv.as_ref().map(|mpv| mpv.select_track(kind, id)) else {
+    pub(super) fn select_track(
+        &mut self,
+        kind: TrackKind,
+        id: Option<i64>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mpv) = &self.mpv else {
             return;
         };
-        if result.is_ok() {
-            self.remember_track(kind, id);
-        }
+        let mpv_id = match &self.playback.item {
+            Some(item) if kind == TrackKind::Subtitle => subtitles::mpv_id(item, id),
+            _ => id,
+        };
+        let result = mpv.select_track(kind, mpv_id);
+        let changed = result.is_ok();
         logged("select_track", result);
+        if !changed {
+            return;
+        }
+        // before any reload, which draws what is remembered
+        self.remember_track(kind, id);
+        // only a new stream changes what the server draws into the picture
+        if kind == TrackKind::Subtitle
+            && let Some(item) = &self.playback.item
+            && let Some(drawn) = item.stream.drawn
+            && id.and_then(|id| subtitles::burnable(item, id)) != drawn
+        {
+            self.reload_current(cx);
+        }
     }
 
+    /// Only mpv's own tracks: one the server draws cannot also be a second subtitle.
     pub(super) fn select_secondary_subtitle(&mut self, id: Option<i64>) {
-        let Some(item_id) = self.playback.item.as_ref().map(|item| item.id.clone()) else {
+        let Some(item) = self.playback.item.clone() else {
             return;
         };
         let key = id.and_then(|id| self.track_key(TrackKind::Subtitle, id));
-        if id.is_some() && key.is_none() {
+        let mpv_id = subtitles::mpv_id(&item, id);
+        if id.is_some() && (key.is_none() || mpv_id.is_none()) {
             return;
         }
         let Some(result) = self
             .mpv
             .as_ref()
-            .map(|mpv| mpv.select_secondary_subtitle(id))
+            .map(|mpv| mpv.select_secondary_subtitle(mpv_id))
         else {
             return;
         };
         if result.is_ok() {
             self.track_prefs
                 .memory
-                .entry(item_id)
+                .entry(item.id.clone())
                 .or_default()
                 .secondary_key = key;
         }
@@ -141,19 +172,13 @@ impl PlayerView {
         Some(track_key(
             track,
             &self.playback.tracks,
-            item.stream.route.uses_source_indexes(),
+            indexed(&item.stream, kind),
         ))
     }
 
     fn remembered_id(&self, kind: TrackKind, key: &TrackKey) -> Option<i64> {
-        let source_indexes = self
-            .playback
-            .item
-            .as_ref()?
-            .stream
-            .route
-            .uses_source_indexes();
-        find_track(&self.playback.tracks, kind, key, source_indexes)
+        let stream = &self.playback.item.as_ref()?.stream;
+        find_track(&self.playback.tracks, kind, key, indexed(stream, kind))
     }
 
     /// Records a manual track pick: this exact item's choice, plus (audio always;
@@ -226,23 +251,6 @@ impl PlayerView {
             .and_then(|p| p.audio_lang.clone())
             .or_else(|| preferred.audio_lang.clone())
             .or_else(|| global.audio_lang.clone());
-        let subtitles_enabled = series_pref
-            .as_ref()
-            .and_then(|p| p.subtitles_enabled)
-            .or(preferred.subtitles_enabled)
-            .or(global.subtitles_enabled)
-            .unwrap_or(false);
-        // language from the same scope that decided subtitles are on
-        let subtitle_lang = series_pref
-            .as_ref()
-            .and_then(|p| p.subtitle_lang.clone())
-            .or_else(|| {
-                preferred
-                    .subtitles_enabled
-                    .and(preferred.subtitle_lang.clone())
-            })
-            .or_else(|| global.subtitle_lang.clone());
-
         let Some(mpv) = self.mpv.as_ref() else {
             return;
         };
@@ -254,19 +262,16 @@ impl PlayerView {
             logged("select_track", mpv.select_track(TrackKind::Audio, Some(id)));
         }
 
-        let primary = match remembered {
-            Some(r) if r.subtitle_off => Some(None),
-            Some(r) if r.subtitle_key.is_some() => Some(
-                r.subtitle_key
-                    .as_ref()
-                    .and_then(|key| self.remembered_id(TrackKind::Subtitle, key)),
-            ),
-            _ if subtitles_enabled => self
-                .track_by_lang(TrackKind::Subtitle, subtitle_lang.as_deref())
-                .map(Some),
-            _ => None,
-        };
+        let primary = subtitles::wanted(
+            &self.playback.tracks,
+            &item,
+            &self.track_prefs,
+            &self.language,
+        )
+        // a track drawn into the picture leaves mpv none to add over it
+        .or(item.stream.drawn.flatten().map(|_| None));
         if let Some(id) = primary {
+            let id = subtitles::mpv_id(&item, id);
             logged("select_track", mpv.select_track(TrackKind::Subtitle, id));
         }
         if let Some(key) = remembered.and_then(|r| r.secondary_key.as_ref()) {
@@ -282,26 +287,16 @@ impl PlayerView {
                 .filter(|id| Some(*id) != primary);
             logged(
                 "select_secondary_subtitle",
-                mpv.select_secondary_subtitle(secondary),
+                mpv.select_secondary_subtitle(subtitles::mpv_id(&item, secondary)),
             );
         }
     }
 
     fn track_by_lang(&self, kind: TrackKind, lang: Option<&str>) -> Option<i64> {
-        let lang = lang?;
-        self.playback
-            .tracks
-            .iter()
-            .find(|t| {
-                t.kind == kind
-                    && t.lang
-                        .as_deref()
-                        .is_some_and(|l| crate::settings::same_language(l, lang))
-            })
-            .map(|t| t.id)
+        track_by_lang(&self.playback.tracks, kind, lang)
     }
 
-    pub(super) fn toggle_subtitle(&mut self) {
+    pub(super) fn toggle_subtitle(&mut self, cx: &mut Context<Self>) {
         let tracks: Vec<&Track> = self
             .playback
             .tracks
@@ -310,9 +305,11 @@ impl PlayerView {
             .collect();
         if let Some(selected) = tracks.iter().find(|t| t.selected) {
             let key = self.track_key(TrackKind::Subtitle, selected.id);
-            self.select_track(TrackKind::Subtitle, None);
-            if let Some(item) = &self.playback.item
-                && let Some(choice) = self.track_prefs.memory.get_mut(&item.id)
+            // read first: turning off a drawn track reloads the item
+            let item_id = self.playback.item.as_ref().map(|item| item.id.clone());
+            self.select_track(TrackKind::Subtitle, None, cx);
+            if let Some(item_id) = item_id
+                && let Some(choice) = self.track_prefs.memory.get_mut(&item_id)
                 && choice.subtitle_off
             {
                 choice.subtitle_key = key;
@@ -329,13 +326,13 @@ impl PlayerView {
                 None => tracks.first().map(|t| t.id),
             };
             if let Some(id) = id {
-                self.select_track(TrackKind::Subtitle, Some(id));
+                self.select_track(TrackKind::Subtitle, Some(id), cx);
             }
         }
     }
 
     /// Selects the next track of `kind`, wrapping. Subtitle also cycles through "off".
-    pub(super) fn cycle_track(&mut self, kind: TrackKind) {
+    pub(super) fn cycle_track(&mut self, kind: TrackKind, cx: &mut Context<Self>) {
         let tracks: Vec<&Track> = self
             .playback
             .tracks
@@ -356,7 +353,29 @@ impl PlayerView {
                 Some(tracks[next].id)
             }
         };
-        self.select_track(kind, id);
+        self.select_track(kind, id, cx);
+    }
+}
+
+/// Whether `kind`'s stream indexes in `stream` are the file's own: the unchanged file,
+/// or the subtitles listed for a conversion, which are read from the file's description.
+pub(super) fn indexed(stream: &Stream, kind: TrackKind) -> bool {
+    stream.route.uses_source_indexes() || kind == TrackKind::Subtitle && stream.drawn.is_some()
+}
+
+pub(super) fn track_by_lang(tracks: &[Track], kind: TrackKind, lang: Option<&str>) -> Option<i64> {
+    let lang = lang?;
+    tracks
+        .iter()
+        .find(|t| t.kind == kind && t.lang.as_deref().is_some_and(|l| same_language(l, lang)))
+        .map(|t| t.id)
+}
+
+/// Two tracks' language tags, either of which may be missing.
+fn same_tag(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => same_language(a, b),
+        (a, b) => a == b,
     }
 }
 
@@ -367,7 +386,7 @@ fn track_key(track: &Track, tracks: &[Track], source_indexes: bool) -> TrackKey 
                 && other.kind == track.kind
                 && other.external.is_some() == track.external.is_some()
                 && other.title == track.title
-                && other.lang == track.lang
+                && same_tag(other.lang.as_deref(), track.lang.as_deref())
         })
     });
     TrackKey {
@@ -378,7 +397,7 @@ fn track_key(track: &Track, tracks: &[Track], source_indexes: bool) -> TrackKey 
     }
 }
 
-fn find_track(
+pub(super) fn find_track(
     tracks: &[Track],
     kind: TrackKind,
     key: &TrackKey,
@@ -392,7 +411,9 @@ fn find_track(
             return track.ff_index == Some(index);
         }
         // Language alone cannot distinguish commentary, forced or alternate tracks.
-        key.title.is_some() && track.title == key.title && track.lang == key.lang
+        key.title.is_some()
+            && track.title == key.title
+            && same_tag(track.lang.as_deref(), key.lang.as_deref())
     });
     let id = matches.next()?.id;
     matches.next().is_none().then_some(id)

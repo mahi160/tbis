@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
 
@@ -149,22 +150,33 @@ impl Item {
     }
 }
 
-/// Format facts of one stream, read for the detail page's media tags.
+/// One audio/video/subtitle stream: format facts for media tags, and what a sidecar
+/// subtitle needs.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct StreamInfo {
+pub(super) struct StreamInfo {
     #[serde(rename = "Type")]
-    kind: String,
+    pub(super) kind: String,
+    #[serde(default)]
+    pub(super) index: i64,
+    #[serde(default)]
+    pub(super) is_external: bool,
+    pub(super) language: Option<String>,
+    /// The container's own title tag, as mpv reports it for an embedded track.
+    pub(super) title: Option<String>,
     codec: Option<String>,
     profile: Option<String>,
-    display_title: Option<String>,
+    pub(super) display_title: Option<String>,
     width: Option<i32>,
     height: Option<i32>,
     channels: Option<i32>,
     video_range: Option<String>,
     video_range_type: Option<String>,
     #[serde(default)]
-    is_default: bool,
+    pub(super) is_default: bool,
+    /// Text (SRT, ASS, ...) rather than image (PGS, VobSub) subtitles.
+    #[serde(default)]
+    pub(super) is_text_subtitle_stream: bool,
 }
 
 /// Tags only for formats worth calling out, best first: 4K, HDR kind, premium audio,
@@ -313,6 +325,22 @@ pub fn normalize_id(id: &str) -> String {
     id.replace('-', "").to_ascii_lowercase()
 }
 
+/// [`apply_user_data`] for items shared with the cards that draw them: only a changed
+/// one is cloned.
+pub fn apply_user_data_shared(items: &mut [Rc<Item>], changes: &[UserDataChange]) -> bool {
+    let mut changed = false;
+    for item in items {
+        let latest = changes.iter().rev().find(|c| c.item_id == item.id);
+        if let Some(change) = latest
+            && item.user_data != change.data
+        {
+            Rc::make_mut(item).user_data = change.data.clone();
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Copies pushed user data onto matching items; true when any changed, so the caller re-renders.
 pub fn apply_user_data(items: &mut [Item], changes: &[UserDataChange]) -> bool {
     let mut changed = false;
@@ -336,14 +364,13 @@ pub struct PlaybackItem {
     pub series_id: Option<String>,
     #[serde(default)]
     pub(super) media_sources: Vec<MediaSource>,
+    /// Which of `media_sources` this play uses; negotiation may move it off the first.
     #[serde(default)]
     pub user_data: UserData,
     #[serde(default)]
     pub chapters: Vec<Chapter>,
     #[serde(default)]
     trickplay: HashMap<String, HashMap<String, TrickplayInfo>>,
-    #[serde(default)]
-    media_streams: Vec<StreamInfo>,
     /// How this play streams; filled in by `Api::playback_item`.
     #[serde(skip)]
     pub stream: Stream,
@@ -356,6 +383,9 @@ pub struct Stream {
     /// PlaySessionId every report of this play carries: the server's, else our own.
     pub session_id: String,
     pub route: Route,
+    /// Set for a capped conversion, which carries none of the file's subtitle tracks:
+    /// the stream index of the one the server draws into the picture, if any.
+    pub drawn: Option<Option<i64>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -387,6 +417,15 @@ impl Route {
         matches!(self, Self::Server(_))
     }
 
+    /// Jellyfin's `PlayMethod` name for this route.
+    pub fn play_method(self) -> &'static str {
+        match self {
+            Self::DirectPlay => "DirectPlay",
+            Self::Server(Conversion::Remux) => "DirectStream",
+            Self::Server(_) => "Transcode",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::DirectPlay => "Direct play",
@@ -399,36 +438,59 @@ impl Route {
 }
 
 impl PlaybackItem {
-    /// Special format tags shown beside the Player's clock; see `media_tags`.
+    /// Special format tags shown beside the Player's clock; see `media_tags`. None for
+    /// a conversion, which no longer has the file's formats.
     pub fn media_tags(&self) -> Vec<&'static str> {
-        media_tags(&self.media_streams)
+        if self.stream.route.has_encoder() && self.stream.route != Route::Server(Conversion::Remux)
+        {
+            return Vec::new();
+        }
+        self.source()
+            .map_or_else(Vec::new, |s| media_tags(&s.media_streams))
     }
+
+    /// The playing source's subtitles as Direct Play numbers them: the file's own
+    /// streams first, then the sidecars.
+    pub fn subtitle_streams(&self) -> Vec<SubtitleStream> {
+        let mut streams: Vec<_> = self
+            .source()
+            .into_iter()
+            .flat_map(|source| &source.media_streams)
+            .filter(|s| s.kind == "Subtitle")
+            .map(|s| SubtitleStream {
+                index: s.index,
+                title: s.display_title.clone().unwrap_or_default(),
+                name: s.title.clone(),
+                lang: s.language.clone(),
+                external: s.is_external,
+            })
+            .collect();
+        streams.sort_by_key(|s| s.external);
+        streams
+    }
+
+    /// The subtitle stream the server would pick for this user.
+    pub fn default_subtitle_index(&self) -> Option<i64> {
+        self.source()?.default_subtitle_stream_index
+    }
+}
+
+pub struct SubtitleStream {
+    pub index: i64,
+    pub title: String,
+    /// The container's own title tag.
+    pub name: Option<String>,
+    pub lang: Option<String>,
+    pub external: bool,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub(super) struct MediaSource {
     pub(super) id: String,
+    pub(super) default_subtitle_stream_index: Option<i64>,
     #[serde(default)]
-    pub(super) media_streams: Vec<MediaStream>,
-}
-
-/// One audio/video/subtitle stream of a `MediaSource`; only subtitle fields are read.
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub(super) struct MediaStream {
-    #[serde(rename = "Type")]
-    pub(super) kind: String,
-    pub(super) index: i64,
-    #[serde(default)]
-    pub(super) is_external: bool,
-    #[serde(default)]
-    pub(super) is_default: bool,
-    /// Text (SRT, ASS, ...) rather than image (PGS, VobSub) subtitles.
-    #[serde(default)]
-    pub(super) is_text_subtitle_stream: bool,
-    pub(super) display_title: Option<String>,
-    pub(super) language: Option<String>,
+    pub(super) media_streams: Vec<StreamInfo>,
 }
 
 /// A chapter marker; Jellyfin's own (possibly auto-generated), not mpv's embedded ones --
@@ -608,6 +670,28 @@ mod tests {
             "S04E15 · Show - S04E15 - "
         );
         assert_eq!(label("Pilot", 1, 1), "S01E01 · Pilot");
+    }
+
+    #[test]
+    fn a_converted_stream_claims_none_of_the_files_formats() {
+        let mut item: super::PlaybackItem = serde_json::from_value(serde_json::json!({
+            "Id": "m",
+            "MediaSources": [{"Id": "m", "MediaStreams": [
+                {"Type": "Video", "Width": 3840, "Height": 1600, "VideoRangeType": "HDR10"},
+            ]}]
+        }))
+        .unwrap();
+        for (route, tags) in [
+            (super::Route::DirectPlay, &["4K", "HDR10"][..]),
+            (
+                super::Route::Server(super::Conversion::Remux),
+                &["4K", "HDR10"],
+            ),
+            (super::Route::Server(super::Conversion::Video), &[]),
+        ] {
+            item.stream.route = route;
+            assert_eq!(item.media_tags(), tags);
+        }
     }
 
     #[test]

@@ -9,10 +9,13 @@ mod clock;
 mod controls;
 mod pip;
 mod playback;
+mod scrub;
+mod subtitles;
 mod sync;
+#[cfg(test)]
+mod tests;
 mod tracks;
 
-use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,6 +36,7 @@ use crate::platform::cursor::hide as hide_cursor;
 use crate::platform::power::Awake;
 use crate::platform::video::SUPPORTS_PIP;
 use crate::shaders::ShaderProfile;
+pub use playback::Reporter;
 use playback::{LOAD_FAILED, Playback, PlayerError, START_FAILED, STOPPED};
 
 actions!(
@@ -71,7 +75,8 @@ actions!(
         TogglePlaybackInfo,
         Screenshot,
         CycleShaders,
-        TogglePip
+        TogglePip,
+        RevealControls
     ]
 );
 
@@ -125,6 +130,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", ToggleSubSync, Some("Player && SubSync")),
         KeyBinding::new("shift-,", SubSyncPrevious, Some("Player && SubSync")),
         KeyBinding::new("shift-.", SubSyncNext, Some("Player && SubSync")),
+        // ahead of the app's Tab: hidden controls have to come up to be tabbed into
+        KeyBinding::new("tab", RevealControls, Some(CONTEXT)),
+        KeyBinding::new("shift-tab", RevealControls, Some(CONTEXT)),
     ]);
     if SUPPORTS_PIP {
         cx.bind_keys([KeyBinding::new("p", TogglePip, Some(CONTEXT))]);
@@ -189,7 +197,7 @@ pub struct PlayerView {
     _volume_hud: Task<()>,
     _hud: Task<()>,
     _tasks: Vec<Task<()>>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 impl EventEmitter<Closed> for PlayerView {}
@@ -197,6 +205,7 @@ impl EventEmitter<Closed> for PlayerView {}
 impl PlayerView {
     pub fn new(
         api: Api,
+        reports: Reporter,
         item: &Item,
         config: &Config,
         window: &mut Window,
@@ -212,7 +221,11 @@ impl PlayerView {
                 .step(1.)
                 .default_value(volume as f32)
         });
+        let this = cx.entity();
         let _subscriptions = [
+            cx.observe_in(&this, window, |this, _, window, cx| {
+                this.sync_surroundings(window, cx)
+            }),
             cx.subscribe_in(&seek, window, |this, _, event, window, cx| {
                 this.on_seek(event, window, cx)
             }),
@@ -225,8 +238,7 @@ impl PlayerView {
             }),
         ];
 
-        let reports = playback::spawn_reporter(api.clone(), cx);
-        let mut playback = Playback::new(item, &api, reports);
+        let mut playback = Playback::new(item, &api, reports.sender(), cx);
 
         let (events_tx, mut events_rx) = mpsc::unbounded();
         let defaults: Vec<(&str, String)> = config
@@ -333,7 +345,7 @@ impl PlayerView {
             wheel: 0.,
             hud: None,
             menu_open: false,
-            track_prefs: config.track_prefs.clone(),
+            track_prefs: config.track_prefs(),
             language: config.language.clone(),
             max_bitrate_mbps: config.max_bitrate_mbps,
             default_bitrate_mbps: config.max_bitrate_mbps,
@@ -369,8 +381,10 @@ impl PlayerView {
         let api = self.api.clone();
         let artwork_url = self.playback.artwork_url.clone();
         let max_mbps = self.max_bitrate_mbps;
+        let (prefs, preferred) = (self.track_prefs.clone(), self.language.clone());
         self.playback._load = cx.spawn(async move |this, cx| {
-            let result = api.playback_item(&item_id, max_mbps).await;
+            let burn = |item: &PlaybackItem| subtitles::burn_in(item, &prefs, &preferred);
+            let result = api.playback_item(&item_id, max_mbps, burn).await;
             let Ok(item) = &result else {
                 this.update(cx, |this, cx| this.start(result, start_at, cx))
                     .ok();
@@ -465,23 +479,13 @@ impl PlayerView {
         }
     }
 
-    /// Best-effort final report for `cx.on_app_quit`: cmd-Q skips `close`/`end_current`,
-    /// so without this Stopped/Played never reaches the server. Sent directly with the
-    /// current session id, bypassing the queued reporter, since its background task
-    /// isn't guaranteed to run during shutdown.
-    pub fn quit_report(
-        &mut self,
-        executor: BackgroundExecutor,
-    ) -> Option<impl Future<Output = ()> + use<>> {
+    /// Ends the current load for quit, with a shorter wait for mpv than a close. The
+    /// app then waits for the report queue.
+    pub fn end_for_quit(&mut self) {
         self.playback._load = Task::ready(());
-        let teardown = self.release_stream()?;
-        let api = self.api.clone();
-        Some(async move {
-            // Leave time for HTTP inside GPUI's 200 ms quit budget.
-            let _ = teardown
-                .run(&api, &executor, Duration::from_millis(50))
-                .await;
-        })
+        if let Some(teardown) = self.release_stream() {
+            self.queue_teardown_for_quit(teardown);
+        }
     }
 
     /// Volume/mute to persist on quit, mirroring what `Closed` carries on a normal close.
@@ -514,14 +518,20 @@ fn fit_video(video: &VideoSize, window: &Window) {
 }
 
 impl PlayerView {
+    /// Ends the load and closes PiP, whose window would outlive the Player. The caller
+    /// then drops the Player.
+    pub fn tear_down(&mut self, cx: &mut App) {
+        self.playback._load = Task::ready(());
+        self.end_current();
+        self.drop_pip(cx);
+    }
+
     /// Reports stop and asks the app to leave the Player. Tears down mpv on drop.
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if window.is_fullscreen() {
             window.toggle_fullscreen();
         }
-        self.playback._load = Task::ready(());
-        self.end_current();
-        self.drop_pip(cx);
+        self.tear_down(cx);
         cx.emit(Closed {
             volume: self.volume,
             muted: self.muted,

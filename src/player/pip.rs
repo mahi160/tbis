@@ -240,6 +240,10 @@ impl PlayerView {
             crate::platform::window::lock_aspect(pip_window, width, height);
             let on_close = player.downgrade();
             pip_window.on_window_should_close(cx, move |_, cx| {
+                // no Player left to take the video back: let the window close
+                if on_close.upgrade().is_none() {
+                    return true;
+                }
                 on_main(on_close.clone(), cx, PlayerView::leave_pip);
                 false // leave_pip removes the window once the video is back
             });
@@ -266,6 +270,9 @@ impl PlayerView {
         });
         match moved {
             Ok(handle) => {
+                // a drag under way ends with the timeline it was on
+                self.playback.scrubbing = None;
+                self.playback.hover_time = None;
                 scale_subs(mpv, PIP_SUB_SCALE);
                 self.pip = Some(handle);
             }
@@ -281,6 +288,7 @@ impl PlayerView {
         let Some(handle) = self.pip.take() else {
             return;
         };
+        self.playback.scrubbing = None;
         if let Some(mpv) = &mut self.mpv {
             scale_subs(mpv, 1. / PIP_SUB_SCALE);
             if let Err(err) = mpv.move_to(window) {

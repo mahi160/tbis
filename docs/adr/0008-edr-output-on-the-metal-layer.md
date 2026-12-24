@@ -23,7 +23,7 @@ The platform investigation (why `--target-colorspace-hint` does not reach macOS,
 
 **Interplay with tone-mapping options.** Ticket 02's curve and deband presets have since been replaced by the user's own mpv options in Settings (`tone-mapping=`, `deband=`). They stay in force: on an EDR display the curve now shapes only the part above the display's real peak, and on a non-EDR display it behaves as before. They are not forked per path. The playback-info overlay's `HDR (…) → tone-mapped to SDR` line must describe the real output once the HDR path is active; the implementation covers it.
 
-**Scope.** HDR10 (PQ) and HLG only. HDR10+ dynamic metadata is whatever mpv does with it; nothing here reads it. Dolby Vision is out of scope (audit §8): profile 5 and similar are left to mpv's existing handling, and DV files with an HDR10 base layer play as HDR10. Linux and Windows are unchanged. ADR-0007 is a separate path.
+**Scope.** HDR10 (PQ) and HLG only. HDR10+ dynamic metadata is whatever mpv does with it; nothing here reads it. Dolby Vision is out of scope (audit §8): profile 5 and similar are left to mpv's existing handling, and DV files with an HDR10 base layer play as HDR10. Linux and Windows are unchanged. [ADR-0007: Render Windows video beneath gpui with D3D11 and DirectComposition](0007-windows-video-surface.md) is a separate path.
 
 **Fallback.** On a display with no EDR potential (potential value 1.0), or when the float IOSurface/FBO cannot be created, tbis keeps today's `BGRA8Unorm` path and mpv's SDR tone-mapping. Failing to create the float target is not an error: it logs once and takes the SDR path.
 

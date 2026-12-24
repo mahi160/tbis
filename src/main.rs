@@ -6,6 +6,7 @@
 mod app;
 mod assets;
 mod backdrops;
+mod body;
 mod components;
 mod config;
 mod design;
@@ -15,6 +16,7 @@ mod fonts;
 mod freshness;
 mod home;
 mod jellyfin;
+mod language;
 mod library;
 mod log;
 mod login;
@@ -132,7 +134,20 @@ fn http_client() -> TimedHttpClient {
 }
 
 fn main() {
+    // Claimed before anything reads the config, and held until exit. Before `platform::init`,
+    // so a refused launch leaves the running instance's log and update files alone.
+    // The Windows self-test only loads libmpv and exits, so it runs beside an open app.
+    let self_test = cfg!(windows) && std::env::args_os().any(|argument| argument == "--self-test");
+    let instance = (!self_test).then(support_dir::claim);
+    if matches!(instance, Some(Ok(None))) {
+        crate::log::write("tbis is already running");
+        return;
+    }
     let _platform = platform::init();
+    // a filesystem without locks must not stop the app from ever launching
+    if let Some(Err(err)) = &instance {
+        crate::log::write(&format!("could not lock the data folder: {err}"));
+    }
 
     #[cfg(unix)]
     raise_open_file_limit();
@@ -157,10 +172,8 @@ fn main() {
                 KeyBinding::new(secondary!("2"), app::ShowMovies, Some("!Input")),
                 KeyBinding::new(secondary!("3"), app::ShowSeries, Some("!Input")),
             ]);
-            cx.on_action(|_: &Quit, cx| cx.quit());
-            // closing the main window quits (below); PiP handles CloseWindow itself
-            cx.on_action(|_: &CloseWindow, cx| cx.quit());
             cx.on_action(|_: &Hide, cx| cx.hide());
+            components::browse::bind_keys(cx);
             player::bind_keys(cx);
             shortcuts::bind_keys(cx);
 

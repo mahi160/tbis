@@ -76,9 +76,21 @@ impl DetailPage for Entity<SeriesView> {
     }
 }
 
+/// Which tab a detail page is part of, decided by whoever opens it.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Placement {
+    /// Movie and Series pages stay under the tab they were opened from.
+    UnderTab,
+    /// Settings and Watch stats belong to no tab.
+    OffTab,
+}
+
 struct Detail {
     page: Rc<dyn DetailPage>,
+    placement: Placement,
     freshness: Freshness,
+    /// What had the keyboard when this page opened; Back gives it back.
+    return_focus: Option<FocusHandle>,
     // kept alive so Nav (and e.g. Settings changes) from the page keep arriving
     _subscriptions: Vec<Subscription>,
 }
@@ -123,16 +135,23 @@ impl Details {
         view
     }
 
-    /// Opens `page` on top; a `kept` page stays reopenable after it closes.
+    pub(super) fn placement(&self) -> Option<Placement> {
+        self.stack.last().map(|detail| detail.placement)
+    }
+
+    /// Opens `page` on top; a Movie or Series page stays reopenable after it closes.
     pub(super) fn push(
         &mut self,
         page: Rc<dyn DetailPage>,
-        kept: bool,
+        placement: Placement,
         freshness: Freshness,
+        return_focus: Option<FocusHandle>,
         subscriptions: Vec<Subscription>,
     ) {
         let id = page.view().entity_id();
-        if kept && !self.kept.iter().any(|kept| kept.view().entity_id() == id) {
+        if placement == Placement::UnderTab
+            && !self.kept.iter().any(|kept| kept.view().entity_id() == id)
+        {
             self.kept.push(page.clone());
             if self.kept.len() > KEPT {
                 self.kept.remove(0);
@@ -140,7 +159,9 @@ impl Details {
         }
         self.stack.push(Detail {
             page,
+            placement,
             freshness,
+            return_focus,
             _subscriptions: subscriptions,
         });
     }
@@ -150,6 +171,24 @@ impl Details {
         if let Some(detail) = self.stack.last_mut() {
             detail._subscriptions.push(subscription);
         }
+    }
+
+    /// Closes the page on top; returns what had the keyboard when it opened.
+    pub(super) fn pop(&mut self) -> Option<FocusHandle> {
+        let return_focus = self.stack.last_mut()?.return_focus.take();
+        self.truncate(self.stack.len() - 1);
+        return_focus
+    }
+
+    /// Removes an open page of type `V`, wherever it is; returns where it was. For
+    /// pages that are not kept for reopening.
+    pub(super) fn remove<V: 'static>(&mut self) -> Option<usize> {
+        let at = self
+            .stack
+            .iter()
+            .position(|detail| detail.page.view().downcast::<V>().is_ok())?;
+        self.stack.remove(at);
+        Some(at)
     }
 
     /// Closes pages above the first `len`; a stale one is not kept for reopening.

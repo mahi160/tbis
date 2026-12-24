@@ -7,6 +7,7 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::*;
 
+use crate::components::browse::{MoveDown, MoveLeft, MoveRight, MoveUp, OpenItem, PlayItem};
 use crate::components::shortcuts::shortcut_list;
 
 use crate::config::SeekSteps;
@@ -65,6 +66,17 @@ const GROUPS: &[(&str, &[Row])] = &[
             (|| Box::new(ToggleSubSync), "Subtitle sync"),
             (|| Box::new(AudioDelayEarlier), "Audio earlier"),
             (|| Box::new(AudioDelayLater), "Audio later"),
+        ],
+    ),
+    (
+        "Browsing",
+        &[
+            (|| Box::new(MoveLeft), "Previous card"),
+            (|| Box::new(MoveRight), "Next card"),
+            (|| Box::new(MoveUp), "Card or row above"),
+            (|| Box::new(MoveDown), "Card or row below"),
+            (|| Box::new(OpenItem), "Open details"),
+            (|| Box::new(PlayItem), "Play"),
         ],
     ),
     (

@@ -1,13 +1,16 @@
 use std::rc::Rc;
 use std::time::Duration;
 
+use futures::StreamExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Root, WindowExt as _};
 use gpui_kit::*;
 
 use crate::backdrops::Backdrops;
+use crate::components::dialog::unsaved_mpv_dialog;
 use crate::components::layout::{grow, screen};
+use crate::components::status::error_banner;
 use crate::config::{self, Config, WindowState};
 use crate::design;
 use crate::freshness::{Freshness, Push, push_connected};
@@ -17,16 +20,20 @@ use crate::library::{LibraryView, SortChanged};
 use crate::login::{LoggedIn, LoginView};
 use crate::movie::MovieView;
 use crate::nav::Nav;
-use crate::player::{Closed, PlayerView};
+use crate::player::{Closed, PlayerView, Reporter};
 use crate::search::{SearchEvent, SearchView};
 use crate::series::SeriesView;
-use crate::settings::{Settings, SettingsChanged, SettingsView};
+use crate::settings::{MpvConfigDraft, Settings, SettingsChanged, SettingsView};
 use crate::shortcuts::{self, ShowShortcuts};
 use crate::stats::StatsPage;
-use details::{DetailPage, Details};
+use crate::theme;
+use details::{DetailPage, Details, Placement};
 mod details;
+mod search_focus;
 mod title_bar;
 mod updates;
+
+use search_focus::SearchLayer;
 
 actions!(
     tbis,
@@ -52,6 +59,8 @@ const PUSH_SETTLE: Duration = Duration::from_secs(2);
 struct Main {
     session: Session,
     api: Api,
+    /// The one playback report queue; outlives each Player so quit can wait on it.
+    reports: Reporter,
     tab: Tab,
     home: Entity<HomeView>,
     movies: Entity<LibraryView>,
@@ -62,34 +71,83 @@ struct Main {
     backdrops: Entity<Backdrops>,
     /// Search input expanded in title bar; collapses to an icon on blur.
     search_open: bool,
+    search_layer: SearchLayer,
     details: Details,
     _socket: jellyfin::Listener,
     _server_events: Task<()>,
     _library_reload: Task<()>,
     player: Option<(Entity<PlayerView>, Subscription)>,
-    _subscriptions: [Subscription; 8],
+    /// What had the keyboard when the Player opened; it gets it back.
+    player_return: Option<FocusHandle>,
+    _subscriptions: [Subscription; 9],
     /// Waits for `Api`'s 401 signal; dropped with Main so a stale one can't fire later.
     _expired: Task<()>,
 }
 
+/// The topmost destination of the signed-in app. `Player`, `Search` and `OffTab` belong
+/// to no tab; `Detail` and `Tab` belong to the current one.
+enum Visible<'a> {
+    Player(&'a Entity<PlayerView>),
+    Search,
+    OffTab(AnyView),
+    Detail(AnyView),
+    Tab(Tab),
+}
+
 impl AppView {
-    /// Saves volume/track prefs and snapshots a final playback report, if any Player is
-    /// open. Called from both quit paths (see the two `on_app_quit`/`on_window_should_close`
+    fn allow_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.confirming_quit {
+            return false;
+        }
+        if self.mpv_conf.update(cx, MpvConfigDraft::flush) {
+            return true;
+        }
+
+        self.confirming_quit = true;
+        window.activate_window();
+        let this = cx.weak_entity();
+        window.open_alert_dialog(cx, move |alert, _, cx| {
+            let (discard, close) = (this.clone(), this.clone());
+            unsaved_mpv_dialog(
+                alert,
+                Box::new(move |_, _, cx| {
+                    discard
+                        .update(cx, |this, cx| {
+                            this.mpv_conf.update(cx, MpvConfigDraft::clear_pending);
+                            cx.quit();
+                        })
+                        .ok();
+                }),
+                Box::new(move |_, _, cx| {
+                    close
+                        .update(cx, |this, _| this.confirming_quit = false)
+                        .ok();
+                }),
+                cx,
+            )
+        });
+        false
+    }
+
+    /// Saves volume/track prefs, finalizes an open Player's load and returns the wait
+    /// for every queued playback report, including ones from an earlier close. Called
+    /// from both quit paths (see the two `on_app_quit`/`on_window_should_close`
     /// registrations in `new`) since either one may run while the other silently no-ops.
     fn prepare_quit(&mut self, cx: &mut Context<Self>) -> Option<impl Future<Output = ()> + use<>> {
-        let mut report = None;
-        if let Screen::Main(main) = &self.screen
-            && let Some((player, _)) = &main.player
-        {
-            let (volume, muted) = player.read(cx).volume_state();
-            self.config.volume = volume;
-            self.config.muted = muted;
-            self.config.track_prefs = player.read(cx).track_prefs();
-            let executor = cx.background_executor().clone();
-            report = player.update(cx, |player, _| player.quit_report(executor));
+        let mut reports = None;
+        if let Screen::Main(main) = &self.screen {
+            if let Some((player, _)) = &main.player {
+                let (volume, muted) = player.read(cx).volume_state();
+                self.config.volume = volume;
+                self.config.muted = muted;
+                self.config.set_track_prefs(player.read(cx).track_prefs());
+                player.update(cx, |player, _| player.end_for_quit());
+            }
+            reports = Some(main.reports.flush());
         }
-        save_config(&self.config, "volume/window");
-        report
+        // waited for: the process is about to go. A failure is logged by the writer.
+        drop(self.writer.save_now(&self.config, "volume/window"));
+        reports
     }
 }
 
@@ -98,8 +156,28 @@ impl Main {
         !self.search_input.read(cx).value().trim().is_empty()
     }
 
+    /// What is on screen: the Player covers everything; Search covers the pages it was
+    /// opened over, pages from its results cover it, and pages cover the tab.
+    fn visible(&self, cx: &App) -> Visible<'_> {
+        if let Some((player, _)) = &self.player {
+            Visible::Player(player)
+        } else if self.search_shown(cx) {
+            Visible::Search
+        } else if let Some(view) = self.details.shown() {
+            match self.details.placement() {
+                Some(Placement::OffTab) => Visible::OffTab(view),
+                _ => Visible::Detail(view),
+            }
+        } else {
+            Visible::Tab(self.tab)
+        }
+    }
+
+    /// Whether Search is what the pages show: not suspended under a page opened from
+    /// its results, and with a query or (focused and empty) recent searches.
     fn search_shown(&self, cx: &App) -> bool {
-        self.searching(cx) || (self.search_open && self.search.read(cx).has_recent())
+        self.details.len() <= self.search_layer.depth
+            && (self.searching(cx) || (self.search_open && self.search.read(cx).has_recent()))
     }
 
     fn tab_visible(&self, tab: Tab, cx: &App) -> bool {
@@ -216,11 +294,21 @@ enum Screen {
 
 pub struct AppView {
     config: Config,
+    /// Show one notification per streak of failed preference saves.
+    preference_save_failed: bool,
+    /// Every configuration write goes through it, in order.
+    writer: config::Writer,
+    _save_results: Task<()>,
     screen: Screen,
+    mpv_conf: Entity<MpvConfigDraft>,
+    _mpv_conf_observer: Subscription,
+    confirming_quit: bool,
     /// Keeps app-wide shortcuts (⌘F) reachable when nothing else has focus.
     focus: FocusHandle,
     /// Tracks size/position into `config.window`; saved with the rest on quit.
     _window_bounds: Subscription,
+    /// Picks up a change to the system's reduced-motion switch.
+    _window_activation: Subscription,
     /// Update check or install in flight; replacing it cancels the old one.
     _update: Task<()>,
     /// Cancels pending series Play lookups when their navigation context changes.
@@ -231,16 +319,15 @@ pub struct AppView {
 impl AppView {
     pub fn new(config: Config, window: &mut Window, cx: &mut Context<Self>) -> Self {
         if let Some(err) = config::load_error(&config) {
-            window.push_notification(
-                Notification::error(format!(
-                    "Could not load saved configuration ({err}). It was not overwritten; fix or move config.json to recover."
-                )),
-                cx,
+            let message = format!(
+                "Could not load saved configuration ({err}). It was not overwritten; fix or move config.json to recover."
             );
+            // notifications live in the window's root, which wraps this view only once built
+            cx.defer_in(window, move |_, window, cx| {
+                window.push_notification(Notification::error(message), cx);
+            });
         }
-        cx.set_global(config.seek);
-        cx.set_global(config.hide_spoilers);
-        cx.set_global(config.auto_skip);
+        Settings::from_config(&config).set_globals(None, cx);
         let screen = match config.session.clone() {
             Some(session) => Self::main_screen(session, &config, window, cx),
             None => Self::login_screen(&config, window, cx),
@@ -249,9 +336,37 @@ impl AppView {
         if matches!(screen, Screen::Main(_)) {
             focus.focus(window, cx);
         }
+        let mpv_conf = cx.new(|_| MpvConfigDraft::default());
+        let _mpv_conf_observer = cx.observe(&mpv_conf, |_, _, cx| cx.notify());
+        let main_window = window.window_handle();
+        let weak = cx.weak_entity();
+        let request_quit = move |cx: &mut App| {
+            let weak = weak.clone();
+            // The window may still be borrowed by the key dispatch, including from PiP.
+            cx.defer(move |cx| {
+                main_window
+                    .update(cx, |_, window, cx| {
+                        if weak
+                            .update(cx, |this, cx| this.allow_quit(window, cx))
+                            .unwrap_or(false)
+                        {
+                            cx.quit();
+                        }
+                    })
+                    .ok();
+            });
+        };
+        let request_close = request_quit.clone();
+        // `App`'s global handlers, not `Context::on_action`, which shadows it
+        App::on_action(cx, move |_: &crate::Quit, cx| request_quit(cx));
+        // PiP consumes CloseWindow itself before it reaches the global handler.
+        App::on_action(cx, move |_: &crate::CloseWindow, cx| request_close(cx));
+
         // cmd-Q: entity's still alive when this runs (shutdown() awaits quit_observers
         // before dropping windows), so the weak-entity update below succeeds directly.
         cx.on_app_quit(|this, cx| {
+            // Best effort for OS shutdown paths that cannot be interrupted here.
+            this.mpv_conf.update(cx, MpvConfigDraft::flush);
             let report = this.prepare_quit(cx);
             async move {
                 if let Some(report) = report {
@@ -265,7 +380,13 @@ impl AppView {
         // report now, while still alive, and hand it to a plain, entity-free `on_app_quit`
         // so it still gets the shutdown budget regardless of teardown order.
         let weak = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |_window, cx| {
+        window.on_window_should_close(cx, move |window, cx| {
+            if !weak
+                .update(cx, |this, cx| this.allow_quit(window, cx))
+                .unwrap_or(true)
+            {
+                return false;
+            }
             if let Some(report) = weak
                 .update(cx, |this, cx| this.prepare_quit(cx))
                 .ok()
@@ -284,14 +405,56 @@ impl AppView {
             }
             true
         });
+        // A control that had focus can stop being drawn (a menu hands focus back to the
+        // closed search; Retry goes away with its error), leaving app shortcuts dead.
+        cx.on_focus_lost(window, |this, window, cx| {
+            let Screen::Main(main) = &this.screen else {
+                return;
+            };
+            match &main.player {
+                // e.g. the Up Next card left with its focused button
+                Some((player, _)) => {
+                    let player = player.clone();
+                    player.update(cx, |player, cx| player.refocus(window, cx));
+                }
+                None => this.focus.focus(window, cx),
+            }
+        })
+        .detach();
+        let (writer, mut saved) = config::Writer::new();
+        let _save_results = cx.spawn_in(window, async move |this, cx| {
+            while let Some(result) = saved.next().await {
+                if this
+                    .update_in(cx, |this, window, cx| {
+                        this.preferences_saved(result, window, cx)
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         let _window_bounds = cx.observe_window_bounds(window, |this, window, _| {
             this.config.window = Some(WindowState::from(window.window_bounds()));
         });
+        // macOS and Windows are read only when asked, and the switch is flipped elsewhere
+        let _window_activation = cx.observe_window_activation(window, |_, window, cx| {
+            if window.is_window_active() {
+                gpui_kit::base::apply_system_reduce_motion(cx);
+            }
+        });
         let mut this = Self {
             config,
+            preference_save_failed: false,
+            writer,
+            _save_results,
             screen,
+            mpv_conf,
+            _mpv_conf_observer,
+            confirming_quit: false,
             focus,
             _window_bounds,
+            _window_activation,
             _update: Task::ready(()),
             navigation_generation: 0,
             navigation_lookup: Task::ready(()),
@@ -306,7 +469,7 @@ impl AppView {
             cx.subscribe_in(&login, window, |this, _, LoggedIn(session), window, cx| {
                 this.invalidate_navigation();
                 this.config.session = Some(session.clone());
-                save_config(&this.config, "session");
+                drop(this.writer.save_now(&this.config, "session"));
                 this.screen = Self::main_screen(session.clone(), &this.config, window, cx);
                 this.focus.focus(window, cx);
                 cx.notify();
@@ -350,6 +513,7 @@ impl AppView {
                     .ok();
             }
         });
+        let reports = Reporter::new(api.clone(), cx);
         let home = cx.new(|cx| {
             let mut home = HomeView::new(api.clone(), config.home_layout, cx);
             home.refresh(cx);
@@ -364,6 +528,7 @@ impl AppView {
         let local = [movies.clone(), series.clone()];
         let recent = config.recent_searches.clone();
         let search = cx.new(|cx| SearchView::new(api.clone(), local, recent, cx));
+        let recent_focus = search.read(cx).recent_focus().clone();
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Search")
@@ -371,13 +536,13 @@ impl AppView {
         });
         let backdrops = cx.new(|cx| Backdrops::new(api.clone(), cx));
         let _subscriptions = [
-            cx.subscribe(&movies, |this, _, SortChanged(sort), _| {
+            cx.subscribe_in(&movies, window, |this, _, SortChanged(sort), _, _| {
                 this.config.movies_sort = *sort;
-                save_config(&this.config, "sort");
+                this.save_preferences("sort");
             }),
-            cx.subscribe(&series, |this, _, SortChanged(sort), _| {
+            cx.subscribe_in(&series, window, |this, _, SortChanged(sort), _, _| {
                 this.config.series_sort = *sort;
-                save_config(&this.config, "sort");
+                this.save_preferences("sort");
             }),
             cx.subscribe_in(&home, window, |this, _, nav, window, cx| {
                 this.on_nav(nav, window, cx)
@@ -393,63 +558,14 @@ impl AppView {
                 search.update(cx, |search, cx| search.remember(cx));
                 this.on_nav(nav, window, cx)
             }),
-            cx.subscribe_in(
-                &search,
-                window,
-                |this, search, event: &SearchEvent, window, cx| {
-                    match event {
-                        SearchEvent::Pick(query) => {
-                            let Screen::Main(main) = &mut this.screen else {
-                                return;
-                            };
-                            // set_value emits no Change, so run the query directly
-                            main.search_input.update(cx, |input, cx| {
-                                input.set_value(query.clone(), window, cx);
-                                input.focus(window, cx);
-                            });
-                            main.search_open = true;
-                            search.update(cx, |search, cx| search.set_query(query, cx));
-                            cx.notify();
-                        }
-                        SearchEvent::RecentChanged(recent) => {
-                            this.config.recent_searches = recent.clone();
-                            save_config(&this.config, "recent searches");
-                            cx.notify();
-                        }
-                    }
-                },
-            ),
-            cx.subscribe(&search_input, |this, input, event: &InputEvent, cx| {
-                let Screen::Main(main) = &mut this.screen else {
-                    return;
-                };
-                match event {
-                    InputEvent::Change => {
-                        let query = input.read(cx).value();
-                        main.search
-                            .update(cx, |search, cx| search.set_query(&query, cx));
-                        if !main.search_shown(cx) {
-                            main.refresh_shown_if_stale(cx);
-                        }
-                        cx.notify();
-                    }
-                    InputEvent::Blur => {
-                        main.search_open = false;
-                        if !main.search_shown(cx) {
-                            main.refresh_shown_if_stale(cx);
-                        }
-                        cx.notify();
-                    }
-                    InputEvent::PressEnter { .. } => {
-                        main.search.update(cx, |search, cx| search.remember(cx));
-                    }
-                    _ => {}
-                }
-            }),
+            cx.subscribe_in(&search, window, Self::on_search_event),
+            cx.subscribe_in(&search_input, window, Self::on_search_input),
+            cx.on_focus_out(&recent_focus, window, Self::on_recent_focus_out),
         ];
         let main = Main {
             session,
             api,
+            reports,
             tab: Tab::Home,
             home,
             movies,
@@ -458,11 +574,13 @@ impl AppView {
             search,
             backdrops,
             search_open: false,
+            search_layer: SearchLayer::default(),
             details: Details::default(),
             _socket,
             _server_events,
             _library_reload: Task::ready(()),
             player: None,
+            player_return: None,
             _subscriptions,
             _expired,
         };
@@ -514,11 +632,15 @@ impl AppView {
         main.sync_backdrops(self.config.backdrops.0, cx);
         main.details.truncate(0);
         Self::clear_search(main, window, cx);
+        // cmd-1..3 reach here from the recent list, which would otherwise stay up
+        main.search_open = false;
+        self.focus.focus(window, cx);
         main.refresh_tab_if_stale(cx);
         cx.notify();
     }
 
-    fn clear_search(main: &Main, window: &mut Window, cx: &mut App) {
+    fn clear_search(main: &mut Main, window: &mut Window, cx: &mut App) {
+        main.search_layer.forget();
         main.search_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         main.search
@@ -560,25 +682,41 @@ impl AppView {
                 let Screen::Main(main) = &mut self.screen else {
                     return;
                 };
-                main.details.truncate(main.details.len().saturating_sub(1));
+                let return_focus = main.details.pop();
                 main.refresh_after_leaving(cx);
+                if let Some(focus) = return_focus {
+                    focus.focus(window, cx);
+                }
                 cx.notify();
             }
         }
     }
 
-    /// Pops one detail page; with none open, clears an active search.
+    /// Removes only what is on top: Search, else the last detail page. At a tab it does
+    /// nothing beyond closing an empty search field.
     fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Screen::Main(main) = &mut self.screen else {
             return;
         };
-        if !main.details.is_empty() {
-            self.on_nav(&Nav::Back, window, cx);
-        } else if main.search_open || main.searching(cx) {
-            main.search_open = false;
-            Self::clear_search(main, window, cx);
-            main.refresh_shown_if_stale(cx);
-            cx.notify();
+        match main.visible(cx) {
+            Visible::Detail(_) | Visible::OffTab(_) => self.on_nav(&Nav::Back, window, cx),
+            Visible::Tab(_) if !main.search_open => {}
+            Visible::Player(_) => {}
+            Visible::Search | Visible::Tab(_) => {
+                main.search_open = false;
+                // raised over a result's page, it only goes back under it
+                if !main.search_layer.lower() {
+                    Self::clear_search(main, window, cx);
+                }
+                // a Play still being looked up from these results must not start now
+                self.invalidate_navigation();
+                // a focused result leaves with the results; keep the next Back reachable
+                self.focus.focus(window, cx);
+                if let Screen::Main(main) = &mut self.screen {
+                    main.refresh_shown_if_stale(cx);
+                }
+                cx.notify();
+            }
         }
     }
 
@@ -588,7 +726,7 @@ impl AppView {
         &mut self,
         view: Entity<V>,
         page: Rc<dyn DetailPage>,
-        kept: bool,
+        placement: Placement,
         freshness: Freshness,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -600,9 +738,15 @@ impl AppView {
         let Screen::Main(main) = &mut self.screen else {
             return;
         };
-        main.details.push(page, kept, freshness, vec![nav]);
+        // Movie and Series pages go above Search and keep its query for the way back;
+        // Settings and Watch stats replace a visible one
+        if placement == Placement::OffTab && matches!(main.visible(cx), Visible::Search) {
+            Self::clear_search(main, window, cx);
+        }
+        main.search_open = false;
+        main.details
+            .push(page, placement, freshness, window.focused(cx), vec![nav]);
         main.details.refresh_shown_if_stale(cx);
-        Self::clear_search(main, window, cx);
         cx.notify();
     }
 
@@ -629,7 +773,7 @@ impl AppView {
             }
         };
         let page = Rc::new(view.clone());
-        self.set_detail(view, page, true, freshness, window, cx);
+        self.set_detail(view, page, Placement::UnderTab, freshness, window, cx);
     }
 
     fn open_series(&mut self, series: &Item, window: &mut Window, cx: &mut Context<Self>) {
@@ -637,32 +781,26 @@ impl AppView {
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let view = cx.new(|cx| SettingsView::new(&self.config, window, cx));
-        let changed = cx.subscribe(&view, |this, _, changed: &SettingsChanged, cx| {
-            let new = &changed.0;
-            let old = Settings::from_config(&this.config);
-            new.write_to(&mut this.config);
-            cx.set_global(new.seek);
-            cx.set_global(new.hide_spoilers);
-            cx.set_global(new.auto_skip);
-            if let Screen::Main(main) = &this.screen {
-                if new.backdrops != old.backdrops {
-                    main.sync_backdrops(new.backdrops.0, cx);
-                }
-                if new.home_layout != old.home_layout {
-                    main.home
-                        .update(cx, |view, cx| view.set_layout(new.home_layout, cx));
-                }
-                if new.library_grouping != old.library_grouping {
-                    for view in [&main.movies, &main.series] {
-                        view.update(cx, |view, cx| view.set_grouping(new.library_grouping, cx));
-                    }
-                }
-            }
-            save_config(&this.config, "settings");
+        // one Settings page at a time: an older one in history holds values from before,
+        // and a change made there would write them all back
+        if let Screen::Main(main) = &mut self.screen
+            && let Some(at) = main.details.remove::<SettingsView>()
+        {
+            main.search_layer.removed(at);
+        }
+        let view = cx.new(|cx| SettingsView::new(&self.config, &self.mpv_conf, window, cx));
+        let changed = cx.subscribe(&view, |this, _, SettingsChanged(new), cx| {
+            this.apply_settings(new, cx)
         });
         let page = Rc::new(AnyView::from(view.clone()));
-        self.set_detail(view, page, false, Freshness::loaded(), window, cx);
+        self.set_detail(
+            view,
+            page,
+            Placement::OffTab,
+            Freshness::loaded(),
+            window,
+            cx,
+        );
         if let Screen::Main(main) = &mut self.screen {
             main.details.hold(changed);
         }
@@ -675,7 +813,14 @@ impl AppView {
         let api = main.api.clone();
         let view = cx.new(|cx| StatsPage::new(api, cx));
         let page = Rc::new(AnyView::from(view.clone()));
-        self.set_detail(view, page, false, Freshness::loaded(), window, cx);
+        self.set_detail(
+            view,
+            page,
+            Placement::OffTab,
+            Freshness::loaded(),
+            window,
+            cx,
+        );
     }
 
     fn open_movie(&mut self, movie: &Item, window: &mut Window, cx: &mut Context<Self>) {
@@ -690,6 +835,9 @@ impl AppView {
             && main.player.is_none()
         {
             main.search_open = true;
+            // brings a suspended search, query and results intact, to the top
+            let has_query = main.searching(cx);
+            main.search_layer.raise(main.details.len(), has_query);
             cx.notify();
             main.search_input
                 .update(cx, |input, cx| input.focus(window, cx));
@@ -700,15 +848,17 @@ impl AppView {
         let Screen::Main(main) = &mut self.screen else {
             return;
         };
-        let api = main.api.clone();
+        let (api, reports) = (main.api.clone(), main.reports.clone());
+        // before the Player takes it
+        main.player_return = window.focused(cx);
         let config = &self.config;
-        let player = cx.new(|cx| PlayerView::new(api, item, config, window, cx));
+        let player = cx.new(|cx| PlayerView::new(api, reports, item, config, window, cx));
         let subscription =
             cx.subscribe_in(&player, window, |this, _, closed: &Closed, window, cx| {
                 this.config.volume = closed.volume;
                 this.config.muted = closed.muted;
-                this.config.track_prefs = closed.track_prefs.clone();
-                save_config(&this.config, "volume");
+                this.config.set_track_prefs(closed.track_prefs.clone());
+                this.save_preferences("volume/track preferences");
                 this.close_player(window, cx)
             });
         main.player = Some((player, subscription));
@@ -724,20 +874,26 @@ impl AppView {
         set_video_background(false, window, cx);
         main.refresh_after_leaving(cx);
         self.focus.focus(window, cx);
+        if let Some(focus) = main.player_return.take() {
+            focus.focus(window, cx);
+        }
         cx.notify();
     }
 
     /// Server rejected the token: leave the Player (keeping its volume/tracks), then
-    /// sign in again with the server prefilled.
+    /// sign in again with the server prefilled. The reports the teardown queues are
+    /// rejected too; this session's expiry receiver has had its one signal, so they
+    /// can't sign out again.
     fn session_expired(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Screen::Main(main) = &self.screen else {
             return;
         };
         let server = main.session.server.clone();
         if let Some((player, _)) = &main.player {
+            player.update(cx, |player, cx| player.tear_down(cx));
             let player = player.read(cx);
             (self.config.volume, self.config.muted) = player.volume_state();
-            self.config.track_prefs = player.track_prefs();
+            self.config.set_track_prefs(player.track_prefs());
             if window.is_fullscreen() {
                 window.toggle_fullscreen();
             }
@@ -749,9 +905,53 @@ impl AppView {
         }
     }
 
+    /// Puts a changed Settings into the running app and saves it: each effect only when
+    /// its value changed.
+    fn apply_settings(&mut self, new: &Settings, cx: &mut Context<Self>) {
+        let old = Settings::from_config(&self.config);
+        new.write_to(&mut self.config);
+        new.set_globals(Some(&old), cx);
+        if new.theme != old.theme || new.custom_theme != old.custom_theme {
+            theme::apply(&new.theme, new.custom_theme.as_deref(), cx);
+        }
+        if let Screen::Main(main) = &self.screen {
+            if new.backdrops != old.backdrops {
+                main.sync_backdrops(new.backdrops.0, cx);
+            }
+            if new.home_layout != old.home_layout {
+                main.home
+                    .update(cx, |view, cx| view.set_layout(new.home_layout, cx));
+            }
+            if new.library_grouping != old.library_grouping {
+                for view in [&main.movies, &main.series] {
+                    view.update(cx, |view, cx| view.set_grouping(new.library_grouping, cx));
+                }
+            }
+        }
+        self.save_preferences("settings");
+    }
+
+    /// Saves off the UI thread; `preferences_saved` hears how it went.
+    fn save_preferences(&self, what: &'static str) {
+        self.writer.save(&self.config, what);
+    }
+
+    /// Says once that preferences aren't reaching disk, until a save works again.
+    fn preferences_saved(&mut self, result: config::Saved, window: &mut Window, cx: &mut App) {
+        if result.is_ok() {
+            self.preference_save_failed = false;
+        } else if !self.preference_save_failed {
+            self.preference_save_failed = true;
+            window.push_notification(
+                Notification::error("Couldn't save preferences. Changes may not survive restart."),
+                cx,
+            );
+        }
+    }
+
     fn log_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.invalidate_navigation();
-        let persistence = config::forget_session(&mut self.config);
+        let persistence = self.writer.forget_session(&mut self.config);
         self.screen = Self::login_screen(&self.config, window, cx);
         if let Err(message) = persistence {
             window.push_notification(Notification::error(message), cx);
@@ -790,13 +990,6 @@ fn series_play<E>(
     }
 }
 
-/// Saves `config`, logging (not surfacing) a failure; `what` names the field for the log line.
-fn save_config(config: &Config, what: &str) {
-    if let Err(err) = config::save(config) {
-        crate::log::write(&format!("failed to save {what}: {err}"));
-    }
-}
-
 /// Player needs the window see-through so mpv's layer below gpui shows (ADR-0001).
 fn set_video_background(video: bool, window: &mut Window, cx: &mut App) {
     window.set_background_appearance(if video {
@@ -819,40 +1012,47 @@ fn tabular_figures() -> FontFeatures {
 
 impl Render for AppView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Screen::Main(Main {
-            player: Some((player, _)),
-            ..
-        }) = &self.screen
-        {
-            return div()
-                .size_full()
-                .font_features(tabular_figures())
-                .on_action(|_: &ShowShortcuts, window, cx| shortcuts::open(window, cx))
-                .child(player.clone())
-                .into_any_element();
-        }
-
-        // focused and empty: the search view shows recent searches
-        let search_shown = matches!(&self.screen, Screen::Main(main) if main.search_shown(cx));
-        let backdrop = match &self.screen {
-            Screen::Main(main)
-                if self.config.backdrops.0 && main.details.is_empty() && !search_shown =>
-            {
-                Some(main.backdrops.clone())
+        let (content, backdrop) = match &self.screen {
+            Screen::Login { view, .. } => (view.clone().into_any_element(), None),
+            Screen::Main(main) => {
+                let visible = main.visible(cx);
+                let home_shown = matches!(visible, Visible::Tab(Tab::Home));
+                main.home.update(cx, |home, _| home.set_shown(home_shown));
+                // only a tab page sits on the Library backdrop
+                let backdrop = (self.config.backdrops.0 && matches!(visible, Visible::Tab(_)))
+                    .then(|| main.backdrops.clone());
+                let content = match visible {
+                    // the Player takes the whole window: no title bar or banners
+                    Visible::Player(player) => {
+                        return div()
+                            .size_full()
+                            .font_features(tabular_figures())
+                            .on_action(|_: &ShowShortcuts, window, cx| shortcuts::open(window, cx))
+                            .child(player.clone())
+                            .into_any_element();
+                    }
+                    Visible::Search => main.search.clone().into_any_element(),
+                    Visible::OffTab(view) | Visible::Detail(view) => view.into_any_element(),
+                    Visible::Tab(Tab::Home) => main.home.clone().into_any_element(),
+                    Visible::Tab(Tab::Movies) => main.movies.clone().into_any_element(),
+                    Visible::Tab(Tab::Series) => main.series.clone().into_any_element(),
+                };
+                (content, backdrop)
             }
-            _ => None,
-        };
-        let content = match &self.screen {
-            Screen::Login { view, .. } => view.clone().into_any_element(),
-            Screen::Main(main) if search_shown => main.search.clone().into_any_element(),
-            Screen::Main(main) => match (main.details.shown(), main.tab) {
-                (Some(detail), _) => detail.into_any_element(),
-                (None, Tab::Movies) => main.movies.clone().into_any_element(),
-                (None, Tab::Series) => main.series.clone().into_any_element(),
-                (None, Tab::Home) => main.home.clone().into_any_element(),
-            },
         };
 
+        let warning = self.mpv_conf.read(cx).error().map(|error| {
+            let draft = self.mpv_conf.clone();
+            error_banner(
+                error,
+                Box::new(move |_, _, cx| {
+                    draft.update(cx, MpvConfigDraft::retry);
+                }),
+                false,
+                cx,
+            )
+            .px(design::page())
+        });
         screen(cx)
             .font_features(tabular_figures())
             .track_focus(&self.focus)
@@ -871,6 +1071,7 @@ impl Render for AppView {
             )
             .on_action(|_: &ShowShortcuts, window, cx| shortcuts::open(window, cx))
             .child(self.render_title_bar(cx))
+            .children(warning)
             .child(grow().relative().children(backdrop).child(content))
             .into_any_element()
     }
