@@ -5,7 +5,7 @@
 **Phase:** 7 — Performance and resource usage  
 **Model:** V — Phase verifier, with native tester where required  
 **Type:** Verification gate  
-**Status:** ready-for-agent
+**Status:** hold
 
 **Blocked by:**
 - [74: Compute Watch Stats away from the UI](74-compute-watch-stats-away-from-the-ui.md)
@@ -34,4 +34,4 @@ Review the combined phase diff and the acceptance lists of all phase tickets. Ad
 
 ## Evidence and decision
 
-Pending. No checks recorded yet.
+**HOLD.** Static checks pass; no live run or measurement. Accepted by the owner as an exception. [Evidence](../evidence/83-phase7-gate.md)
