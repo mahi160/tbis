@@ -6,9 +6,10 @@
 //! from an installed bundle.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, ensure};
-use gpui_kit::http_client::HttpClient;
+use gpui_kit::http_client::{HttpClient, HttpRequestExt as _, RedirectPolicy, Request};
 use sha2::{Digest as _, Sha256};
 
 use crate::body::read_limited;
@@ -91,7 +92,11 @@ struct Asset {
 /// The newest stable app release for this platform, if it is newer than this build.
 pub async fn check(http: Arc<dyn HttpClient>) -> Result<Option<Update>> {
     let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=100");
-    let response = http.get(&url, Default::default(), true).await?;
+    let request = Request::get(url)
+        .follow_redirects(RedirectPolicy::FollowAll)
+        .timeout(Duration::from_secs(10))
+        .body(Default::default())?;
+    let response = http.send(request).await?;
     ensure!(
         response.status().is_success(),
         "HTTP {}",

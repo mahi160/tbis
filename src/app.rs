@@ -1,3 +1,6 @@
+use std::rc::Rc;
+use std::time::Duration;
+
 use futures::StreamExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
@@ -10,8 +13,9 @@ use crate::components::layout::{grow, screen};
 use crate::components::status::error_banner;
 use crate::config::{self, Config, WindowState};
 use crate::design;
+use crate::freshness::{Freshness, Push, push_connected};
 use crate::home::HomeView;
-use crate::jellyfin::{Api, Item, Kind, Session};
+use crate::jellyfin::{self, Api, Item, Kind, LibraryChange, ServerEvent, Session, UserDataChange};
 use crate::library::{LibraryView, SortChanged};
 use crate::login::{LoggedIn, LoginView};
 use crate::movie::MovieView;
@@ -23,6 +27,8 @@ use crate::settings::{MpvConfigDraft, Settings, SettingsChanged, SettingsView};
 use crate::shortcuts::{self, ShowShortcuts};
 use crate::stats::StatsPage;
 use crate::theme;
+use details::{DetailPage, Details, Placement};
+mod details;
 mod search_focus;
 mod title_bar;
 mod updates;
@@ -47,6 +53,9 @@ const TABS: [(Tab, &str); 3] = [
     (Tab::Series, "Series"),
 ];
 
+/// A scan can push several updates in quick succession.
+const PUSH_SETTLE: Duration = Duration::from_secs(2);
+
 struct Main {
     session: Session,
     api: Api,
@@ -63,9 +72,10 @@ struct Main {
     /// Search input expanded in title bar; collapses to an icon on blur.
     search_open: bool,
     search_layer: SearchLayer,
-    /// Detail pages over the current tab, innermost last; Back pops one
-    /// (e.g. Episode back to its Series).
-    details: Vec<Detail>,
+    details: Details,
+    _socket: jellyfin::Listener,
+    _server_events: Task<()>,
+    _library_reload: Task<()>,
     player: Option<(Entity<PlayerView>, Subscription)>,
     /// What had the keyboard when the Player opened; it gets it back.
     player_return: Option<FocusHandle>,
@@ -74,39 +84,13 @@ struct Main {
     _expired: Task<()>,
 }
 
-/// Page opened over a tab: a Movie or Series detail, Settings or Watch stats.
-struct Detail {
-    view: AnyView,
-    placement: Placement,
-    refresh: Box<dyn Fn(&mut App)>,
-    /// What had the keyboard when this page opened; Back gives it back.
-    return_focus: Option<FocusHandle>,
-    // kept alive so Nav (and e.g. Settings changes) from the detail view keep arriving
-    _subscriptions: Vec<Subscription>,
-}
-
-impl Detail {
-    fn refresh(&self, cx: &mut App) {
-        (self.refresh)(cx)
-    }
-}
-
-/// Which tab a detail page is part of, decided by whoever opens it.
-#[derive(Clone, Copy)]
-enum Placement {
-    /// Movie and Series pages stay under the tab they were opened from.
-    UnderTab,
-    /// Settings and Watch stats belong to no tab.
-    OffTab,
-}
-
 /// The topmost destination of the signed-in app. `Player`, `Search` and `OffTab` belong
 /// to no tab; `Detail` and `Tab` belong to the current one.
 enum Visible<'a> {
     Player(&'a Entity<PlayerView>),
     Search,
-    OffTab(&'a Detail),
-    Detail(&'a Detail),
+    OffTab(AnyView),
+    Detail(AnyView),
     Tab(Tab),
 }
 
@@ -157,7 +141,7 @@ impl AppView {
                 self.config.volume = volume;
                 self.config.muted = muted;
                 self.config.set_track_prefs(player.read(cx).track_prefs());
-                player.update(cx, |player, _| player.end_current());
+                player.update(cx, |player, _| player.end_for_quit());
             }
             reports = Some(main.reports.flush());
         }
@@ -177,36 +161,43 @@ impl Main {
     fn visible(&self, cx: &App) -> Visible<'_> {
         if let Some((player, _)) = &self.player {
             Visible::Player(player)
-        } else if self.details.len() <= self.search_layer.depth
-            // focused and empty, the search view shows recent searches
-            && (self.searching(cx) || (self.search_open && self.search.read(cx).has_recent()))
-        {
+        } else if self.search_shown(cx) {
             Visible::Search
-        } else if let Some(detail) = self.details.last() {
-            match detail.placement {
-                Placement::UnderTab => Visible::Detail(detail),
-                Placement::OffTab => Visible::OffTab(detail),
+        } else if let Some(view) = self.details.shown() {
+            match self.details.placement() {
+                Some(Placement::OffTab) => Visible::OffTab(view),
+                _ => Visible::Detail(view),
             }
         } else {
             Visible::Tab(self.tab)
         }
     }
 
-    /// Reloads the last page, else the tab (even under Search), so played state and
-    /// progress are fresh; marks every tab stale so the next visit reloads it too.
-    fn refresh_visible(&self, cx: &mut App) {
+    /// Whether Search is what the pages show: not suspended under a page opened from
+    /// its results, and with a query or (focused and empty) recent searches.
+    fn search_shown(&self, cx: &App) -> bool {
+        self.details.len() <= self.search_layer.depth
+            && (self.searching(cx) || (self.search_open && self.search.read(cx).has_recent()))
+    }
+
+    fn tab_visible(&self, tab: Tab, cx: &App) -> bool {
+        self.tab == tab && self.tab_on_screen(cx)
+    }
+
+    fn tab_on_screen(&self, cx: &App) -> bool {
+        self.details.is_empty() && self.player.is_none() && !self.search_shown(cx)
+    }
+
+    fn mark_tabs_stale(&self, cx: &mut App) {
         self.home.update(cx, |view, _| view.mark_stale());
         self.movies.update(cx, |view, _| view.mark_stale());
         self.series.update(cx, |view, _| view.mark_stale());
-        if let Some(detail) = self.details.last() {
-            detail.refresh(cx);
-        } else {
-            match self.tab {
-                Tab::Movies => self.movies.update(cx, |view, cx| view.refresh(cx)),
-                Tab::Series => self.series.update(cx, |view, cx| view.refresh(cx)),
-                Tab::Home => self.home.update(cx, |view, cx| view.refresh(cx)),
-            }
-        }
+    }
+
+    fn mark_all_stale(&mut self, cx: &mut App) {
+        self.mark_tabs_stale(cx);
+        self.search.update(cx, |view, _| view.mark_stale());
+        self.details.mark_stale();
     }
 
     /// Tab visit: reloads the tab only when its data is stale.
@@ -216,6 +207,65 @@ impl Main {
             Tab::Series => self.series.update(cx, |view, cx| view.refresh_if_stale(cx)),
             Tab::Home => self.home.update(cx, |view, cx| view.refresh_if_stale(cx)),
         }
+    }
+
+    /// Back to a page after a detail page or the Player. Without push, anything may
+    /// have changed meanwhile, so every page counts as stale.
+    fn refresh_after_leaving(&mut self, cx: &mut App) {
+        if !push_connected(cx) {
+            self.mark_all_stale(cx);
+        }
+        self.refresh_shown_if_stale(cx);
+    }
+
+    /// Reloads the page on screen when its data is stale.
+    fn refresh_shown_if_stale(&mut self, cx: &mut App) {
+        if self.player.is_some() {
+            return;
+        }
+        if self.search_shown(cx) {
+            self.search.update(cx, |view, cx| view.refresh_if_stale(cx));
+        } else if !self.details.refresh_shown_if_stale(cx) {
+            self.refresh_tab_if_stale(cx);
+        }
+    }
+
+    fn apply_user_data(&self, changes: &[UserDataChange], cx: &mut App) {
+        let home = self.tab_visible(Tab::Home, cx);
+        let movies = self.tab_visible(Tab::Movies, cx);
+        let series = self.tab_visible(Tab::Series, cx);
+        self.home.update(cx, |view, cx| {
+            view.apply_user_data(changes, cx);
+            view.mark_stale();
+            if home {
+                view.refresh(cx);
+            }
+        });
+        self.movies
+            .update(cx, |view, cx| view.apply_user_data(changes, movies, cx));
+        self.series
+            .update(cx, |view, cx| view.apply_user_data(changes, series, cx));
+        self.search
+            .update(cx, |view, cx| view.apply_user_data(changes, cx));
+        let ids: Vec<_> = changes
+            .iter()
+            .map(|change| change.item_id.clone())
+            .collect();
+        self.details.reload_mentioning(&ids, cx);
+    }
+
+    fn apply_library_change(&self, change: &LibraryChange, cx: &mut App) {
+        self.mark_tabs_stale(cx);
+        self.search.update(cx, |view, _| view.mark_stale());
+        self.details.reload_mentioning(&change.ids, cx);
+    }
+
+    /// After (re)connecting push: changes may have been missed, so nothing is trusted.
+    fn resync(&mut self, cx: &mut App) {
+        self._library_reload = Task::ready(());
+        self.details.resync();
+        self.mark_all_stale(cx);
+        self.refresh_shown_if_stale(cx);
     }
 
     /// Points the page backdrop at the current tab's pool; nothing loads while `on` is false.
@@ -435,6 +485,18 @@ impl AppView {
             config.device_id.clone(),
             expired_tx,
         );
+        let (events_tx, mut events_rx) = futures::channel::mpsc::unbounded();
+        let _socket = jellyfin::listen(&api, events_tx);
+        let _server_events = cx.spawn(async move |this, cx| {
+            while let Some(event) = futures::StreamExt::next(&mut events_rx).await {
+                if this
+                    .update(cx, |this, cx| this.on_server_event(event, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         let _expired = cx.spawn_in(window, async move |this, cx| {
             if futures::StreamExt::next(&mut expired_rx).await.is_some() {
                 this.update_in(cx, |this, window, cx| this.session_expired(window, cx))
@@ -503,14 +565,47 @@ impl AppView {
             backdrops,
             search_open: false,
             search_layer: SearchLayer::default(),
-            details: Vec::new(),
+            details: Details::default(),
+            _socket,
+            _server_events,
+            _library_reload: Task::ready(()),
             player: None,
             player_return: None,
             _subscriptions,
             _expired,
         };
+        cx.set_global(Push(false));
         main.sync_backdrops(config.backdrops.0, cx);
         Screen::Main(main)
+    }
+
+    fn on_server_event(&mut self, event: ServerEvent, cx: &mut Context<Self>) {
+        let Screen::Main(main) = &mut self.screen else {
+            return;
+        };
+        match event {
+            ServerEvent::Connected => {
+                cx.set_global(Push(true));
+                // HTTP may have loaded pages before even the first handshake.
+                main.resync(cx);
+            }
+            ServerEvent::Disconnected => cx.set_global(Push(false)),
+            ServerEvent::UserDataChanged(changes) => main.apply_user_data(&changes, cx),
+            ServerEvent::LibraryChanged(change) => {
+                main.apply_library_change(&change, cx);
+                main._library_reload = cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(PUSH_SETTLE).await;
+                    this.update(cx, |this, cx| {
+                        if let Screen::Main(main) = &mut this.screen
+                            && (main.tab_on_screen(cx) || main.search_shown(cx))
+                        {
+                            main.refresh_shown_if_stale(cx);
+                        }
+                    })
+                    .ok();
+                });
+            }
+        }
     }
 
     fn invalidate_navigation(&mut self) {
@@ -525,7 +620,7 @@ impl AppView {
         };
         main.tab = TABS[index].0;
         main.sync_backdrops(self.config.backdrops.0, cx);
-        main.details.clear();
+        main.details.truncate(0);
         Self::clear_search(main, window, cx);
         // cmd-1..3 reach here from the recent list, which would otherwise stay up
         main.search_open = false;
@@ -577,9 +672,9 @@ impl AppView {
                 let Screen::Main(main) = &mut self.screen else {
                     return;
                 };
-                let closed = main.details.pop();
-                main.refresh_visible(cx);
-                if let Some(focus) = closed.and_then(|page| page.return_focus) {
+                let return_focus = main.details.pop();
+                main.refresh_after_leaving(cx);
+                if let Some(focus) = return_focus {
                     focus.focus(window, cx);
                 }
                 cx.notify();
@@ -607,22 +702,27 @@ impl AppView {
                 self.invalidate_navigation();
                 // a focused result leaves with the results; keep the next Back reachable
                 self.focus.focus(window, cx);
+                if let Screen::Main(main) = &mut self.screen {
+                    main.refresh_shown_if_stale(cx);
+                }
                 cx.notify();
             }
         }
     }
 
-    /// Opens `view` as the detail page: subscribes it to Nav, remembers how to refresh it.
+    /// Opens `view` as the detail page on top, subscribed to its Nav; a `kept` page
+    /// stays reopenable after it closes.
     fn set_detail<V: Render + EventEmitter<Nav>>(
         &mut self,
         view: Entity<V>,
+        page: Rc<dyn DetailPage>,
         placement: Placement,
-        refresh: impl Fn(&mut App) + 'static,
+        freshness: Freshness,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.invalidate_navigation();
-        let _nav = cx.subscribe_in(&view, window, |this, _, nav, window, cx| {
+        let nav = cx.subscribe_in(&view, window, |this, _, nav, window, cx| {
             this.on_nav(nav, window, cx)
         });
         let Screen::Main(main) = &mut self.screen else {
@@ -630,57 +730,69 @@ impl AppView {
         };
         // Movie and Series pages go above Search and keep its query for the way back;
         // Settings and Watch stats replace a visible one
-        if matches!(placement, Placement::OffTab) && matches!(main.visible(cx), Visible::Search) {
+        if placement == Placement::OffTab && matches!(main.visible(cx), Visible::Search) {
             Self::clear_search(main, window, cx);
         }
         main.search_open = false;
-        main.details.push(Detail {
-            view: view.into(),
-            placement,
-            refresh: Box::new(refresh),
-            return_focus: window.focused(cx),
-            _subscriptions: vec![_nav],
-        });
+        main.details
+            .push(page, placement, freshness, window.focused(cx), vec![nav]);
+        main.details.refresh_shown_if_stale(cx);
         cx.notify();
     }
 
-    fn open_series(&mut self, series: &Item, window: &mut Window, cx: &mut Context<Self>) {
-        let Screen::Main(main) = &self.screen else {
+    /// Opens `item`'s Movie or Series page, reusing a kept one.
+    fn open_item<V: Render + EventEmitter<Nav>>(
+        &mut self,
+        item: &Item,
+        new: impl FnOnce(Api, Item, &mut Context<V>) -> V,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) where
+        Entity<V>: DetailPage,
+    {
+        let Screen::Main(main) = &mut self.screen else {
             return;
         };
-        let (api, series) = (main.api.clone(), series.clone());
-        let detail = cx.new(|cx| SeriesView::new(api, series, cx));
-        let refresh_view = detail.clone();
-        self.set_detail(
-            detail,
-            Placement::UnderTab,
-            move |cx| refresh_view.update(cx, |view, cx| view.refresh(cx)),
-            window,
-            cx,
-        );
+        let (view, freshness) = match main.details.reopen::<V>(&item.id, cx) {
+            // push kept it current; without push it may have missed changes
+            Some(view) if push_connected(cx) => (view, Freshness::loaded()),
+            Some(view) => (view, Freshness::default()),
+            None => {
+                let (api, item) = (main.api.clone(), item.clone());
+                (cx.new(|cx| new(api, item, cx)), Freshness::loaded())
+            }
+        };
+        let page = Rc::new(view.clone());
+        self.set_detail(view, page, Placement::UnderTab, freshness, window, cx);
+    }
+
+    fn open_series(&mut self, series: &Item, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_item(series, SeriesView::new, window, cx);
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // one Settings page at a time: an older one in history holds values from before,
         // and a change made there would write them all back
         if let Screen::Main(main) = &mut self.screen
-            && let Some(at) = main
-                .details
-                .iter()
-                .position(|detail| detail.view.clone().downcast::<SettingsView>().is_ok())
+            && let Some(at) = main.details.remove::<SettingsView>()
         {
-            main.details.remove(at);
             main.search_layer.removed(at);
         }
         let view = cx.new(|cx| SettingsView::new(&self.config, &self.mpv_conf, window, cx));
         let changed = cx.subscribe(&view, |this, _, SettingsChanged(new), cx| {
             this.apply_settings(new, cx)
         });
-        self.set_detail(view, Placement::OffTab, |_| {}, window, cx);
-        if let Screen::Main(main) = &mut self.screen
-            && let Some(detail) = main.details.last_mut()
-        {
-            detail._subscriptions.push(changed);
+        let page = Rc::new(AnyView::from(view.clone()));
+        self.set_detail(
+            view,
+            page,
+            Placement::OffTab,
+            Freshness::loaded(),
+            window,
+            cx,
+        );
+        if let Screen::Main(main) = &mut self.screen {
+            main.details.hold(changed);
         }
     }
 
@@ -690,23 +802,19 @@ impl AppView {
         };
         let api = main.api.clone();
         let view = cx.new(|cx| StatsPage::new(api, cx));
-        self.set_detail(view, Placement::OffTab, |_| {}, window, cx);
-    }
-
-    fn open_movie(&mut self, movie: &Item, window: &mut Window, cx: &mut Context<Self>) {
-        let Screen::Main(main) = &self.screen else {
-            return;
-        };
-        let (api, movie) = (main.api.clone(), movie.clone());
-        let detail = cx.new(|cx| MovieView::new(api, movie, cx));
-        let refresh_view = detail.clone();
+        let page = Rc::new(AnyView::from(view.clone()));
         self.set_detail(
-            detail,
-            Placement::UnderTab,
-            move |cx| refresh_view.update(cx, |view, cx| view.refresh(cx)),
+            view,
+            page,
+            Placement::OffTab,
+            Freshness::loaded(),
             window,
             cx,
         );
+    }
+
+    fn open_movie(&mut self, movie: &Item, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_item(movie, MovieView::new, window, cx);
     }
 
     fn focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
@@ -754,7 +862,7 @@ impl AppView {
         };
         main.player = None; // drops mpv
         set_video_background(false, window, cx);
-        main.refresh_visible(cx);
+        main.refresh_after_leaving(cx);
         self.focus.focus(window, cx);
         if let Some(focus) = main.player_return.take() {
             focus.focus(window, cx);
@@ -793,8 +901,8 @@ impl AppView {
         let old = Settings::from_config(&self.config);
         new.write_to(&mut self.config);
         new.set_globals(Some(&old), cx);
-        if new.theme != old.theme {
-            theme::apply(&new.theme, cx);
+        if new.theme != old.theme || new.custom_theme != old.custom_theme {
+            theme::apply(&new.theme, new.custom_theme.as_deref(), cx);
         }
         if let Screen::Main(main) = &self.screen {
             if new.backdrops != old.backdrops {
@@ -914,9 +1022,7 @@ impl Render for AppView {
                             .into_any_element();
                     }
                     Visible::Search => main.search.clone().into_any_element(),
-                    Visible::OffTab(detail) | Visible::Detail(detail) => {
-                        detail.view.clone().into_any_element()
-                    }
+                    Visible::OffTab(view) | Visible::Detail(view) => view.into_any_element(),
                     Visible::Tab(Tab::Home) => main.home.clone().into_any_element(),
                     Visible::Tab(Tab::Movies) => main.movies.clone().into_any_element(),
                     Visible::Tab(Tab::Series) => main.series.clone().into_any_element(),

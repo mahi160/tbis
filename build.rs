@@ -53,6 +53,21 @@ END
             .expect("Embed Windows icon and version");
         return;
     }
+    // brew's mpv.pc requires libarchive, which is keg-only, so pkg-config misses it
+    println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
+    let kegs = ["/opt/homebrew", "/usr/local"]
+        .map(|prefix| format!("{prefix}/opt/libarchive/lib/pkgconfig"));
+    let mut paths: Vec<_> = std::env::var_os("PKG_CONFIG_PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    paths.extend(
+        kegs.iter()
+            .map(std::path::PathBuf::from)
+            .filter(|dir| dir.is_dir()),
+    );
+    let joined = std::env::join_paths(paths).expect("PKG_CONFIG_PATH entries");
+    // SAFETY: the build script is single-threaded at this point.
+    unsafe { std::env::set_var("PKG_CONFIG_PATH", joined) };
     // build links brew's libmpv; scripts/bundle.sh copies it into the .app (ADR-0004)
     let mpv = pkg_config::probe_library("mpv")
         .expect("libmpv not found via pkg-config (brew install mpv)");

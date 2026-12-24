@@ -1,6 +1,6 @@
 # Unpublished Linux Flatpak candidate
 
-This is a Wayland test candidate, not a Linux release. X11 video attachment is not implemented, so the manifest does not grant X11 access. The candidate has not been built or tested on Linux. The existing release workflows do not publish it.
+This is a Wayland build that has not been tested on a Linux desktop. X11 video attachment is not implemented, so the manifest does not grant X11 access. `release.yml` builds it from each prepared release revision and attaches it to the release as `tbis-<version>-linux-x86_64.flatpak`, by the maintainer's decision to publish it before the testing below is done.
 
 ## Build or download
 
@@ -14,12 +14,11 @@ sudo apt-get install -y flatpak flatpak-builder
 flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
 flatpak install --user -y flathub \
     org.freedesktop.Platform/x86_64/26.08 \
-    org.freedesktop.Sdk/x86_64/26.08 \
-    org.freedesktop.Sdk.Extension.rust-stable/x86_64/26.08
+    org.freedesktop.Sdk/x86_64/26.08
 sh scripts/build-flatpak-candidate.sh HEAD candidate
 ```
 
-The script archives only the specified commit, so uncommitted edits and developer-local files are not included. Cargo sources are vendored from the lockfile before the sandbox build; Cargo runs offline inside it. The manifest pins libmpv, libass, and libplacebo source commits and uses the Freedesktop runtime's FFmpeg. It builds libmpv without the standalone mpv CLI. The Flatpak runtime and SDK are pinned to the 26.08 series; its updates can change the installed commits, which are recorded in `provenance.txt`.
+The script archives only the specified commit, so uncommitted edits and developer-local files are not included. Cargo sources are vendored from the lockfile before the sandbox build; Cargo runs offline inside it. The manifest installs Rust 1.100.1 from a SHA-256-pinned official archive into the module's temporary build directory and verifies the compiler version. Keeping the compiler outside `/app` prevents SDK debug tools from rewriting it and excludes it from the exported app; the build does not rely on the SDK's moving Rust extension. The compiler archive and checksum are recorded in the manifest at the source revision in `provenance.txt`. The manifest pins libmpv, libass, and libplacebo source commits and uses the Freedesktop runtime's FFmpeg. It builds libmpv without the standalone mpv CLI. The Flatpak runtime and SDK are pinned to the 26.08 series; its updates can change the installed commits, which are recorded in `provenance.txt`.
 
 For release acceptance, the candidate must come from the prepared release revision, not from a moving branch. Use that revision as the script's first argument. Before public distribution, verify the license notices and corresponding source offer for all shipped dependencies, and obtain human approval to attach the exact tested bundle by digest. Do not rebuild it during promotion.
 

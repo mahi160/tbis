@@ -1,6 +1,6 @@
+use std::borrow::Borrow;
 use std::ops::Range;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
 
 use gpui_kit::component::v_flex;
 use gpui_kit::*;
@@ -9,14 +9,17 @@ use crate::components::OnClick;
 use crate::components::browse::{self, Cursor, Key, step};
 use crate::components::button::menu_button;
 use crate::components::card::{CardSlot, poster_card};
-use crate::components::image_cache::lru_images;
+use crate::components::image_cache::{LruImages, lru_images};
 use crate::components::layout::{counted_title, grid_row, grow, header_row, poster_columns};
 use crate::components::menu::choice_menu;
 use crate::components::status::{Placeholder, Status, error_banner, full_status};
 use crate::components::tabs::scrolling_tabs;
 use crate::config::LibraryGrouping;
 use crate::design::{gap, page, size};
-use crate::jellyfin::{Api, Item, Kind, Library, Sort};
+use crate::freshness::Freshness;
+use crate::jellyfin::{
+    Api, Item, Kind, Library, Sort, UserDataChange, apply_user_data, apply_user_data_shared,
+};
 use crate::nav::Nav;
 
 /// Decoded posters kept per grid: a few full screens' worth (each ~0.6 MB), so
@@ -44,17 +47,18 @@ pub struct LibraryView {
     shown: Option<Library>,
     /// Shared with their cards, which would otherwise copy each one per frame.
     items: Vec<Rc<Item>>,
+    images: Entity<LruImages>,
     /// `items` names lowercased once per load, for Search's per-keystroke matching.
     names: Vec<String>,
     loading: bool,
+    pending_user_data: Vec<UserDataChange>,
     error: Option<SharedString>,
     scroll: UniformListScrollHandle,
     /// The keyboard's place in the grid.
     cursor: Cursor,
     columns: usize,
     card_width: Pixels,
-    /// When the items last loaded; `None` means stale.
-    loaded_at: Option<Instant>,
+    freshness: Freshness,
     _load: Task<()>,
 }
 
@@ -62,7 +66,13 @@ impl EventEmitter<SortChanged> for LibraryView {}
 impl EventEmitter<Nav> for LibraryView {}
 
 impl LibraryView {
-    pub fn new(kind: Kind, api: Api, sort: Sort, grouping: LibraryGrouping, cx: &App) -> Self {
+    pub fn new(
+        kind: Kind,
+        api: Api,
+        sort: Sort,
+        grouping: LibraryGrouping,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             kind,
             api,
@@ -73,14 +83,16 @@ impl LibraryView {
             picked: None,
             shown: None,
             items: Vec::new(),
+            images: cx.new(|cx| LruImages::new(POSTERS_KEPT, cx)),
             names: Vec::new(),
             loading: false,
+            pending_user_data: Vec::new(),
             error: None,
             scroll: UniformListScrollHandle::new(),
             cursor: Cursor::new(cx),
             columns: 1,
             card_width: size::poster_min_w(),
-            loaded_at: None,
+            freshness: Freshness::default(),
             _load: Task::ready(()),
         }
     }
@@ -97,19 +109,40 @@ impl LibraryView {
 
     /// Marks the data out of date, so the next tab visit reloads it.
     pub fn mark_stale(&mut self) {
-        self.loaded_at = None;
+        self.freshness.mark_stale();
         // a load already in flight may predate the change; drop it so it can't mark itself fresh
         self._load = Task::ready(());
         self.loading = false;
+        self.pending_user_data.clear();
     }
 
-    /// Reloads unless the data is under a minute old.
-    pub fn refresh_if_stale(&mut self, cx: &mut Context<Self>) {
-        const FRESH_FOR: Duration = Duration::from_secs(60);
-        if self.loaded_at.is_some_and(|at| at.elapsed() < FRESH_FOR) {
-            return;
+    /// Episode or Season changes can flip a Series' watched badge without naming the Series.
+    pub fn apply_user_data(
+        &mut self,
+        changes: &[UserDataChange],
+        visible: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if apply_user_data_shared(&mut self.items, changes) {
+            cx.notify();
         }
-        self.refresh(cx);
+        if self.kind == Kind::Series
+            && (self.freshness.is_loaded() || self.loading)
+            && names_unknown(&self.items, changes)
+        {
+            self.mark_stale();
+            if visible {
+                self.refresh(cx);
+            }
+        } else if self.loading {
+            self.pending_user_data.extend_from_slice(changes);
+        }
+    }
+
+    pub fn refresh_if_stale(&mut self, cx: &mut Context<Self>) {
+        if !self.loading && self.freshness.needs_reload(cx) {
+            self.refresh(cx);
+        }
     }
 
     /// Merged drops the picked Library; either way the next visit reloads.
@@ -140,6 +173,7 @@ impl LibraryView {
         let separate = self.grouping == LibraryGrouping::Separate;
         let picked = self.picked.clone();
         let known = self.libraries.clone();
+        self.pending_user_data.clear();
         self.loading = true;
         cx.notify();
         // replacing task cancels older in-flight load
@@ -163,8 +197,10 @@ impl LibraryView {
                 .await;
             this.update(cx, |this, cx| {
                 this.loading = false;
+                let pending = std::mem::take(&mut this.pending_user_data);
                 match result {
-                    Ok((libraries, picked, items, names, lookup_error)) => {
+                    Ok((libraries, picked, mut items, names, lookup_error)) => {
+                        apply_user_data(&mut items, &pending);
                         if picked != this.picked || sort != this.sort {
                             this.scroll.scroll_to_item(0, ScrollStrategy::Top);
                         }
@@ -179,7 +215,11 @@ impl LibraryView {
                             cx.emit(SortChanged(sort));
                         }
                         // a failed lookup leaves the view stale, so the next visit asks again
-                        this.loaded_at = lookup_error.is_none().then(Instant::now);
+                        if lookup_error.is_none() {
+                            this.freshness.mark_loaded();
+                        } else {
+                            this.freshness.mark_stale();
+                        }
                         this.error = lookup_error
                             .map(|err| format!("Could not load Libraries: {err}").into());
                     }
@@ -344,6 +384,12 @@ fn after_lookup(
     }
 }
 
+fn names_unknown(items: &[impl Borrow<Item>], changes: &[UserDataChange]) -> bool {
+    changes
+        .iter()
+        .any(|change| !items.iter().any(|item| item.borrow().id == change.item_id))
+}
+
 impl Render for LibraryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (columns, card_width) = poster_columns(window);
@@ -384,32 +430,31 @@ impl Render for LibraryView {
                 .into_any_element()
         } else {
             let rows = self.items.len().div_ceil(self.columns);
-            // posters freed when page stops rendering
-            image_cache(lru_images(
-                SharedString::from(format!("posters-{}", self.title())),
-                POSTERS_KEPT,
-            ))
-            .flex_1()
-            .min_h_0()
-            .child(
-                browse::group("library-browse", &self.cursor, {
-                    let this = cx.entity().downgrade();
-                    move |key, _, cx| {
-                        this.update(cx, |this, cx| this.key(key, cx)).ok();
-                    }
-                })
-                .size_full()
+            // the view owns the cache, so returning to this tab shows posters at once
+            image_cache(lru_images(&self.images))
+                .flex_1()
+                .min_h_0()
                 .child(
-                    uniform_list(
-                        "library-grid",
-                        rows,
-                        cx.processor(|this, range, window, cx| this.render_rows(range, window, cx)),
-                    )
+                    browse::group("library-browse", &self.cursor, {
+                        let this = cx.entity().downgrade();
+                        move |key, _, cx| {
+                            this.update(cx, |this, cx| this.key(key, cx)).ok();
+                        }
+                    })
                     .size_full()
-                    .track_scroll(&self.scroll),
-                ),
-            )
-            .into_any_element()
+                    .child(
+                        uniform_list(
+                            "library-grid",
+                            rows,
+                            cx.processor(|this, range, window, cx| {
+                                this.render_rows(range, window, cx)
+                            }),
+                        )
+                        .size_full()
+                        .track_scroll(&self.scroll),
+                    ),
+                )
+                .into_any_element()
         };
 
         let retry: OnClick = Box::new(cx.listener(|this, _, _, cx| this.refresh(cx)));
@@ -472,5 +517,21 @@ mod tests {
                 .1
                 .is_none()
         );
+    }
+
+    use super::{Item, UserDataChange, names_unknown};
+
+    #[test]
+    fn unknown_changes_are_detected() {
+        let mut items = [Item::default(), Item::default()];
+        items[0].id = "a".into();
+        items[1].id = "b".into();
+        let changes = ["a", "z"].map(|id| UserDataChange {
+            item_id: id.into(),
+            data: Default::default(),
+        });
+        assert!(!names_unknown(&items, &changes[..1]));
+        assert!(names_unknown(&items, &changes));
+        assert!(!names_unknown(&items, &[]));
     }
 }

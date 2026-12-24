@@ -10,7 +10,7 @@ use crate::components::browse::{self, Cursor, Key, Move, reveal_child, step};
 use crate::components::button::{GhostState as _, VegaSize as _, icon_button};
 use crate::components::detail::tag_labels;
 use crate::components::hero::{Hero, HeroCarousel, HeroPlaceholder, Peek, SIDES};
-use crate::components::image_cache::lru_images;
+use crate::components::image_cache::{LruImages, lru_images};
 use crate::components::layout::{rows_page, scroll_row};
 use crate::components::row::{failed_row, paged_row};
 use crate::components::status::{Placeholder, Status, error_banner, full_status};
@@ -18,7 +18,8 @@ use crate::components::{OnClick, card, typography};
 use crate::config::{HideSpoilers, HomeLayout};
 use crate::design::{page, size};
 use crate::detail::runtime_label;
-use crate::jellyfin::{Api, Item, Kind, Library, blurred};
+use crate::freshness::Freshness;
+use crate::jellyfin::{Api, Item, Kind, Library, UserDataChange, apply_user_data, blurred};
 use crate::nav::Nav;
 
 const PER_ROW: usize = 24;
@@ -155,8 +156,10 @@ pub struct HomeView {
     page_scroll: ScrollHandle,
     /// Arrow-driven slide in progress; advanced each frame in `render`.
     paging: Option<Paging>,
-    /// When every section last loaded; `None` means stale.
-    loaded_at: Option<Instant>,
+    /// Loaded once every section has answered without an error.
+    freshness: Freshness,
+    /// Lives with the view so its images survive pages drawn on top.
+    images: Entity<LruImages>,
     hero: Carousel,
     hero_focus: FocusHandle,
     /// Whether Home is the page on screen.
@@ -192,7 +195,8 @@ impl HomeView {
             rows: Vec::new(),
             page_scroll: ScrollHandle::new(),
             paging: None,
-            loaded_at: None,
+            freshness: Freshness::default(),
+            images: cx.new(|cx| LruImages::new(IMAGES_KEPT, cx)),
             hero: Carousel::default(),
             hero_focus: cx.focus_handle(),
             shown: false,
@@ -270,7 +274,7 @@ impl HomeView {
 
     /// Marks the data out of date, so the next tab visit reloads it.
     pub fn mark_stale(&mut self) {
-        self.loaded_at = None;
+        self.freshness.mark_stale();
         // loads already in flight may predate the change
         self.continue_watching.cancel();
         self.next_up.cancel();
@@ -292,11 +296,30 @@ impl HomeView {
 
     /// Reloads unless the data is under a minute old.
     pub fn refresh_if_stale(&mut self, cx: &mut Context<Self>) {
-        const FRESH_FOR: Duration = Duration::from_secs(60);
-        if self.loaded_at.is_some_and(|at| at.elapsed() < FRESH_FOR) {
-            return;
+        let loading = self.states().any(|(loading, _)| loading);
+        if !loading && self.freshness.needs_reload(cx) {
+            self.refresh(cx);
         }
-        self.refresh(cx);
+    }
+
+    /// Patch existing cards; row membership is refreshed separately.
+    pub fn apply_user_data(&mut self, changes: &[UserDataChange], cx: &mut Context<Self>) {
+        let mut changed = false;
+        for items in [
+            &mut self.continue_watching.data,
+            &mut self.next_up.data,
+            &mut self.movies.data,
+            &mut self.series.data,
+            &mut self.featured,
+        ]
+        .into_iter()
+        .chain(self.library_rows.iter_mut().map(|(_, row)| &mut row.data))
+        {
+            changed |= apply_user_data(items, changes);
+        }
+        if changed {
+            cx.notify();
+        }
     }
 
     /// Reloads every section on its own; each keeps its current data until then.
@@ -462,7 +485,7 @@ impl HomeView {
             .states()
             .all(|(loading, error)| !loading && error.is_none())
         {
-            self.loaded_at = Some(Instant::now());
+            self.freshness.mark_loaded();
         }
     }
 
@@ -990,8 +1013,8 @@ impl Render for HomeView {
             }
         }
         self.rows = states;
-        // rows' images freed when page stops rendering
-        image_cache(lru_images("home-images", IMAGES_KEPT))
+        // the view owns the cache, so returning to Home shows images at once
+        image_cache(lru_images(&self.images))
             .size_full()
             .child(
                 rows_page("home")

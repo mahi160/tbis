@@ -2,8 +2,6 @@ id: io.github.mahi160.tbis
 runtime: org.freedesktop.Platform
 runtime-version: '26.08'
 sdk: org.freedesktop.Sdk
-sdk-extensions:
-  - org.freedesktop.Sdk.Extension.rust-stable
 command: tbis
 build-options:
   # Meson otherwise installs to /app/lib64, outside Flatpak's pkg-config search path.
@@ -64,11 +62,15 @@ modules:
         commit: b0841e8c4d156b8403dc1876c4cbd9011eb583f3
   - name: tbis
     buildsystem: simple
-    build-options:
-      prepend-path: /usr/lib/sdk/rust-stable/bin
     build-commands:
-      - rustc -Vv
-      - cargo build --release --locked --offline
+      - |
+        set -eu
+        # Keep the prebuilt compiler outside /app: SDK debug tools rewrite that tree.
+        ./rust-installer/install.sh --prefix="$FLATPAK_BUILDER_BUILDDIR/rust-toolchain" --components=rustc,cargo,rust-std-x86_64-unknown-linux-gnu --disable-ldconfig
+        export PATH="$FLATPAK_BUILDER_BUILDDIR/rust-toolchain/bin:$PATH"
+        test "$(rustc --version | cut -d' ' -f2)" = 1.100.1
+        rustc -Vv
+        cargo build --release --locked --offline
       - install -Dm755 target/release/tbis /app/bin/tbis
       - install -Dm644 LICENSE /app/share/licenses/tbis/LICENSE
       - install -Dm644 packaging/flatpak/io.github.mahi160.tbis.desktop /app/share/applications/io.github.mahi160.tbis.desktop
@@ -77,3 +79,9 @@ modules:
     sources:
       - type: dir
         path: source
+      - type: archive
+        url: https://static.rust-lang.org/dist/rust-1.100.1-x86_64-unknown-linux-gnu.tar.xz
+        sha256: cf0d1dc00dbccc0bc63ec0bdb3da8bafe3e969cb3fbfa36dc5e6205467a50fea
+        dest: rust-installer
+        only-arches:
+          - x86_64

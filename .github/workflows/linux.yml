@@ -29,8 +29,8 @@ jobs:
         run: sudo sh scripts/setup-linux-deps.sh
       - name: Install Rust
         run: |
-          rustup toolchain install 1.99.1 --profile minimal --component clippy
-          rustup default 1.99.1
+          rustup toolchain install 1.100.1 --profile minimal --component clippy
+          rustup default 1.100.1
           rustc -Vv
       - name: Build
         run: cargo build --release --locked

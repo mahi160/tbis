@@ -1,19 +1,20 @@
-//! Video Player. Split by concern: this file is lifecycle (open/load/close) and
-//! the `PlayerView` type itself; [`playback`] is the current item's state;
-//! [`report`] is the queue of server reports; [`controls`] is the actions, overlays
-//! and `Render` impl, with the top and bottom bars and their menus in
-//! `controls::chrome`;
+//! Video Player. Split by concern: this file is lifecycle (open/load/close/quit) and
+//! the `PlayerView` type itself; [`playback`] is the current item's state and its
+//! server reports; [`controls`] is the actions, overlays and `Render` impl, with the
+//! top and bottom bars and their menus in `controls::chrome`;
 //! [`clock`] is the small pure time-formatting helpers; [`pip`] is Picture-in-Picture;
-//! [`scrub`] holds the scrub-preview sprite sheets.
+//! [`sync`] is the subtitle sync strip; [`tracks`] is track selection and memory.
 
 mod clock;
 mod controls;
 mod pip;
 mod playback;
-mod report;
 mod scrub;
 mod subtitles;
+mod sync;
+mod tracks;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt as _;
@@ -21,17 +22,20 @@ use futures::channel::mpsc;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::*;
 
+pub use crate::components::subtitle_sync::{
+    SubDelayEarlier, SubDelayLater, SubSyncAlign, SubSyncNext, SubSyncPrevious, ToggleSubSync,
+};
 use crate::components::video::InfoGroup;
 use crate::config::{Config, LanguagePref, TrackPrefs};
 use crate::jellyfin::{Api, Item, PlaybackItem, Report};
-use crate::mpv::{Mpv, VideoSize};
+use crate::mpv::{BenchAction, Mpv, VideoSize};
 use crate::now_playing::{NowPlaying, RemoteCommand};
 use crate::platform::cursor::hide as hide_cursor;
 use crate::platform::power::Awake;
 use crate::platform::video::SUPPORTS_PIP;
 use crate::shaders::ShaderProfile;
+pub use playback::Reporter;
 use playback::{LOAD_FAILED, Playback, PlayerError, START_FAILED, STOPPED};
-pub use report::Reporter;
 
 actions!(
     player,
@@ -59,8 +63,8 @@ actions!(
         SpeedReset,
         ChapterPrev,
         ChapterNext,
-        SubDelayLater,
-        SubDelayEarlier,
+        SubDelayLaterLong,
+        SubDelayEarlierLong,
         AudioDelayLater,
         AudioDelayEarlier,
         SkipSegment,
@@ -77,7 +81,8 @@ actions!(
 const CONTEXT: &str = "Player";
 const VOLUME_STEP: f64 = 5.;
 const AUDIO_DELAY_STEP: f64 = 0.1;
-const SUB_DELAY_STEP: f64 = 5.;
+const SUB_DELAY_STEP: f64 = 0.1;
+const SUB_DELAY_STEP_LONG: f64 = 1.;
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -107,6 +112,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-right", ChapterNext, Some(CONTEXT)),
         KeyBinding::new("]", SubDelayLater, Some(CONTEXT)),
         KeyBinding::new("[", SubDelayEarlier, Some(CONTEXT)),
+        KeyBinding::new("alt-]", SubDelayLaterLong, Some(CONTEXT)),
+        KeyBinding::new("alt-[", SubDelayEarlierLong, Some(CONTEXT)),
+        KeyBinding::new("t", ToggleSubSync, Some(CONTEXT)),
         KeyBinding::new("shift-]", AudioDelayLater, Some(CONTEXT)),
         KeyBinding::new("shift-[", AudioDelayEarlier, Some(CONTEXT)),
         KeyBinding::new("s", SkipSegment, Some(CONTEXT)),
@@ -115,6 +123,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("i", TogglePlaybackInfo, Some(CONTEXT)),
         KeyBinding::new("shift-s", Screenshot, Some(CONTEXT)),
         KeyBinding::new("u", CycleShaders, Some(CONTEXT)),
+        // bound last: at the same depth, later bindings win over the Player's own
+        KeyBinding::new("enter", SubSyncAlign, Some("Player && SubSync")),
+        KeyBinding::new("escape", ToggleSubSync, Some("Player && SubSync")),
+        KeyBinding::new("shift-,", SubSyncPrevious, Some("Player && SubSync")),
+        KeyBinding::new("shift-.", SubSyncNext, Some("Player && SubSync")),
         // ahead of the app's Tab: hidden controls have to come up to be tabbed into
         KeyBinding::new("tab", RevealControls, Some(CONTEXT)),
         KeyBinding::new("shift-tab", RevealControls, Some(CONTEXT)),
@@ -138,8 +151,6 @@ const CLOCK_EVERY: Duration = Duration::from_secs(30);
 
 pub struct PlayerView {
     api: Api,
-    /// The session's report queue, shared with whoever opens the next Player.
-    reports: Reporter,
     mpv: Option<Mpv>,
     playback: Playback,
     /// Picture-in-Picture window currently showing this Player's video.
@@ -198,6 +209,7 @@ impl PlayerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let pressed = std::time::Instant::now();
         let (volume, muted) = (config.volume, config.muted);
         let seek = cx.new(|_| SliderState::new().min(0.).max(1.).step(0.0001));
         let volume_slider = cx.new(|_| {
@@ -220,7 +232,7 @@ impl PlayerView {
             }),
         ];
 
-        let mut playback = Playback::new(item, &api, cx);
+        let mut playback = Playback::new(item, &api, reports.sender(), cx);
 
         let (events_tx, mut events_rx) = mpsc::unbounded();
         let defaults: Vec<(&str, String)> = config
@@ -238,6 +250,7 @@ impl PlayerView {
             .collect();
         let (mpv, mpv_error) = match Mpv::new(window, &api.auth_header(), &defaults, events_tx) {
             Ok(mpv) => {
+                mpv.bench_action(BenchAction::Play, pressed);
                 logged("set_volume", mpv.set_volume(volume));
                 logged("set_mute", mpv.set_mute(muted));
                 (Some(mpv), None)
@@ -308,7 +321,6 @@ impl PlayerView {
         focus.focus(window, cx);
         let mut this = Self {
             api,
-            reports,
             mpv,
             playback,
             pip: None,
@@ -367,15 +379,15 @@ impl PlayerView {
         self.playback._load = cx.spawn(async move |this, cx| {
             let burn = |item: &PlaybackItem| subtitles::burn_in(item, &prefs, &preferred);
             let result = api.playback_item(&item_id, max_mbps, burn).await;
-            let loaded = result.is_ok();
-            let series_id = result.as_ref().ok().and_then(|i| i.series_id.clone());
-            if this
-                .update(cx, |this, cx| this.start(result, start_at, cx))
-                .is_err()
-                || !loaded
-            {
+            let Ok(item) = &result else {
+                this.update(cx, |this, cx| this.start(result, start_at, cx))
+                    .ok();
                 return;
-            }
+            };
+            let series_id = item.series_id.clone();
+            let Ok(()) = this.update(cx, |this, cx| this.start(result, start_at, cx)) else {
+                return;
+            };
             // Skip and Autoplay metadata must not wait for artwork.
             let episodes = async {
                 match &series_id {
@@ -407,7 +419,7 @@ impl PlayerView {
             let Some(url) = artwork_url else {
                 return;
             };
-            match api.image_bytes(&url).await {
+            match api.bytes(&url).await {
                 Ok(bytes) => {
                     this.update(cx, |this, _| {
                         if let Some(now_playing) = &this.now_playing {
@@ -428,22 +440,46 @@ impl PlayerView {
         start_at: Option<f64>,
         cx: &mut Context<Self>,
     ) {
-        let (Some(mpv), Ok(item)) = (&self.mpv, result.as_ref()) else {
-            if let Err(err) = result {
-                self.fail(LOAD_FAILED, format!("Cannot load item: {err}"));
+        match result {
+            Ok(item) => {
+                let start = start_at.unwrap_or_else(|| item.resume_seconds());
+                self.playback.time = start;
+                self.playback.item = Some(Arc::new(item));
+                self.open(start);
             }
-            cx.notify();
-            return;
-        };
-        let start = start_at.unwrap_or_else(|| item.resume_seconds());
-        // the position until mpv reports one: ending before then must not report 0
-        self.playback.time = start;
-        match mpv.load(&item.stream.url, start) {
-            Ok(load) => self.playback.load = Some(load),
-            Err(err) => self.fail(STOPPED, err),
+            Err(err) => self.fail(LOAD_FAILED, format!("Cannot load item: {err}")),
         }
-        self.playback.item = result.ok().map(std::sync::Arc::new);
         cx.notify();
+    }
+
+    /// Points mpv at the current item's stream from `at`; the new load, or `None` after
+    /// failing (the stream then torn down).
+    fn open(&mut self, at: f64) -> Option<i64> {
+        let (Some(mpv), Some(item)) = (&self.mpv, &self.playback.item) else {
+            return None;
+        };
+        mpv.bench_route(item.stream.route.label());
+        match mpv.load(&item.stream.url, at) {
+            Ok(load) => {
+                self.playback.load = Some(load);
+                Some(load)
+            }
+            Err(err) => {
+                logged("stop", mpv.stop());
+                self.queue_teardown(playback::Teardown::unopened(item.clone()));
+                self.fail(STOPPED, err);
+                None
+            }
+        }
+    }
+
+    /// Ends the current load for quit, with a shorter wait for mpv than a close. The
+    /// app then waits for the report queue.
+    pub fn end_for_quit(&mut self) {
+        self.playback._load = Task::ready(());
+        if let Some(teardown) = self.release_stream() {
+            self.queue_teardown_for_quit(teardown);
+        }
     }
 
     /// Volume/mute to persist on quit, mirroring what `Closed` carries on a normal close.
@@ -479,6 +515,7 @@ impl PlayerView {
     /// Ends the load and closes PiP, whose window would outlive the Player. The caller
     /// then drops the Player.
     pub fn tear_down(&mut self, cx: &mut App) {
+        self.playback._load = Task::ready(());
         self.end_current();
         self.drop_pip(cx);
     }

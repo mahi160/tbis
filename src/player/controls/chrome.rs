@@ -78,10 +78,12 @@ impl PlayerView {
             .into_any_element()
     }
 
-    /// Bottom bar: timeline with scrub preview at `time`, transport, menus.
+    /// Bottom bar: the sync `strip` when open, timeline with scrub preview at `time`,
+    /// transport, menus.
     pub(super) fn bottom_chrome(
         &self,
         time: f64,
+        strip: Option<AnyElement>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -250,9 +252,17 @@ impl PlayerView {
             .on_click(cx.listener(|this, _, window, cx| this.fullscreen_toggle(window, cx))),
         );
 
+        let strip = strip.map(|strip| div().mb(gap::group()).child(strip));
         // in PiP its window has the timeline; two would fight over the slider's bounds
         let timeline = self.pip.is_none().then_some(timeline);
-        bottom_bar(v_flex().w_full().children(timeline).child(controls)).into_any_element()
+        bottom_bar(
+            v_flex()
+                .w_full()
+                .children(strip)
+                .children(timeline)
+                .child(controls),
+        )
+        .into_any_element()
     }
 
     /// Scrub-preview thumbnail for `seconds`, cropped from the server's sprite sheet.
@@ -300,6 +310,15 @@ impl PlayerView {
             TrackKind::Subtitle => ("player-subtitles", "icons/cc.svg", "Subtitles"),
         };
         let this = cx.entity().downgrade();
+        let load = self.playback.load?;
+        // track ids belong to the load the menu was built for
+        let on_load = move |cx: &mut App, f: &dyn Fn(&mut PlayerView, &mut Context<PlayerView>)| {
+            let _ = this.update(cx, |this, cx| {
+                if this.playback.load == Some(load) {
+                    f(this, cx);
+                }
+            });
+        };
         // subtitles lead with "Off" (id None)
         let choices = track_choices(&tracks, kind == TrackKind::Subtitle, |t| t.selected);
         let options = choices.iter().map(|(_, l, c)| (l.clone(), *c)).collect();
@@ -311,8 +330,7 @@ impl PlayerView {
                 true,
                 move |ix, cx| {
                     let track_id = choices[ix].0;
-                    this.update(cx, |this, cx| this.select_track(kind, track_id, cx))
-                        .ok();
+                    on_load(cx, &|this, cx| this.select_track(kind, track_id, cx));
                 },
                 self.on_menu_open(cx),
             ));
@@ -331,16 +349,14 @@ impl PlayerView {
             round_icon_button(id, icon, tooltip),
             options,
             ("Secondary subtitles".into(), secondary_options),
+            vec!["Sync subtitles…".into()],
             true,
             move |list, ix, cx| {
-                this.update(cx, |this, cx| {
-                    if list == 0 {
-                        this.select_track(kind, choices[ix].0, cx)
-                    } else {
-                        this.select_secondary_subtitle(secondary_choices[ix].0)
-                    }
-                })
-                .ok();
+                on_load(cx, &|this, cx| match list {
+                    0 => this.select_track(kind, choices[ix].0, cx),
+                    1 => this.select_secondary_subtitle(secondary_choices[ix].0),
+                    _ => this.toggle_sync(cx),
+                });
             },
             self.on_menu_open(cx),
         ))
@@ -459,9 +475,12 @@ mod tests {
             id,
             kind: TrackKind::Subtitle,
             label: format!("Sub {id}"),
+            title: None,
             selected,
             secondary,
             lang: None,
+            external: None,
+            ff_index: None,
         }
     }
 

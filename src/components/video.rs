@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::base::ElementExt as _;
+use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -103,19 +104,23 @@ pub fn video_meta(content: impl IntoElement, mono: SharedString, color: Hsla) ->
 
 /// Content centered on the video in a dark scrim box.
 pub fn overlay_banner(content: impl IntoElement) -> AnyElement {
+    banner_layer(div().child(content))
+}
+
+/// `overlay_banner` for a status message that screen readers announce when it
+/// changes (seek, volume, speed). Keep `id` stable across frames.
+pub fn overlay_announcement(id: &'static str, message: SharedString) -> AnyElement {
+    banner_layer(LiveRegion::new(id, message))
+}
+
+fn banner_layer(scrim: impl IntoElement + Styled) -> AnyElement {
     div()
         .absolute()
         .inset_0()
         .flex()
         .items_center()
         .justify_center()
-        .child(
-            div()
-                .p(gap::group())
-                .rounded(radius::base())
-                .bg(black(0.6))
-                .child(content),
-        )
+        .child(scrim.p(gap::group()).rounded(radius::base()).bg(black(0.6)))
         .into_any_element()
 }
 
@@ -254,7 +259,10 @@ pub fn pip_notice(back: impl IntoElement) -> AnyElement {
         v_flex()
             .items_center()
             .gap(gap::item())
-            .child("Playing in Picture-in-Picture")
+            .child(LiveRegion::new(
+                "pip-notice",
+                "Playing in Picture-in-Picture",
+            ))
             .child(back),
     )
 }

@@ -13,13 +13,10 @@ impl Api {
         info: &TrickplayInfo,
         tile: i32,
     ) -> String {
-        // trickplay (unlike Images) requires auth: fetch with `image_bytes`, not `img()`
+        // trickplay (unlike Images) requires auth: fetch with `bytes`, not `img()`
         format!(
             "{}/Videos/{}/Trickplay/{}/{tile}.jpg?mediaSourceId={}",
-            self.server,
-            item.id,
-            info.width,
-            item.media_source_id()
+            self.server, item.id, info.width, item.id
         )
     }
 
@@ -60,9 +57,9 @@ impl Api {
         ))
     }
 
-    /// Raw bytes of an image URL from this API (e.g. Now Playing artwork), fetched
-    /// with the session header.
-    pub async fn image_bytes(&self, url: &str) -> Result<Vec<u8>> {
+    /// Raw bytes of a URL from this API (e.g. artwork, a scrub tile, a subtitle file),
+    /// fetched with the session header.
+    pub async fn bytes(&self, url: &str) -> Result<Vec<u8>> {
         let request = Request::builder()
             .uri(url)
             .header("Authorization", self.auth_header())
@@ -200,10 +197,7 @@ mod tests {
             url,
             format!("{server}/Videos/i/Trickplay/320/3.jpg?mediaSourceId=i")
         );
-        assert_eq!(
-            futures::executor::block_on(api.image_bytes(&url)).unwrap(),
-            b"ok"
-        );
+        assert_eq!(futures::executor::block_on(api.bytes(&url)).unwrap(), b"ok");
         let head = request.join().unwrap().to_ascii_lowercase();
         let (line, headers) = head.split_once("\r\n").unwrap();
         assert!(!line.contains("fake-token") && !line.contains("api_key"));
