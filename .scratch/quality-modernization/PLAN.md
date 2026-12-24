@@ -14,7 +14,7 @@ Audit baseline: `cfbaab6`. This is a local backlog with gate decisions recorded 
 | 4. Navigation and Search | 35–44 | [45](issues/45-verify-navigation-and-search-restoration.md) | **PASS** (2026-12-23), macOS with a fake server, then spot-checked against a real server; Windows and Linux/Flatpak app runs not covered. Three owner choices open (38, 42, 44). Phase 5 is open at ticket 46. [Evidence](evidence/45-phase4-gate.md) |
 | 5. Home, Library and Series recovery | 46–58 | [59](issues/59-verify-progressive-browsing-and-recovery.md) | **PASS** (2026-12-23), macOS against a real server behind a fault-injecting proxy; Next Up, native reduced motion, other themes, Windows and Linux/Flatpak not covered. Phase 6 is open at ticket 60. [Evidence](evidence/59-phase5-gate.md) |
 | 6. Keyboard, pointer and player interaction | 60–72 | [73](issues/73-verify-keyboard-and-pointer-journeys.md) | **HOLD** (2026-12-23): static checks pass; no live run. Owner accepted the hold as an exception; Phase 7 is open at ticket 74. [Evidence](evidence/73-phase6-gate.md) |
-| 7. Performance and resource usage | 74–82 | [83](issues/83-verify-performance-with-comparable-workloads.md) | Pending |
+| 7. Performance and resource usage | 74–82 | [83](issues/83-verify-performance-with-comparable-workloads.md) | Pending: 74–82 implemented, awaiting this gate. |
 | 8. Settings, component boundaries and updater recovery | 84–93 | [94](issues/94-verify-settings-consistency-and-update-recovery.md) | Pending |
 | 9. Product verification and deferred decisions | 95–98 | [99](issues/99-decide-release-readiness-across-supported-platforms.md) | Pending |
 

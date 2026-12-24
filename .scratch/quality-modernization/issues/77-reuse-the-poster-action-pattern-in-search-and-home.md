@@ -5,7 +5,7 @@
 **Phase:** 7 — Performance and resource usage  
 **Model:** S — Luna / Haiku  
 **Type:** Implementation  
-**Status:** ready-for-agent
+**Status:** implemented, awaiting gate
 
 **Blocked by:** [76: Share poster action data in the Library](76-share-poster-action-data-in-the-library.md)
 
@@ -21,3 +21,7 @@ Apply the Library approach only where ownership and action semantics match. Pres
 ## Handoff
 
 Read the [working agreement](../PLAN.md#working-agreement) and only the relevant callers. Make this slice only. Hand off the changed behavior and any uncertainty to [83: Verify performance with comparable workloads](83-verify-performance-with-comparable-workloads.md). Do not run a build, test suite, lint or screenshot pass for this ticket.
+
+## Implementation
+
+Search results are shared the same way. Home cards and Hero slides capture ids and look the item up on activation, which also replaces the captured row index from Phase 6.
