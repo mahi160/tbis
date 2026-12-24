@@ -12,6 +12,10 @@ use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::components::OnClick;
+use crate::components::button::{button, ghost_button, primary_button};
+use crate::components::status::{Tone, error_panel};
+use crate::components::typography::{caption, strong};
 use crate::design::overlay::{self, black, white};
 use crate::design::{gap, radius, shadow, size, sp, text};
 
@@ -195,6 +199,64 @@ pub fn overlay_card(fill: Hsla) -> Div {
         .bg(fill)
         .border_1()
         .border_color(white(0.08))
+}
+
+/// Bottom-right card offering the next Episode. The Player owns the countdown and what
+/// the two buttons do.
+pub fn up_next_card(
+    title: String,
+    seconds_left: u64,
+    on_play: OnClick,
+    on_cancel: OnClick,
+    cx: &App,
+) -> Div {
+    overlay_corner(
+        overlay_card(overlay::CARD)
+            .w(size::up_next_w())
+            .gap(gap::item())
+            .child(strong(format!("Next: {title}")))
+            .child(
+                caption(format!("Playing in {seconds_left}s"), cx).text_color(overlay::TEXT_MUTED),
+            )
+            .child(
+                h_flex()
+                    .gap(gap::item())
+                    .child(primary_button("up-next-play", "Play now").on_click(on_play))
+                    .child(
+                        ghost_button("up-next-cancel", "Cancel", cx)
+                            .text_color(overlay::WHITE)
+                            .on_click(on_cancel),
+                    ),
+            ),
+    )
+}
+
+/// Why playback failed, over the video: "Retry" when `on_retry` is given, and "Go back".
+pub fn playback_error(
+    title: impl Into<SharedString>,
+    detail: SharedString,
+    on_retry: Option<OnClick>,
+    on_back: OnClick,
+    cx: &App,
+) -> AnyElement {
+    let retry = on_retry.map(|retry| button("error-retry", "Retry").on_click(retry));
+    let back = button("error-back", "Go back").on_click(on_back);
+    let actions = retry
+        .into_iter()
+        .chain([back])
+        .map(IntoElement::into_any_element);
+    overlay_banner(error_panel(title, detail, actions, Tone::Video, cx).p(gap::group()))
+}
+
+/// Stands in for the video while it plays in Picture-in-Picture; `back` returns it.
+pub fn pip_notice(back: impl IntoElement) -> AnyElement {
+    overlay_banner(
+        v_flex()
+            .items_center()
+            .gap(gap::item())
+            .child("Playing in Picture-in-Picture")
+            .child(back),
+    )
 }
 
 /// One titled group of label/value rows in the `info_panel`.

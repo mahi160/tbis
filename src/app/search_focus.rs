@@ -32,6 +32,20 @@ impl SearchLayer {
         from.is_some()
     }
 
+    /// The page at `index` left history from under or over Search.
+    pub(super) fn removed(&mut self, index: usize) {
+        if index < self.depth {
+            self.depth -= 1;
+        }
+        if let Some(from) = &mut self.raised_from
+            && index < *from
+        {
+            *from -= 1;
+        }
+        // nothing left between the two places
+        self.raised_from = self.raised_from.filter(|from| *from < self.depth);
+    }
+
     /// The query changed, so there are no earlier results to go back to.
     pub(super) fn forget(&mut self) {
         self.raised_from = None;
@@ -207,5 +221,21 @@ mod tests {
         empty.raise(1, false);
         assert!(!empty.lower());
         assert_eq!(empty.depth, 1);
+    }
+
+    #[test]
+    fn a_page_removed_from_history_keeps_search_between_the_same_pages() {
+        let mut layer = SearchLayer::default();
+        // raised over two pages opened from results at the bottom
+        layer.raise(2, true);
+        layer.removed(0);
+        assert_eq!(layer.depth, 1);
+        assert!(layer.lower());
+        assert_eq!(layer.depth, 0);
+        // the only page it was raised over is gone
+        layer.raise(1, true);
+        layer.removed(0);
+        assert_eq!(layer.depth, 0);
+        assert!(!layer.lower());
     }
 }
