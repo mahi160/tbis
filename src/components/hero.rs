@@ -4,17 +4,18 @@
 
 use std::time::Duration;
 
+use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{IconName, h_flex, v_flex};
+use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
 use gpui_kit::*;
 
 use super::art;
-use super::button::{VegaSize as _, glass_button, primary_button};
+use super::button::{VegaSize as _, glass_button, icon_button, primary_button};
 use super::tag::{overlay_pill, star_rating};
 use super::{OnClick, OnHover};
 use crate::design::overlay::{self, black};
 use crate::design::size::{HERO_ASPECT, HERO_PEEK_SCALE, HERO_SLIDE_W};
-use crate::design::{color, gap, opacity, page, radius, size, text};
+use crate::design::{color, gap, opacity, page, radius, size, sp, text};
 
 const SLIDE: Duration = Duration::from_millis(600);
 /// How dark a peeking slide's art is; it brightens on the way to the center.
@@ -178,6 +179,32 @@ impl Strip {
     }
 }
 
+/// Holds the carousel's place while its slides load, so the rows below don't jump.
+#[derive(IntoElement)]
+pub struct HeroPlaceholder;
+
+impl RenderOnce for HeroPlaceholder {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        let strip = Strip::new(window);
+        v_flex()
+            .w_full()
+            .items_center()
+            .gap(gap::item())
+            .child(
+                Skeleton::new()
+                    .w(px(strip.card_w))
+                    .h(px(strip.card_h))
+                    .rounded(radius::base()),
+            )
+            .child(controls_row())
+    }
+}
+
+/// The line of dots and the pause button under the strip.
+fn controls_row() -> Div {
+    h_flex().h(sp(6.)).items_center().gap(gap::item())
+}
+
 /// The hero carousel. One dot per slide; the active one is a pill that fills over
 /// `dwell`, restarting per `cycle`, and stays full while paused.
 #[derive(IntoElement)]
@@ -198,6 +225,11 @@ pub struct HeroCarousel {
     pub dots: Vec<(SharedString, OnClick)>,
     /// Pointer entered or left the current slide; auto-advance pauses meanwhile.
     pub on_hover: OnHover,
+    /// Whether the user stopped auto-advance, and the button that stops or resumes it.
+    pub paused: bool,
+    pub on_pause: OnClick,
+    /// Tracks the slides, so focus on their buttons can pause auto-advance.
+    pub focus: FocusHandle,
 }
 
 impl RenderOnce for HeroCarousel {
@@ -293,8 +325,20 @@ impl RenderOnce for HeroCarousel {
             }
         };
         let active = self.active;
+        let several = self.dots.len() > 1;
+        // nothing to stop when nothing moves by itself
+        let pause = (several && !cx.reduce_motion()).then(|| {
+            let (icon, tooltip) = if self.paused {
+                ("icons/play.svg", "Resume rotation")
+            } else {
+                ("icons/pause.svg", "Pause rotation")
+            };
+            icon_button("hero-pause", Icon::empty().path(icon), tooltip, cx)
+                .icon_xs()
+                .on_click(self.on_pause)
+        });
         let dots =
-            (self.dots.len() > 1).then(|| {
+            several.then(|| {
                 h_flex().children(self.dots.into_iter().enumerate().map(
                     |(ix, (title, on_click))| {
                         let dot = div()
@@ -332,9 +376,12 @@ impl RenderOnce for HeroCarousel {
                     .w_full()
                     .h(px(strip.card_h))
                     .overflow_hidden()
+                    .track_focus(&self.focus)
+                    // a click must not leave focus here, or rotation would stay paused
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                     .children(sides)
                     .child(current),
             )
-            .children(dots)
+            .children(several.then(|| controls_row().children(dots).children(pause)))
     }
 }

@@ -5,7 +5,7 @@
 **Phase:** 5 — Home, Library and Series recovery  
 **Model:** M — Sonnet or equivalent  
 **Type:** Implementation  
-**Status:** ready-for-agent
+**Status:** done
 
 **Blocked by:** [45: Verify navigation and search restoration](45-verify-navigation-and-search-restoration.md)
 
@@ -21,3 +21,7 @@ Separate its load and failure state from the remaining batch in both layouts. Sc
 ## Handoff
 
 Read the [working agreement](../PLAN.md#working-agreement) and only the relevant callers. Make this slice only. Hand off the changed behavior and any uncertainty to [59: Verify progressive browsing and recovery](59-verify-progressive-browsing-and-recovery.md). Do not run a build, test suite, lint or screenshot pass for this ticket.
+
+### Implementation
+
+`src/home.rs`: Continue Watching is its own `Section` (data, loading, error, request). A new request or `mark_stale` drops the old task, so an old answer cannot land. A failed row keeps its data and shows its own Retry. Behavior is for gate 59 to verify.

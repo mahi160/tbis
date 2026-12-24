@@ -28,7 +28,11 @@ pub struct SortChanged(pub Sort);
 pub struct LibraryView {
     kind: Kind,
     api: Api,
+    /// The order `items` are in, and the saved preference.
     sort: Sort,
+    /// A picked order not loaded yet; saved only once it is. Stays after a failure, so
+    /// Retry asks for it again.
+    requested: Option<Sort>,
     grouping: LibraryGrouping,
     /// This kind's Libraries, in server order; loaded only with `Separate` grouping.
     libraries: Vec<Library>,
@@ -58,6 +62,7 @@ impl LibraryView {
             kind,
             api,
             sort,
+            requested: None,
             grouping,
             libraries: Vec::new(),
             picked: None,
@@ -124,9 +129,11 @@ impl LibraryView {
 
     /// Keeps showing the current list until fresh data arrives.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        let (api, kind, sort) = (self.api.clone(), self.kind, self.sort);
+        let (api, kind) = (self.api.clone(), self.kind);
+        let sort = self.requested.unwrap_or(self.sort);
         let separate = self.grouping == LibraryGrouping::Separate;
         let picked = self.picked.clone();
+        let known = self.libraries.clone();
         self.loading = true;
         cx.notify();
         // replacing task cancels older in-flight load
@@ -134,29 +141,25 @@ impl LibraryView {
             // whole-Library JSON is large; decode it off the UI thread
             let result = cx
                 .background_spawn(async move {
-                    // the grid can still show All without the tabs
-                    let libraries = if separate {
-                        let mut libraries = api.libraries().await.unwrap_or_else(|err| {
-                            crate::log::write(&format!("libraries lookup failed: {err}"));
-                            Vec::new()
-                        });
-                        libraries.retain(|library| library.kind == kind);
-                        libraries
+                    let lookup = if separate {
+                        api.libraries().await.map(|mut libraries| {
+                            libraries.retain(|library| library.kind == kind);
+                            libraries
+                        })
                     } else {
-                        Vec::new()
+                        Ok(Vec::new())
                     };
-                    // a picked Library that's gone (or the only one left) falls back to All
-                    let picked = picked.filter(|p| libraries.len() > 1 && libraries.contains(p));
+                    let (libraries, picked, lookup_error) = after_lookup(lookup, known, picked);
                     let items = api.library(kind, sort, picked.as_ref()).await?;
                     let names = items.iter().map(|item| item.name.to_lowercase()).collect();
-                    anyhow::Ok((libraries, picked, items, names))
+                    anyhow::Ok((libraries, picked, items, names, lookup_error))
                 })
                 .await;
             this.update(cx, |this, cx| {
                 this.loading = false;
                 match result {
-                    Ok((libraries, picked, items, names)) => {
-                        if picked != this.picked {
+                    Ok((libraries, picked, items, names, lookup_error)) => {
+                        if picked != this.picked || sort != this.sort {
                             this.scroll.scroll_to_item(0, ScrollStrategy::Top);
                         }
                         this.libraries = libraries;
@@ -164,8 +167,15 @@ impl LibraryView {
                         this.shown = picked;
                         this.items = items;
                         this.names = names;
-                        this.error = None;
-                        this.loaded_at = Some(Instant::now());
+                        this.requested = None;
+                        if sort != this.sort {
+                            this.sort = sort;
+                            cx.emit(SortChanged(sort));
+                        }
+                        // a failed lookup leaves the view stale, so the next visit asks again
+                        this.loaded_at = lookup_error.is_none().then(Instant::now);
+                        this.error = lookup_error
+                            .map(|err| format!("Could not load Libraries: {err}").into());
                     }
                     Err(err) => {
                         this.picked = this.shown.clone();
@@ -179,12 +189,12 @@ impl LibraryView {
     }
 
     fn set_sort(&mut self, sort: Sort, cx: &mut Context<Self>) {
-        if sort == self.sort {
+        let requested = (sort != self.sort).then_some(sort);
+        // nothing pending to drop, or already on its way
+        if requested == self.requested && (requested.is_none() || self.loading) {
             return;
         }
-        self.sort = sort;
-        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
-        cx.emit(SortChanged(sort));
+        self.requested = requested;
         self.refresh(cx);
     }
 
@@ -249,9 +259,14 @@ impl LibraryView {
 
     fn render_sort_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity().downgrade();
-        let current = self.sort;
+        let pending = self.requested.filter(|_| self.loading);
+        let current = pending.unwrap_or(self.sort);
+        let label = match pending {
+            Some(sort) => format!("Sorting by {}…", sort.label()),
+            None => format!("Sort: {}", self.sort.label()),
+        };
         choice_menu(
-            menu_button("library-sort", cx).label(format!("Sort: {}", current.label())),
+            menu_button("library-sort", cx).label(label),
             Sort::ALL
                 .iter()
                 .map(|sort| (sort.label().into(), *sort == current))
@@ -263,6 +278,23 @@ impl LibraryView {
             },
             |_, _, _| {},
         )
+    }
+}
+
+/// The tabs, the picked Library, and why the lookup failed, if it did. A failed lookup
+/// keeps what was confirmed last; only a successful one can drop the pick.
+fn after_lookup(
+    lookup: anyhow::Result<Vec<Library>>,
+    known: Vec<Library>,
+    picked: Option<Library>,
+) -> (Vec<Library>, Option<Library>, Option<anyhow::Error>) {
+    match lookup {
+        Ok(libraries) => {
+            // a picked Library that's gone (or the only one left) falls back to All
+            let picked = picked.filter(|p| libraries.len() > 1 && libraries.contains(p));
+            (libraries, picked, None)
+        }
+        Err(err) => (known, picked, Some(err)),
     }
 }
 
@@ -332,5 +364,48 @@ impl Render for LibraryView {
             .children(self.render_library_tabs(cx))
             .children(banner)
             .child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::after_lookup;
+    use crate::jellyfin::{Kind, Library};
+
+    fn library(id: &str) -> Library {
+        Library {
+            id: id.into(),
+            name: id.into(),
+            kind: Kind::Movie,
+        }
+    }
+
+    #[test]
+    fn only_a_successful_lookup_can_drop_the_picked_library() {
+        let both = vec![library("a"), library("b")];
+        let picked = Some(library("b"));
+
+        let (tabs, kept, error) = after_lookup(
+            Err(anyhow::anyhow!("offline")),
+            both.clone(),
+            picked.clone(),
+        );
+        assert!(tabs == both && kept == picked && error.is_some());
+
+        let (_, kept, error) = after_lookup(Ok(both.clone()), Vec::new(), picked.clone());
+        assert!(kept == picked && error.is_none());
+
+        // gone, or the only one left: back to All
+        let others = vec![library("a"), library("c")];
+        assert!(
+            after_lookup(Ok(others), both.clone(), picked.clone())
+                .1
+                .is_none()
+        );
+        assert!(
+            after_lookup(Ok(vec![library("b")]), both, picked)
+                .1
+                .is_none()
+        );
     }
 }

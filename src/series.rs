@@ -2,6 +2,7 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::{IconName, h_flex, v_flex};
 use gpui_kit::*;
 
+use crate::components::OnClick;
 use crate::components::backdrop::backdrop;
 use crate::components::button::primary_button;
 use crate::components::detail::{
@@ -9,7 +10,7 @@ use crate::components::detail::{
 };
 use crate::components::episode::{EpisodeRow, episode_row};
 use crate::components::layout::scroll_page;
-use crate::components::status::{Status, episode_skeletons, inline_status};
+use crate::components::status::{Status, episode_skeletons, error_banner, inline_status};
 use crate::components::tabs::scrolling_tabs;
 use crate::components::toggle_button::{Toggle, toggle_button};
 use crate::components::typography::{paragraph, title};
@@ -115,6 +116,8 @@ impl SeriesView {
         let id = self.series.id.clone();
         let mutation_snapshot = self.mutations.snapshot();
         let watched_revision = self.mutations.watched_revision();
+        self.loading = true;
+        cx.notify();
         self._load = cx.spawn(async move |this, cx| {
             let (details, seasons, next_up) =
                 futures::join!(api.item(&id), api.seasons(&id), api.next_up(&id));
@@ -141,6 +144,7 @@ impl SeriesView {
                         .position(|s| Some(&s.id) == next_season.as_ref())
                         .unwrap_or(0);
                     this.seasons = seasons;
+                    this.error = None;
                     this.load_episodes(cx);
                 }
                 Err(err) => {
@@ -182,13 +186,43 @@ impl SeriesView {
         });
     }
 
+    /// Asks again for whichever load failed.
+    fn retry(&mut self, cx: &mut Context<Self>) {
+        if self.loading {
+            return;
+        }
+        if self.seasons.is_empty() {
+            self.load_series(cx);
+        } else {
+            self.load_episodes(cx);
+        }
+    }
+
     fn select_season(&mut self, index: usize, cx: &mut Context<Self>) {
         if index == self.selected || index >= self.seasons.len() {
             return;
         }
         self.selected = index;
         self.episodes.clear();
+        self.error = None;
+        self.scroll_to_seasons();
         self.load_episodes(cx);
+    }
+
+    /// Scrolled past the season tabs, comes back up to them, so the new season starts
+    /// at its first Episode.
+    fn scroll_to_seasons(&self) {
+        // the page's children: the backdrop when there is one, the header, the tabs
+        let tabs = usize::from(self.api.backdrop_url(&self.series).is_some()) + 1;
+        let Some(bounds) = self.scroll.bounds_for_item(tabs) else {
+            return;
+        };
+        let top = bounds.top() - self.scroll.bounds().top() - gap::group();
+        let mut offset = self.scroll.offset();
+        if -offset.y > top {
+            offset.y = -top;
+            self.scroll.set_offset(offset);
+        }
     }
 
     fn load_episodes(&mut self, cx: &mut Context<Self>) {
@@ -389,11 +423,16 @@ impl Render for SeriesView {
         let status = Status::pick(
             self.mutation_error
                 .as_ref()
-                .map(|(_, _, error)| error.clone())
-                .or_else(|| self.error.clone()),
+                .map(|(_, _, error)| error.clone()),
             self.loading && none,
-            none.then(|| "No episodes".into()),
+            // a failed load says so itself, with a Retry
+            (none && self.error.is_none()).then(|| "No episodes".into()),
         );
+        let retry: OnClick = Box::new(cx.listener(|this, _, _, cx| this.retry(cx)));
+        let failure = self
+            .error
+            .clone()
+            .map(|error| error_banner(error, retry, self.loading, cx));
 
         let mut episodes = Vec::with_capacity(self.episodes.len());
         for episode in &self.episodes {
@@ -411,6 +450,7 @@ impl Render for SeriesView {
             )
             .child(self.render_header(cx))
             .children(seasons)
+            .children(failure)
             .children(match status {
                 Some(Status::Loading) => Some(episode_skeletons().into_any_element()),
                 status => inline_status(status, cx),
