@@ -57,7 +57,8 @@ impl Quality {
                 if let Some(audio) = picks.audio {
                     body["AudioStreamIndex"] = audio.into();
                 }
-                body["SubtitleStreamIndex"] = picks.subtitle.unwrap_or(-1).into();
+                let draw = picks.subtitle.filter(|_| !picks.loads_apart);
+                body["SubtitleStreamIndex"] = draw.unwrap_or(-1).into();
                 // text tracks too: a conversion carries no subtitle tracks of its own
                 body["AlwaysBurnInSubtitleWhenTranscoding"] = true.into();
             }
@@ -206,6 +207,8 @@ impl Api {
                 session_id: session.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string()),
                 route: Route::DirectPlay,
                 drawn: None,
+                loads_apart: false,
+                audio: None,
             });
         }
         let session =
@@ -219,12 +222,19 @@ impl Api {
             device_id: &self.device_id,
         };
         let url = expected.check(&self.server, &path)?;
-        let conversion = conversion(&query(&url)?, url.path(), quality)?;
+        let query = query(&url)?;
+        let conversion = conversion(&query, url.path(), quality)?;
+        let audio = quality.bitrate().and_then(|_| {
+            let named = query.get("audiostreamindex").and_then(|i| i.parse().ok());
+            named.or(picks.audio)
+        });
         Ok(Stream {
             url: url.into(),
             session_id: session,
             route: Route::Server(conversion),
             drawn: quality.bitrate().map(|_| picks.subtitle),
+            loads_apart: quality.bitrate().is_some() && picks.loads_apart,
+            audio,
         })
     }
 
@@ -483,6 +493,7 @@ mod tests {
     const PICKS: Picks = Picks {
         audio: Some(1),
         subtitle: Some(2),
+        loads_apart: false,
     };
 
     #[test]
@@ -663,6 +674,26 @@ mod tests {
             assert_eq!(body["AlwaysBurnInSubtitleWhenTranscoding"], true);
             assert_eq!(item.stream.drawn, Some(Some(2)));
         }
+    }
+
+    #[test]
+    fn a_track_the_player_loads_is_not_drawn_by_the_server() {
+        let path = "/Videos/i/master.m3u8?MediaSourceId=i&PlaySessionId=ps&VideoCodec=h264";
+        let (api, requests) =
+            scripted_api(vec![(200, item_json(&["i"])), (200, server_offer(path))]);
+        let picks = Picks {
+            loads_apart: true,
+            ..PICKS
+        };
+        let item = futures::executor::block_on(api.playback_item("i", Some(8), |_| picks)).unwrap();
+        next_request(&requests);
+        let body: serde_json::Value = serde_json::from_str(&next_request(&requests).1).unwrap();
+        assert_eq!(body["SubtitleStreamIndex"], -1);
+        assert_eq!(item.stream.drawn, Some(Some(2)));
+        let loaded = api.external_subtitles(&item);
+        let last = loaded.last().unwrap();
+        assert!(last.url.ends_with("/Videos/i/i/Subtitles/2/Stream.mks"));
+        assert!(last.is_default);
     }
 
     #[test]

@@ -218,7 +218,7 @@ impl Api {
         let Some(source) = item.source() else {
             return Vec::new();
         };
-        source
+        let mut sidecars: Vec<_> = source
             .media_streams
             .iter()
             .filter(|s| s.kind == "Subtitle" && s.is_external)
@@ -228,7 +228,22 @@ impl Api {
                 lang: s.language.clone().unwrap_or_default(),
                 is_default: s.is_default,
             })
-            .collect()
+            .collect();
+        // last, so the sidecars keep their numbers and it is the one left selected
+        if let Some(index) = item.loaded_apart() {
+            let stream = item.subtitle_streams().into_iter();
+            sidecars.extend(
+                stream
+                    .filter(|s| s.index == index)
+                    .map(|s| ExternalSubtitle {
+                        url: format!("{}{}", self.server, loaded_apart_path(&item.id, index)),
+                        title: s.title,
+                        lang: s.lang.unwrap_or_default(),
+                        is_default: true,
+                    }),
+            );
+        }
+        sidecars
     }
 
     /// Subtitle stream `index` of `item` as SRT, extracted by the server if embedded.
@@ -436,6 +451,11 @@ impl Api {
         self.items(kind, &format!("searchTerm={term}&Limit={limit}"))
             .await
     }
+}
+
+/// The server path of subtitle stream `index` of `item_id` on its own, container and all.
+pub fn loaded_apart_path(item_id: &str, index: i64) -> String {
+    format!("/Videos/{item_id}/{item_id}/Subtitles/{index}/Stream.mks")
 }
 
 /// Whether `url` is on `server`, so it may carry the access token.

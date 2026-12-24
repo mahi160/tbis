@@ -71,14 +71,17 @@ Two faults found and fixed, each with a test:
 - With a subtitle file numbered ahead of the embedded tracks, a track picked in a conversion came back as its neighbour in Original quality. Jellyfin counts the files beside the video and mpv does not. About 290 films and episodes on the test server have that numbering.
 - A conversion asked for no audio track, so it played the server's default whatever had been picked or preferred.
 
+Then the two limits that run left, each checked on screen:
+
+- A film's VobSub track with no canvas size was drawn off screen by the server's conversion. For an HD film the player now fetches such a track itself, writes the 1080p canvas into its header and loads that copy, so it shows centred under a bitrate cap. The copy is deleted when the player closes. 3 of 210 films and episodes with VobSub on the test server declare no size.
+- A conversion holds one audio track, so the menu offered only that one. It now lists them all and a pick (menu or shortcut) reloads the stream.
+
 ## Still open
 
 - **No automated test:** 34 (6), reduced motion, Hero dot focus.
 - **Not tried live:** asset cap, reduced motion, dropping logged-out searches, Hero with no art, countdown after a reload, the system's Now Playing panel, subtitle shortcuts in a conversion, saves during a long operation.
 - **Needs a platform:** Linux and Windows app runs (deferred); a real update from an installed release, with relaunch, on macOS and Windows.
 - **Measurements:** 80 and 81 are recorded in 83. Paging (82) has not been decided from them. Posters loaded by `img()` are uncapped.
-- **Server limit:** one film's image subtitle track declares no canvas size, and the server's conversion draws it off-screen. The app requested the right track, and Original quality shows it.
-- **One audio track in a conversion:** changing audio needs Original quality first.
 - **Owner's calls, made after 0.13.0:**
   - Signing key (92): set up.
   - Legacy track memory (10): fixed. The ownerless map of older versions is no longer read and goes at the next save. Picks that 0.12.0 or 0.13.0 already moved to an account stay, since they can't be told apart.

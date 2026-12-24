@@ -177,6 +177,24 @@ pub(super) struct StreamInfo {
     /// Text (SRT, ASS, ...) rather than image (PGS, VobSub) subtitles.
     #[serde(default)]
     pub(super) is_text_subtitle_stream: bool,
+    /// The server will serve this subtitle on its own.
+    #[serde(default)]
+    supports_external_stream: bool,
+}
+
+impl StreamInfo {
+    /// A `VobSub` track inside the file that declares no canvas size. The server draws it
+    /// on a canvas the size of the picture, which puts the text of a cropped film off
+    /// screen, so the player loads the track itself.
+    fn loads_apart(&self) -> bool {
+        let codec = self.codec.as_deref().unwrap_or_default();
+        !self.is_external
+            && self.supports_external_stream
+            && self.width.is_none()
+            && ["dvdsub", "dvd_subtitle"]
+                .iter()
+                .any(|vobsub| codec.eq_ignore_ascii_case(vobsub))
+    }
 }
 
 /// Tags only for formats worth calling out, best first: 4K, HDR kind, premium audio,
@@ -384,8 +402,12 @@ pub struct Stream {
     pub session_id: String,
     pub route: Route,
     /// Set for a capped conversion, which carries none of the file's subtitle tracks:
-    /// the stream index of the one the server draws into the picture, if any.
+    /// the stream index of the one shown with it, if any.
     pub drawn: Option<Option<i64>>,
+    /// The `drawn` track is loaded by the player, not drawn into the picture.
+    pub loads_apart: bool,
+    /// The audio stream index a capped conversion holds, when the server names it.
+    pub audio: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -466,6 +488,9 @@ impl PlaybackItem {
         let all = self
             .source()
             .map_or(&[][..], |source| source.media_streams.as_slice());
+        let hd = all
+            .iter()
+            .any(|s| s.kind == "Video" && s.width.is_some_and(|width| width > 1024));
         let mut streams: Vec<_> = all
             .iter()
             .filter(|s| s.kind == kind)
@@ -476,10 +501,20 @@ impl PlaybackItem {
                 name: s.title.clone(),
                 lang: s.language.clone(),
                 external: s.is_external,
+                // only a 1080p canvas is known to be what its absence means
+                loads_apart: s.loads_apart() && hd,
             })
             .collect();
         streams.sort_by_key(|s| s.external);
         streams
+    }
+
+    /// The subtitle stream the player is loading itself for this conversion.
+    pub fn loaded_apart(&self) -> Option<i64> {
+        self.stream
+            .drawn
+            .flatten()
+            .filter(|_| self.stream.loads_apart)
     }
 
     /// The subtitle stream the server would pick for this user.
@@ -494,6 +529,8 @@ impl PlaybackItem {
 pub struct Picks {
     pub audio: Option<i64>,
     pub subtitle: Option<i64>,
+    /// The player loads `subtitle` itself: the server is not to draw it.
+    pub loads_apart: bool,
 }
 
 /// The number mpv gives the file's stream that Jellyfin calls `index`. Jellyfin also
@@ -513,6 +550,8 @@ pub struct ServerStream {
     pub name: Option<String>,
     pub lang: Option<String>,
     pub external: bool,
+    /// The player loads it rather than have the server draw it.
+    pub loads_apart: bool,
 }
 
 #[derive(Deserialize)]

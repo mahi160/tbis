@@ -105,8 +105,10 @@ impl Api {
 
     pub fn poster_url(&self, item: &Item) -> Option<String> {
         let tag = item.image_tags.get("Primary")?;
+        // 340x510: six to a 1024x1024 page of gpui's texture atlas, against two at 400,
+        // and about as sharp as the widest card shows at 2x
         Some(format!(
-            "{}/Items/{}/Images/Primary?fillWidth=400&quality=90&tag={tag}",
+            "{}/Items/{}/Images/Primary?fillWidth=340&quality=90&tag={tag}",
             self.server, item.id
         ))
     }

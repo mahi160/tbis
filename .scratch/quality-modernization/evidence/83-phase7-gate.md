@@ -66,4 +66,15 @@ macOS, release build, 1200 × 800 window, the Movies grid of a real server, afte
 - Repeated image downloads while scrolling: 305 before, 0 after.
 - First grid, three fresh runs: 17 image requests each, finished in about 1.2 s; the grid response arrived compressed (136 KB).
 - Scrolled Series peaked at 747 MB and scrolled Home at 869 MB, with no repeats.
-- Cache limits are unchanged. Memory does not fall on leaving the tab (81's first signal for a change); how much of it is posters was not measured.
+- The cache limit (200) is unchanged and memory does not fall on leaving the tab (81's first signal for a change): most of what stays is cached posters, held once on the heap and once as graphics memory.
+
+**Posters narrowed, 400 to 340 px.** gpui packs images into 1024 x 1024 texture pages: two posters fit at 400 x 600, six at 340 x 510. 340 px still covers the widest card at 2x. Same scroll, one run each:
+
+| Capture point | 400 px | 340 px |
+| --- | --- | --- |
+| Home after launch | 567 MB | 477 MB |
+| First grid | 596 MB | 485 MB |
+| Scrolled down | 974 MB | 695 MB |
+| Peak | 1048 MB | 744 MB |
+
+This run scrolled less far than the one above, so compare only within a table. Posters looked no softer on screen.
