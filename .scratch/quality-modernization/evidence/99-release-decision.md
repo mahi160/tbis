@@ -1,5 +1,7 @@
 # Release decision (ticket 99): HOLD
 
+**Overtaken: the owner released 0.13.0 on 2026-12-24 with the gates still on hold.** The record below is as written before that; see [Released anyway](#released-anyway).
+
 **Do not merge to `prod`.** Static checks pass on macOS and in Linux CI, but Phases 6–8 have not been seen running.
 
 ## Integrated suite
@@ -53,3 +55,21 @@ No performance or visual comparison exists: ticket 07's timings and ticket 83's 
 3. A real update from the previous release on a disposable copy, on macOS and Windows.
 
 **Deferred decisions:** signing key (92); uncapped Library and history responses (90); paging (82); release toolchain pin (98); Hero scrim (96).
+
+## Released anyway
+
+v0.13.0, from `prod`, for macOS, Windows and Linux.
+
+Done since the record above:
+
+- The stack merged with `prod`'s gpui-kit 0.12 and a macOS live run of much of the Phase 6 behavior (see [100](100-open-item-fixes.md)).
+- Windows CI built, tested and self-tested the merged tree.
+- Updates are signed; both published signatures verify against the app's embedded key.
+
+Still not done at release:
+
+- No Windows or Linux app run.
+- No update from an installed release, so no relaunch.
+- Phases 6–8 gates: still hold. The unseen scenes are listed in 100.
+
+Found after release: 0.12.0 and 0.13.0 declare macOS 13 but their bundled libraries need 15. `main` and the Homebrew cask now say 15.

@@ -67,5 +67,8 @@ The tests marked "added later" each fail with their fix disabled. The one for 34
 - **No automated test:** 34 (6), reduced motion, Hero dot focus.
 - **Not tried live:** asset cap, reduced motion, dropping logged-out searches, language matching, Hero with no art, countdown after a reload, Now Playing and media keys, Quick Connect, segment skip, search failure, subtitle burn-in and transcode sidecars, long-operation saves and save failures.
 - **Needs a platform:** Linux and Windows app runs (deferred); a real update from an installed release, with relaunch, on macOS and Windows.
-- **Needs measurements:** 81, and the on-screen half of 80 (retained memory, time to posters). Paging (82) and caps on the Library and history responses (90) wait on them; 83 records what is measured. Posters loaded by `img()` are also uncapped.
-- **Owner's calls:** signing key (92); disks without atomic swap (89); silent refused second launch (11); legacy track memory (10); xattrs, ACLs and hard links on `mpv.conf` (17).
+- **Needs measurements:** 81, and the on-screen half of 80 (retained memory, time to posters). Paging (82) waits on them; 83 records what is measured. Posters loaded by `img()` are uncapped.
+- **Owner's calls, made after 0.13.0:**
+  - Signing key (92): set up.
+  - Legacy track memory (10): fixed. The ownerless map of older versions is no longer read and goes at the next save. Picks that 0.12.0 or 0.13.0 already moved to an account stay, since they can't be told apart.
+  - Left as they are: silent refused second launch (11), until Windows and Linux are tried; no cap on Library and history responses (90); disks without atomic swap (89); xattrs, ACLs and hard links on `mpv.conf` (17).
