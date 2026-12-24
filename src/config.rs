@@ -481,6 +481,10 @@ fn load_from(path: &Path) -> Config {
         Ok(bytes) => match serde_json::from_slice::<Config>(&bytes) {
             Ok(mut config) if !config.device_id.is_empty() => {
                 config.claim_legacy_track_prefs();
+                // an older build's logout left the searches behind
+                if config.session.is_none() {
+                    config.recent_searches.clear();
+                }
                 config
             }
             Ok(_) => failed_config("configuration has an empty device identity"),
@@ -974,6 +978,22 @@ mod tests {
         assert_eq!(restarted.theme.as_deref(), Some("picked theme"));
         assert_eq!(restarted.device_id, device_id);
         assert!(restarted.window.is_some_and(|w| w.maximized));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn searches_left_without_a_session_are_dropped() {
+        let path = temp_path();
+        // what an older build's logout wrote
+        let mut config = defaults();
+        config.recent_searches = vec!["private title".into()];
+        save_to(&config, &path).unwrap();
+        assert!(load_from(&path).recent_searches.is_empty());
+
+        let mut config = signed_in();
+        config.recent_searches = vec!["mine".into()];
+        save_to(&config, &path).unwrap();
+        assert_eq!(load_from(&path).recent_searches, ["mine"]);
         fs::remove_file(path).unwrap();
     }
 

@@ -12,41 +12,12 @@ use crate::config::{
     AudioStyle, AutoSkip, BITRATE_CAPS, Config, HideSpoilers, HomeLayout, LanguagePref,
     LibraryGrouping, SeekSteps, ShowBackdrops, SubtitleStyle, VideoQuality,
 };
+use crate::language;
 use crate::mpv;
 use crate::nav::Nav;
 use crate::shaders::ShaderProfile;
 use crate::theme;
 use crate::theme_editor::ThemeEditor;
-
-/// Languages offered in Settings: canonical code (ISO 639-2/B, as most containers
-/// tag tracks), label, and the other codes the same language turns up as.
-const LANGUAGES: &[(&str, &str, &[&str])] = &[
-    ("eng", "English", &["en"]),
-    ("jpn", "Japanese", &["ja"]),
-    ("spa", "Spanish", &["es"]),
-    ("fre", "French", &["fra", "fr"]),
-    ("ger", "German", &["deu", "de"]),
-    ("ita", "Italian", &["it"]),
-    ("por", "Portuguese", &["pt"]),
-    ("rus", "Russian", &["ru"]),
-    ("kor", "Korean", &["ko"]),
-    ("chi", "Chinese", &["zho", "zh"]),
-    ("hin", "Hindi", &["hi"]),
-    ("ben", "Bengali", &["bn"]),
-    ("ara", "Arabic", &["ar"]),
-];
-
-/// Whether two track language codes name the same language (`eng` = `en`, `fre` = `fra`).
-pub fn same_language(a: &str, b: &str) -> bool {
-    let canonical = |code: &str| {
-        let code = code.to_ascii_lowercase();
-        LANGUAGES
-            .iter()
-            .find(|(c, _, aliases)| *c == code || aliases.contains(&code.as_str()))
-            .map_or(code, |(c, _, _)| c.to_string())
-    };
-    canonical(a) == canonical(b)
-}
 
 const NO_PREFERENCE: &str = "";
 /// Pause in typing before mpv.conf is written.
@@ -156,6 +127,10 @@ pub(crate) struct MpvConfigDraft {
     _edit: Option<Subscription>,
     // Keep the editor (including its latest text) alive even after navigation.
     pending: Option<Entity<TextareaState>>,
+    /// The file's text the edits started from; a save replaces nothing else.
+    base: String,
+    /// What the file held when a save was refused for having changed.
+    changed: Option<String>,
     error: Option<SharedString>,
     // Replacing the previous task restarts the debounce.
     _write: Option<Task<()>>,
@@ -182,6 +157,7 @@ impl MpvConfigDraft {
                 mpv::user_config_path().display()
             ))
         })?;
+        self.base = text.clone();
         // gpui can keep a focused editor alive after its page closed: refresh it
         if let Some(editor) = self.editor.as_ref().and_then(WeakEntity::upgrade) {
             editor.update(cx, |editor, cx| editor.set_value(text, window, cx));
@@ -216,25 +192,52 @@ impl MpvConfigDraft {
         };
         // Read, save and acknowledge in one foreground update. A timer never owns
         // a snapshot that could overwrite or acknowledge newer text.
-        match mpv::save_user_config(&editor.read(cx).value()) {
-            Ok(()) => self.clear_pending(cx),
+        let text = editor.read(cx).value().to_string();
+        match mpv::save_user_config(&text, &self.base) {
+            Ok(()) => {
+                self.base = if text.trim().is_empty() {
+                    String::new()
+                } else {
+                    text
+                };
+                self.clear_pending(cx);
+            }
             Err(err) => {
-                crate::log::write(&format!("saving mpv.conf failed: {err}"));
-                self.error = Some(
-                    format!(
-                        "Couldn't save mpv.conf ({}). Your edits are still available in Settings.",
-                        err.kind()
-                    )
-                    .into(),
-                );
+                // the file's text stays out of the log: it can hold credentials
+                let message = match err {
+                    mpv::SaveError::Changed(current) => {
+                        crate::log::write("saving mpv.conf refused: changed outside tbis");
+                        self.changed = Some(current);
+                        "mpv.conf was changed outside tbis, so your edits weren't saved. Retry \
+                         replaces the file with them; to keep the file, quit without saving."
+                            .into()
+                    }
+                    mpv::SaveError::Io(err) => {
+                        crate::log::write(&format!("saving mpv.conf failed: {err}"));
+                        format!(
+                            "Couldn't save mpv.conf ({}). Your edits are still available in Settings.",
+                            err.kind()
+                        )
+                    }
+                };
+                self.error = Some(message.into());
                 cx.notify();
             }
         }
         self.pending.is_none()
     }
 
+    /// Saves again, at the user's request: after a refusal for an outside change, over it.
+    pub(crate) fn retry(&mut self, cx: &mut Context<Self>) {
+        if let Some(current) = self.changed.take() {
+            self.base = current;
+        }
+        self.flush(cx);
+    }
+
     pub(crate) fn clear_pending(&mut self, cx: &mut Context<Self>) {
         self.pending = None;
+        self.changed = None;
         self.error = None;
         cx.notify();
     }
@@ -708,7 +711,7 @@ impl SettingsView {
             .iter()
             .map(|(value, label)| (SharedString::from(*value), SharedString::from(*label)))
             .chain(
-                LANGUAGES.iter().map(|(code, label, _)| {
+                language::OFFERED.iter().map(|(code, label, _)| {
                     (SharedString::from(*code), SharedString::from(*label))
                 }),
             )
@@ -803,7 +806,7 @@ impl Render for SettingsView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Settings, same_language};
+    use super::Settings;
     use crate::config::Config;
     use crate::theme;
     use serde_json::{Value, json};
@@ -967,14 +970,5 @@ mod tests {
         assert_eq!(Settings::from_config(&config).theme, theme::NAMES[0]);
         config.theme = Some("unknown theme".into());
         assert_eq!(Settings::from_config(&config).theme, theme::NAMES[0]);
-    }
-
-    #[test]
-    fn language_codes_match_across_forms() {
-        assert!(same_language("eng", "en"));
-        assert!(same_language("FRA", "fre"));
-        assert!(same_language("ger", "de"));
-        assert!(!same_language("eng", "jpn"));
-        assert!(same_language("xyz", "XYZ"), "unknown codes compare as-is");
     }
 }

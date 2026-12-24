@@ -195,7 +195,7 @@ pub struct PlayerView {
     _volume_hud: Task<()>,
     _hud: Task<()>,
     _tasks: Vec<Task<()>>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 impl EventEmitter<Closed> for PlayerView {}
@@ -219,7 +219,11 @@ impl PlayerView {
                 .step(1.)
                 .default_value(volume as f32)
         });
+        let this = cx.entity();
         let _subscriptions = [
+            cx.observe_in(&this, window, |this, _, window, cx| {
+                this.sync_surroundings(window, cx)
+            }),
             cx.subscribe_in(&seek, window, |this, _, event, window, cx| {
                 this.on_seek(event, window, cx)
             }),

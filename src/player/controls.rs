@@ -407,7 +407,8 @@ impl PlayerView {
         }
     }
 
-    /// Creates, updates and drops Now Playing to match the Player; called every render and time update.
+    /// Creates, updates and drops Now Playing to match the Player; called on every
+    /// notification and time update.
     pub(super) fn sync_now_playing(&mut self, window: &Window, cx: &App) {
         let wanted = self.playback.item.is_some() && self.playback.error.is_none();
         if !wanted {
@@ -729,14 +730,25 @@ impl PlayerView {
     }
 }
 
-impl Render for PlayerView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // every pause/PiP/error change notifies, so render is the one sync point
+impl PlayerView {
+    /// Matches sleep inhibition, Now Playing and PiP to the Player's state. Run on every
+    /// notification, not from `render`: a minimized window is not redrawn, and PiP can
+    /// pause or fail meanwhile.
+    pub(super) fn sync_surroundings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let playing = self.playback.started && self.playback.error.is_none() && !self.paused;
         if playing != self.awake.is_some() {
             self.awake = playing.then(super::Awake::new);
         }
         self.sync_now_playing(window, cx);
+        // PiP shows no errors, so the video returns to the window that does
+        if self.playback.error.is_some() && self.pip.is_some() {
+            self.leave_pip(window, cx);
+        }
+    }
+}
+
+impl Render for PlayerView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // in PiP, its window sizes the video
         if let Some(mpv) = &self.mpv
             && self.pip.is_none()

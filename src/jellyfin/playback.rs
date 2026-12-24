@@ -142,7 +142,10 @@ impl PlaybackInfoResult {
         let source = self.media_sources.into_iter().find(|s| s.id == id);
         let source =
             source.ok_or_else(|| anyhow!("The server did not offer this version of the item"))?;
-        Ok((source, self.play_session_id.filter(|id| !id.is_empty())))
+        Ok((
+            source,
+            self.play_session_id.filter(|id| !id.trim().is_empty()),
+        ))
     }
 }
 
@@ -521,15 +524,17 @@ mod tests {
 
     #[test]
     fn direct_play_without_a_server_session_reports_its_own() {
-        let (api, _requests) = scripted_api(vec![
-            (200, item_json(&["i"])),
-            (
-                200,
-                serde_json::json!({"MediaSources": [{"Id": "i", "SupportsDirectPlay": true}]}),
-            ),
-        ]);
-        let item = futures::executor::block_on(api.playback_item("i", None, |_| None)).unwrap();
-        assert_eq!(item.stream.session_id.len(), 32);
+        // none, and one too blank to name anything
+        for session in [None, Some(" ")] {
+            let mut answer =
+                serde_json::json!({"MediaSources": [{"Id": "i", "SupportsDirectPlay": true}]});
+            if let Some(session) = session {
+                answer["PlaySessionId"] = session.into();
+            }
+            let (api, _requests) = scripted_api(vec![(200, item_json(&["i"])), (200, answer)]);
+            let item = futures::executor::block_on(api.playback_item("i", None, |_| None)).unwrap();
+            assert_eq!(item.stream.session_id.len(), 32, "{session:?}");
+        }
     }
 
     #[test]

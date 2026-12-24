@@ -1,6 +1,7 @@
 //! Shared layout for Movie and Series detail pages (`movie.rs`, `series.rs`): both are
 //! a Back button, poster, and a header body, over a scrollable page with the same padding.
 
+use futures::channel::oneshot;
 use gpui_kit::*;
 use std::collections::HashMap;
 
@@ -23,7 +24,6 @@ pub fn runtime_label(ticks: i64) -> String {
 /// Detail page holding items whose `UserData` a `Toggle` flips.
 #[derive(Default)]
 pub struct UserDataMutations {
-    tails: HashMap<String, futures::channel::oneshot::Receiver<()>>,
     versions: HashMap<(String, bool), u64>,
     refresh_versions: HashMap<(String, bool), u64>,
     confirmed: HashMap<(String, bool), UserData>,
@@ -33,20 +33,24 @@ pub struct UserDataMutations {
     watched_pending: usize,
 }
 
-impl UserDataMutations {
-    fn enqueue(
-        &mut self,
-        id: &str,
-    ) -> (
-        Option<futures::channel::oneshot::Receiver<()>>,
-        futures::channel::oneshot::Sender<()>,
-    ) {
-        let previous = self.tails.remove(id);
-        let (finished, tail) = futures::channel::oneshot::channel();
-        self.tails.insert(id.to_string(), tail);
-        (previous, finished)
-    }
+/// One app-wide line for toggle requests, so they reach the server in click order. Not
+/// per page or per item: a page can be left mid-request and the item toggled from
+/// another, and marking a Series also marks its Episodes.
+#[derive(Default)]
+struct ToggleOrder(Option<oneshot::Receiver<()>>);
 
+impl Global for ToggleOrder {}
+
+impl ToggleOrder {
+    /// The wait for the request ahead (none: the first), and the sender to drop once
+    /// this one is done.
+    fn enqueue(&mut self) -> (Option<oneshot::Receiver<()>>, oneshot::Sender<()>) {
+        let (finished, tail) = oneshot::channel();
+        (self.0.replace(tail), finished)
+    }
+}
+
+impl UserDataMutations {
     fn begin(&mut self, id: &str, toggle: Toggle, before: &UserData) -> u64 {
         let key = (id.to_string(), matches!(toggle, Toggle::Favorite));
         if self.pending.get(&key).copied().unwrap_or_default() == 0 {
@@ -168,7 +172,7 @@ fn copy_toggle(data: &mut UserData, source: &UserData, toggle: Toggle) {
     }
 }
 
-/// Flips `toggle` optimistically, then serializes the per-item server mutation. A
+/// Flips `toggle` optimistically, then sends the server mutation in turn. A
 /// failed request reconciles only its own field so independent toggles remain intact.
 pub fn toggle<V: UserDataView>(
     view: &mut V,
@@ -181,7 +185,7 @@ pub fn toggle<V: UserDataView>(
         return;
     };
     let version = view.mutations().begin(id, toggle, &before);
-    let (previous, finished) = view.mutations().enqueue(id);
+    let (previous, finished) = cx.default_global::<ToggleOrder>().enqueue();
     let Some(data) = view.user_data(id) else {
         return;
     };
@@ -258,7 +262,7 @@ pub fn toggle<V: UserDataView>(
 
 #[cfg(test)]
 mod tests {
-    use super::{UserDataMutations, copy_toggle};
+    use super::{ToggleOrder, UserDataMutations, copy_toggle};
     use crate::components::toggle_button::Toggle;
     use crate::jellyfin::UserData;
 
@@ -378,12 +382,18 @@ mod tests {
     }
 
     #[test]
-    fn queued_mutations_for_an_item_release_in_action_order() {
-        let mut mutations = UserDataMutations::default();
-        let (previous, first_finished) = mutations.enqueue("item");
+    fn each_toggle_waits_for_the_one_clicked_before_it() {
+        let mut order = ToggleOrder::default();
+        let (previous, first_finished) = order.enqueue();
         assert!(previous.is_none());
-        let (previous, _second_finished) = mutations.enqueue("item");
-        first_finished.send(()).unwrap();
-        futures::executor::block_on(previous.unwrap()).unwrap();
+        let (mut previous, _second_finished) = order.enqueue();
+        let ahead = previous.as_mut().unwrap();
+        assert!(
+            ahead.try_recv().unwrap().is_none(),
+            "the first is still in flight"
+        );
+        // dropped, as the request's task does however it ends
+        drop(first_finished);
+        assert!(ahead.try_recv().is_err());
     }
 }

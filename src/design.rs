@@ -316,7 +316,7 @@ pub mod size {
         hero_max_w = 360.,
         // a hero's title logo; its width follows the image
         hero_logo_h = 24.,
-        hero_logo_max_w = 100.,
+        hero_logo_max_w = 88.,
         // carousel dots: inactive square, active pill width
         dot = 2.,
         dot_active_w = 10.,

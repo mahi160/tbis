@@ -64,11 +64,23 @@ pub async fn login(
     let unreachable = |_| format!("Cannot reach server at {server}.");
     let not_jellyfin = || format!("No Jellyfin server found at {server}.");
 
+    // a redirect stops here, before the password goes anywhere: an `http` address the
+    // server moves to `https` must not receive it in clear text first
+    let redirected = || {
+        format!(
+            "The server redirected sign-in, so your password was not sent. \
+             Open {server} in a browser, then enter the address it ends up at, up to /web."
+        )
+    };
     let request = Request::builder()
         .uri(format!("{server}/System/Info/Public"))
+        .follow_redirects(RedirectPolicy::NoFollow)
         .body(AsyncBody::empty())
         .map_err(|_| not_jellyfin())?;
     let response = http.send(request).await.map_err(unreachable)?;
+    if response.status().is_redirection() {
+        return Err(redirected());
+    }
     if !response.status().is_success() {
         return Err(not_jellyfin());
     }
@@ -89,10 +101,7 @@ pub async fn login(
     let response = http.send(request).await.map_err(unreachable)?;
     let status = response.status();
     if status.is_redirection() {
-        return Err(format!(
-            "The server redirected sign-in, so your password was not sent on. \
-             Open {server} in a browser, then enter the address it ends up at, up to /web."
-        ));
+        return Err(redirected());
     }
     if status.as_u16() == 401 {
         return Err("Incorrect username or password.".into());
@@ -241,7 +250,7 @@ pub async fn quick_connect_login(
 #[cfg(test)]
 mod tests {
     use super::{login, quick_connect_initiate, quick_connect_login, quick_connect_poll};
-    use crate::jellyfin::tests::fake_server;
+    use crate::jellyfin::tests::{fake_server, scripted_server};
     use gpui_kit::http_client::{AsyncBody, HttpClient as _, Request};
     use std::io::{BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
     use std::net::TcpListener;
@@ -330,6 +339,42 @@ mod tests {
             .unwrap();
         let _ = futures::executor::block_on(http.send(request));
         assert!(reached.join().unwrap());
+    }
+
+    /// The `http` address a server moves to `https`: every request is sent elsewhere,
+    /// where the public-info probe would pass.
+    #[test]
+    fn a_redirecting_address_never_receives_the_password() {
+        let moved_to = scripted_server(|_| (200, r#"{"Version":"10.10.0"}"#.into()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let (seen_tx, seen) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut reader = BufReader::new(stream.unwrap());
+                let (mut first, mut line) = (String::new(), String::new());
+                while reader.read_line(&mut line).unwrap() > 2 {
+                    if first.is_empty() {
+                        first = line.trim().to_string();
+                    }
+                    line.clear();
+                }
+                seen_tx.send(first).unwrap();
+                let response = format!(
+                    "HTTP/1.1 301 Moved\r\nLocation: {moved_to}/System/Info/Public\r\n\
+                     Content-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                reader.get_mut().write_all(response.as_bytes()).unwrap();
+            }
+        });
+        let http = Arc::new(crate::http_client());
+
+        let login = login(http, &server, "mahi", "fake-password", "dev");
+        let error = futures::executor::block_on(login).unwrap_err();
+
+        assert!(error.contains("password was not sent"), "{error}");
+        let requests: Vec<String> = seen.try_iter().collect();
+        assert_eq!(requests, ["GET /System/Info/Public HTTP/1.1"]);
     }
 
     #[test]

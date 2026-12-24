@@ -1,5 +1,4 @@
 use futures::future::{BoxFuture, FutureExt as _};
-use futures::stream::{FuturesUnordered, StreamExt as _};
 use gpui_kit::component::IconName;
 use gpui_kit::component::button::Button;
 use gpui_kit::*;
@@ -8,8 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::components::browse::{self, Cursor, Key, Move, reveal_child, step};
 use crate::components::button::{GhostState as _, VegaSize as _, icon_button};
-use crate::components::detail::tag_labels;
-use crate::components::hero::{Hero, HeroCarousel, HeroPlaceholder, Peek, SIDES};
+use crate::components::hero::HeroPlaceholder;
 use crate::components::image_cache::{LruImages, lru_images};
 use crate::components::layout::{rows_page, scroll_row};
 use crate::components::row::{failed_row, paged_row};
@@ -17,20 +15,18 @@ use crate::components::status::{Placeholder, Status, error_banner, full_status};
 use crate::components::{OnClick, card, typography};
 use crate::config::{HideSpoilers, HomeLayout};
 use crate::design::{page, size};
-use crate::detail::runtime_label;
 use crate::freshness::Freshness;
 use crate::jellyfin::{Api, Item, Kind, Library, UserDataChange, apply_user_data, blurred};
 use crate::nav::Nav;
+
+mod hero;
+
+use hero::{Carousel, HERO_SLIDES};
 
 const PER_ROW: usize = 24;
 // four rows of up to 24 cards, with room to scroll back
 const IMAGES_KEPT: usize = 120;
 const PAGE_ANIMATION: Duration = Duration::from_millis(350);
-/// Films and Series in the Modern hero carousel, at most.
-const HERO_SLIDES: usize = 8;
-/// How long a hero slide shows before the next, unless the pointer is on it.
-const HERO_DWELL: Duration = Duration::from_secs(8);
-
 /// One independently loaded part of Home. It keeps its data while reloading and after
 /// a failed reload.
 #[derive(Default)]
@@ -117,22 +113,6 @@ fn is_wide(row: &str) -> bool {
     matches!(row, "row-continue" | "row-next-up")
 }
 
-/// Which hero slide shows, and which way the strip last moved to it.
-#[derive(Default)]
-struct Carousel {
-    active: usize,
-    /// 1 forward, -1 back, 0 shown in place (first load).
-    direction: i32,
-    /// Keys the slide animation; bumped per slide change.
-    generation: usize,
-    /// Keys the active dot's fill; bumped per countdown restart.
-    cycle: usize,
-    /// Pointer on the hero; the countdown waits.
-    hovered: bool,
-    /// Stopped with the pause button, until Resume; lasts as long as the session.
-    paused: bool,
-}
-
 /// Simple: Continue Watching, Next Up, Movies row, Series row, all Libraries merged.
 /// Modern: hero carousel of the newest unwatched films and Series, Continue Watching, Next Up,
 /// then one row per Library.
@@ -162,6 +142,7 @@ pub struct HomeView {
     images: Entity<LruImages>,
     hero: Carousel,
     hero_focus: FocusHandle,
+    hero_dots_focus: FocusHandle,
     /// Whether Home is the page on screen.
     shown: bool,
     _enrich: Task<()>,
@@ -199,66 +180,11 @@ impl HomeView {
             images: cx.new(|cx| LruImages::new(IMAGES_KEPT, cx)),
             hero: Carousel::default(),
             hero_focus: cx.focus_handle(),
+            hero_dots_focus: cx.focus_handle(),
             shown: false,
             _enrich: Task::ready(()),
             advance: None,
             activation: None,
-        }
-    }
-
-    /// Slides to hero slide `ix`, the short way round.
-    fn show_slide(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let count = self.featured.len();
-        if ix == self.hero.active || ix >= count {
-            return;
-        }
-        let ahead = (ix + count - self.hero.active) % count;
-        self.hero.direction = if ahead * 2 <= count { 1 } else { -1 };
-        self.hero.active = ix;
-        self.hero.generation += 1;
-        cx.notify();
-    }
-
-    /// Shows a slide the user picked and gives it a full wait.
-    fn pick_slide(&mut self, ix: usize, cx: &mut Context<Self>) {
-        self.show_slide(ix, cx);
-        self.advance = None;
-        cx.notify();
-    }
-
-    /// Starts or drops the wait for the next slide to match what `render` sees; a
-    /// restarted wait is always a full one.
-    fn sync_rotation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // a minimized window may not be drawn again, so deactivation can't wait for one
-        self.activation.get_or_insert_with(|| {
-            cx.observe_window_activation(window, |this, window, cx| {
-                if !window.is_window_active() {
-                    this.advance = None;
-                }
-                cx.notify();
-            })
-        });
-        let rotate = self.layout == HomeLayout::Modern
-            && self.shown
-            && self.featured.len() > 1
-            && !self.hero.paused
-            && !self.hero.hovered
-            && !self.hero_focus.contains_focused(window, cx)
-            && window.is_window_active()
-            && !cx.reduce_motion();
-        if !rotate {
-            self.advance = None;
-        } else if self.advance.is_none() {
-            self.hero.cycle += 1;
-            self.advance = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(HERO_DWELL).await;
-                this.update(cx, |this, cx| {
-                    this.advance = None;
-                    let next = (this.hero.active + 1) % this.featured.len().max(1);
-                    this.show_slide(next, cx);
-                })
-                .ok();
-            }));
         }
     }
 
@@ -489,65 +415,6 @@ impl HomeView {
         }
     }
 
-    /// Picks the slides from the two lists, then fetches each in full: list items carry
-    /// no overview, age rating or streams. A failed lookup keeps the list item.
-    fn choose_featured(&mut self, cx: &mut Context<Self>) {
-        let active = self.featured.get(self.hero.active).map(|f| f.id.clone());
-        let picked: Vec<Item> = interleave(&self.movies.data, &self.series.data)
-            .into_iter()
-            // a slide already detailed stays so until its new details arrive
-            .map(|item| {
-                let old = self.featured.iter().find(|old| old.id == item.id);
-                old.cloned().unwrap_or(item)
-            })
-            .collect();
-        self.hero.active = active
-            .and_then(|id| picked.iter().position(|f| f.id == id))
-            .unwrap_or(0);
-        self.hero.direction = 0;
-        self.featured = picked;
-        self.advance = None;
-
-        let api = self.api.clone();
-        let ids: Vec<_> = self.featured.iter().map(|f| f.id.clone()).collect();
-        self._enrich = cx.spawn(async move |this, cx| {
-            let mut lookups: FuturesUnordered<_> = ids
-                .into_iter()
-                .map(|id| {
-                    let api = api.clone();
-                    cx.background_spawn(async move { api.item(&id).await })
-                })
-                .collect();
-            while let Some(result) = lookups.next().await {
-                let Ok(full) = result else {
-                    continue;
-                };
-                let updated = this.update(cx, |this, cx| {
-                    if let Some(slide) = this.featured.iter_mut().find(|f| f.id == full.id) {
-                        *slide = full;
-                        cx.notify();
-                    }
-                });
-                if updated.is_err() {
-                    return;
-                }
-            }
-        });
-    }
-
-    /// Plays or opens a Hero film, looked up by id so a slide carries no copy of it.
-    fn featured_click(film: &Item, play: bool, cx: &mut Context<Self>) -> OnClick {
-        let id = SharedString::from(&film.id);
-        Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
-            if let Some(film) = this.featured.iter().find(|f| id == f.id.as_str()) {
-                cx.emit(match play {
-                    true => Nav::Play(film.clone()),
-                    false => Nav::Open(film.clone()),
-                });
-            }
-        }))
-    }
-
     /// What row `id` shows, in order.
     fn row_items(&self, id: &str) -> Vec<&Item> {
         let resumed = &self.continue_watching.data;
@@ -746,78 +613,6 @@ impl HomeView {
         } else {
             self.paging = None;
         }
-    }
-
-    /// The Modern hero: the active film's slide between its neighbours, with dots.
-    fn hero_carousel(&self, cx: &mut Context<Self>) -> Option<HeroCarousel> {
-        let films = &self.featured;
-        let slide = |film: &Item, cx: &mut Context<Self>| Hero {
-            backdrop: self.api.backdrop_url(film),
-            logo: self.api.logo_url(film),
-            title: film.name.clone().into(),
-            facts: [
-                film.production_year.map(|year| year.to_string()),
-                // a Series' runtime is one Episode's
-                film.run_time_ticks
-                    .filter(|_| film.kind != Kind::Series)
-                    .map(runtime_label),
-            ]
-            .into_iter()
-            .flatten()
-            .map(Into::into)
-            .collect(),
-            rating: film.community_rating,
-            tags: tag_labels(film).into_iter().map(Into::into).collect(),
-            overview: film.overview.clone().map(Into::into),
-            on_play: Self::featured_click(film, true, cx),
-            on_more: Self::featured_click(film, false, cx),
-        };
-        let active = films.get(self.hero.active)?;
-        let dots = films
-            .iter()
-            .enumerate()
-            .map(|(ix, film)| -> (SharedString, OnClick) {
-                let on_click =
-                    cx.listener(move |this, _: &ClickEvent, _, cx| this.pick_slide(ix, cx));
-                (film.name.clone().into(), Box::new(on_click))
-            })
-            .collect();
-        let count = films.len();
-        let peek = |ix: usize, cx: &mut Context<Self>| Peek {
-            backdrop: self.api.backdrop_url(&films[ix]),
-            title: films[ix].name.clone().into(),
-            on_click: Box::new(
-                cx.listener(move |this, _: &ClickEvent, _, cx| this.pick_slide(ix, cx)),
-            ),
-        };
-        let sides = (count > 1).then(|| {
-            SIDES.map(|offset| {
-                let ix = (self.hero.active as i32 + offset).rem_euclid(count as i32);
-                peek(ix as usize, cx)
-            })
-        });
-        let on_hover = cx.listener(|this, hovered: &bool, _, cx| {
-            this.hero.hovered = *hovered;
-            cx.notify();
-        });
-        let on_pause = cx.listener(|this, _: &ClickEvent, _, cx| {
-            this.hero.paused = !this.hero.paused;
-            cx.notify();
-        });
-        Some(HeroCarousel {
-            slide: slide(active, cx),
-            sides,
-            direction: self.hero.direction,
-            active: self.hero.active,
-            generation: self.hero.generation,
-            cycle: self.hero.cycle,
-            dwell: self.advance.is_some().then_some(HERO_DWELL),
-            dots,
-            on_hover: Box::new(on_hover),
-            paused: self.hero.paused,
-            on_pause: Box::new(on_pause),
-            focus: self.hero_focus.clone(),
-        })
     }
 
     /// One Home row: its cards plus page arrows wired to this row's paging, or only
@@ -1052,26 +847,9 @@ fn not_resumed<'a>(items: &'a [Item], resumed: &'a [Item]) -> impl Iterator<Item
         .filter(|item| !resumed.iter().any(|r| r.id == item.id))
 }
 
-/// Up to `HERO_SLIDES` unstarted films and Series, alternating; the longer list fills the rest.
-fn interleave(movies: &[Item], series: &[Item]) -> Vec<Item> {
-    let mut movies = movies
-        .iter()
-        .filter(|film| film.user_data.playback_position_ticks == 0)
-        .peekable();
-    let mut series = series.iter().peekable();
-    let mut picked = Vec::with_capacity(HERO_SLIDES);
-    while picked.len() < HERO_SLIDES && (movies.peek().is_some() || series.peek().is_some()) {
-        picked.extend(movies.next().cloned());
-        if picked.len() < HERO_SLIDES {
-            picked.extend(series.next().cloned());
-        }
-    }
-    picked
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Section, interleave, not_resumed};
+    use super::{Section, not_resumed};
     use crate::jellyfin::Item;
 
     fn item(id: &str, position: u64) -> Item {
@@ -1104,14 +882,5 @@ mod tests {
         let resumed = [item("b", 5)];
         assert_eq!(ids(not_resumed(&next_up, &resumed)), ["a", "c"]);
         assert_eq!(ids(not_resumed(&next_up, &[])), ["a", "b", "c"]);
-    }
-
-    #[test]
-    fn the_hero_alternates_and_skips_started_films() {
-        let movies = [item("m1", 0), item("started", 9), item("m2", 0)];
-        let series = [item("s1", 0)];
-        assert_eq!(ids(&interleave(&movies, &series)), ["m1", "s1", "m2"]);
-        // one list is enough when the other has nothing
-        assert_eq!(ids(&interleave(&[], &series)), ["s1"]);
     }
 }

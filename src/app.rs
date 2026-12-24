@@ -307,6 +307,8 @@ pub struct AppView {
     focus: FocusHandle,
     /// Tracks size/position into `config.window`; saved with the rest on quit.
     _window_bounds: Subscription,
+    /// Picks up a change to the system's reduced-motion switch.
+    _window_activation: Subscription,
     /// Update check or install in flight; replacing it cancels the old one.
     _update: Task<()>,
     /// Cancels pending series Play lookups when their navigation context changes.
@@ -317,12 +319,13 @@ pub struct AppView {
 impl AppView {
     pub fn new(config: Config, window: &mut Window, cx: &mut Context<Self>) -> Self {
         if let Some(err) = config::load_error(&config) {
-            window.push_notification(
-                Notification::error(format!(
-                    "Could not load saved configuration ({err}). It was not overwritten; fix or move config.json to recover."
-                )),
-                cx,
+            let message = format!(
+                "Could not load saved configuration ({err}). It was not overwritten; fix or move config.json to recover."
             );
+            // notifications live in the window's root, which wraps this view only once built
+            cx.defer_in(window, move |_, window, cx| {
+                window.push_notification(Notification::error(message), cx);
+            });
         }
         Settings::from_config(&config).set_globals(None, cx);
         let screen = match config.session.clone() {
@@ -434,6 +437,12 @@ impl AppView {
         let _window_bounds = cx.observe_window_bounds(window, |this, window, _| {
             this.config.window = Some(WindowState::from(window.window_bounds()));
         });
+        // macOS and Windows are read only when asked, and the switch is flipped elsewhere
+        let _window_activation = cx.observe_window_activation(window, |_, window, cx| {
+            if window.is_window_active() {
+                gpui_kit::base::apply_system_reduce_motion(cx);
+            }
+        });
         let mut this = Self {
             config,
             preference_save_failed: false,
@@ -445,6 +454,7 @@ impl AppView {
             confirming_quit: false,
             focus,
             _window_bounds,
+            _window_activation,
             _update: Task::ready(()),
             navigation_generation: 0,
             navigation_lookup: Task::ready(()),
@@ -1036,7 +1046,7 @@ impl Render for AppView {
             error_banner(
                 error,
                 Box::new(move |_, _, cx| {
-                    draft.update(cx, MpvConfigDraft::flush);
+                    draft.update(cx, MpvConfigDraft::retry);
                 }),
                 false,
                 cx,

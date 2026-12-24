@@ -5,6 +5,8 @@ use futures::channel::mpsc::UnboundedSender;
 use gpui_kit::http_client::{AsyncBody, HttpClient, Method, Request, Response};
 use serde::{Deserialize, de::DeserializeOwned};
 
+use crate::language::same_language;
+
 use super::types::{
     ExternalSubtitle, Item, Kind, Library, PlaybackItem, Segment, SegmentKind, Session, Sort,
     StreamInfo, ticks_to_seconds,
@@ -455,7 +457,7 @@ fn embedded_text_subtitle(
         .find(|s| s.kind == "Subtitle" && !s.is_external && s.index == ff_index)
         .filter(|s| s.is_text_subtitle_stream)
         .filter(|s| match (s.language.as_deref(), lang) {
-            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            (Some(a), Some(b)) => same_language(a, b),
             _ => true,
         })
         .map(|s| s.index)
@@ -504,6 +506,8 @@ mod tests {
         .unwrap();
         assert_eq!(embedded_text_subtitle(&streams, 2, Some("ENG")), Some(2));
         assert_eq!(embedded_text_subtitle(&streams, 2, None), Some(2));
+        // mpv and the server may name one language differently
+        assert_eq!(embedded_text_subtitle(&streams, 2, Some("en")), Some(2));
         assert_eq!(embedded_text_subtitle(&streams, 4, Some("fre")), Some(4));
         // the indexes disagree on what this track is
         assert_eq!(embedded_text_subtitle(&streams, 2, Some("fre")), None);

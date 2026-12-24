@@ -5,6 +5,7 @@ use gpui_kit::Context;
 
 use crate::config::TrackKey;
 use crate::jellyfin::Stream;
+use crate::language::same_language;
 use crate::mpv::{Track, TrackKind};
 
 use super::PlayerView;
@@ -366,13 +367,16 @@ pub(super) fn track_by_lang(tracks: &[Track], kind: TrackKind, lang: Option<&str
     let lang = lang?;
     tracks
         .iter()
-        .find(|t| {
-            t.kind == kind
-                && t.lang
-                    .as_deref()
-                    .is_some_and(|l| crate::settings::same_language(l, lang))
-        })
+        .find(|t| t.kind == kind && t.lang.as_deref().is_some_and(|l| same_language(l, lang)))
         .map(|t| t.id)
+}
+
+/// Two tracks' language tags, either of which may be missing.
+fn same_tag(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => same_language(a, b),
+        (a, b) => a == b,
+    }
 }
 
 fn track_key(track: &Track, tracks: &[Track], source_indexes: bool) -> TrackKey {
@@ -382,7 +386,7 @@ fn track_key(track: &Track, tracks: &[Track], source_indexes: bool) -> TrackKey 
                 && other.kind == track.kind
                 && other.external.is_some() == track.external.is_some()
                 && other.title == track.title
-                && other.lang == track.lang
+                && same_tag(other.lang.as_deref(), track.lang.as_deref())
         })
     });
     TrackKey {
@@ -407,7 +411,9 @@ pub(super) fn find_track(
             return track.ff_index == Some(index);
         }
         // Language alone cannot distinguish commentary, forced or alternate tracks.
-        key.title.is_some() && track.title == key.title && track.lang == key.lang
+        key.title.is_some()
+            && track.title == key.title
+            && same_tag(track.lang.as_deref(), key.lang.as_deref())
     });
     let id = matches.next()?.id;
     matches.next().is_none().then_some(id)

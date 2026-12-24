@@ -514,15 +514,44 @@ pub fn user_config_path() -> std::path::PathBuf {
 /// The user's mpv.conf text (Settings), empty when there is none. `Err` when it can't
 /// be read, and so must not be saved over.
 pub fn user_config() -> std::io::Result<String> {
-    match std::fs::read_to_string(user_config_path()) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        result => result,
+    read_config(&user_config_path())
+}
+
+/// Why mpv.conf was not saved.
+#[derive(Debug)]
+pub enum SaveError {
+    /// The file no longer holds what the edit started from; this is what it holds now.
+    Changed(String),
+    Io(std::io::Error),
+}
+
+impl From<std::io::Error> for SaveError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
     }
 }
 
-/// Saves the user's mpv.conf; blank text removes it, so mpv runs on its defaults.
-pub fn save_user_config(text: &str) -> std::io::Result<()> {
-    save_user_config_to(user_config_path(), text)
+/// Saves the user's mpv.conf over `base`, the text the edit started from, so another
+/// program's changes are not lost. Blank text removes it, so mpv runs on its defaults.
+pub fn save_user_config(text: &str, base: &str) -> Result<(), SaveError> {
+    replace_user_config(user_config_path(), text, base)
+}
+
+fn replace_user_config(path: std::path::PathBuf, text: &str, base: &str) -> Result<(), SaveError> {
+    // read again: one that has become unreadable must not be saved over either
+    let current = read_config(&path)?;
+    if current != base && current != text {
+        return Err(SaveError::Changed(current));
+    }
+    Ok(save_user_config_to(path, text)?)
+}
+
+/// The file's text, empty when there is none.
+fn read_config(path: &std::path::Path) -> std::io::Result<String> {
+    match std::fs::read_to_string(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        result => result,
+    }
 }
 
 fn save_user_config_to(path: std::path::PathBuf, text: &str) -> std::io::Result<()> {
@@ -861,6 +890,30 @@ mod tests {
         save(" \n").unwrap();
         assert!(!path.exists());
         save("").unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn user_config_changed_or_unreadable_since_it_was_read_is_not_saved_over() {
+        let dir = temp_dir();
+        let path = dir.join("mpv.conf");
+        let save = |text: &str, base: &str| replace_user_config(path.clone(), text, base);
+        let read = || std::fs::read_to_string(&path).unwrap();
+
+        save("mine=1", "").unwrap();
+        std::fs::write(&path, "theirs=1").unwrap();
+        for text in ["mine=2", " "] {
+            let refused = save(text, "mine=1").unwrap_err();
+            assert!(matches!(refused, SaveError::Changed(now) if now == "theirs=1"));
+            assert_eq!(read(), "theirs=1");
+        }
+        // already holding the edit is not a conflict
+        save("theirs=1", "mine=1").unwrap();
+
+        // no longer text: what it holds can't be shown or kept by the edit
+        std::fs::write(&path, [0xff, 0xfe]).unwrap();
+        assert!(matches!(save("mine=2", "theirs=1"), Err(SaveError::Io(_))));
+        assert_eq!(std::fs::read(&path).unwrap(), [0xff, 0xfe]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

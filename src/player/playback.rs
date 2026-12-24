@@ -945,6 +945,54 @@ mod tests {
     }
 
     #[test]
+    fn a_load_owes_stopped_or_its_encoder_and_watched_only_when_finished() {
+        let (seen_tx, seen) = channel::<Request>();
+        let server = scripted_server(move |request| {
+            seen_tx.send(request.clone()).unwrap();
+            (204, String::new())
+        });
+        let (api, _expired) = api_for(&server);
+        let no_wait = |_| futures::future::ready(());
+        let sent = |route: Route, stopped: Option<(f64, bool)>, played: bool| {
+            let mut load = item("a");
+            Arc::get_mut(&mut load).unwrap().stream.route = route;
+            let teardown = Teardown {
+                item: load,
+                ended: None,
+                stopped,
+                played,
+            };
+            futures::executor::block_on(teardown.run(&api, &no_wait, Duration::ZERO)).unwrap();
+            seen.try_iter()
+                .map(|request| {
+                    let target = request.target.split('?').next().unwrap_or_default();
+                    format!("{} {target}", request.method)
+                })
+                .collect::<Vec<_>>()
+        };
+        let server_route = Route::Server(Conversion::Video);
+        let (stopped, release) = (
+            "POST /Sessions/Playing/Stopped",
+            "DELETE /Videos/ActiveEncodings",
+        );
+
+        // never started: no made-up report, but the server's job is released, twice
+        // in case it registered one late
+        assert!(sent(Route::DirectPlay, None, false).is_empty());
+        assert_eq!(sent(server_route, None, false), [release, release]);
+        // started: Stopped, which also ends the job
+        assert_eq!(sent(Route::DirectPlay, Some((1., false)), false), [stopped]);
+        let mut ended = sent(server_route, Some((1., false)), false);
+        ended.sort();
+        assert_eq!(ended, [release, stopped]);
+        // finished: also marked watched
+        assert_eq!(
+            sent(Route::DirectPlay, Some((1., false)), true),
+            [stopped, "POST /Users/user/PlayedItems/a"]
+        );
+    }
+
+    #[test]
     fn a_slow_failing_server_keeps_load_order_and_strands_nothing() {
         let (seen_tx, seen) = channel::<Request>();
         let (release, held) = channel::<()>();

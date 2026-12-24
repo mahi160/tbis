@@ -16,6 +16,7 @@ mod fonts;
 mod freshness;
 mod home;
 mod jellyfin;
+mod language;
 mod library;
 mod log;
 mod login;

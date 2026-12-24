@@ -1,9 +1,12 @@
 use anyhow::Result;
-use futures::AsyncReadExt as _;
 use gpui_kit::http_client::{AsyncBody, Request};
 
 use super::Api;
 use super::types::{Item, Kind, Person, PlaybackItem, TrickplayInfo};
+use crate::body::read_limited;
+
+/// One artwork, scrub tile or subtitle file: far above any real one.
+const MAX_ASSET: u64 = 32 << 20;
 
 impl Api {
     /// One sprite-sheet tile (a grid of `info.tile_width`x`info.tile_height` thumbnails).
@@ -64,13 +67,7 @@ impl Api {
             .uri(url)
             .header("Authorization", self.auth_header())
             .body(AsyncBody::empty())?;
-        let mut bytes = Vec::new();
-        self.send(request)
-            .await?
-            .into_body()
-            .read_to_end(&mut bytes)
-            .await?;
-        Ok(bytes)
+        Ok(read_limited(self.send(request).await?, MAX_ASSET).await?)
     }
 
     /// Full-width backdrop art for detail pages.
