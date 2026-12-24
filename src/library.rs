@@ -9,7 +9,7 @@ use crate::components::OnClick;
 use crate::components::browse::{self, Cursor, Key, step};
 use crate::components::button::menu_button;
 use crate::components::card::{CardSlot, poster_card};
-use crate::components::image_cache::{LruImages, lru_images};
+use crate::components::image_cache::{LruImages, cached_images};
 use crate::components::layout::{counted_title, grid_row, grow, header_row, poster_columns};
 use crate::components::menu::choice_menu;
 use crate::components::status::{Placeholder, Status, error_banner, full_status};
@@ -431,30 +431,28 @@ impl Render for LibraryView {
         } else {
             let rows = self.items.len().div_ceil(self.columns);
             // the view owns the cache, so returning to this tab shows posters at once
-            image_cache(lru_images(&self.images))
-                .flex_1()
-                .min_h_0()
+            cached_images(
+                &self.images,
+                browse::group("library-browse", &self.cursor, {
+                    let this = cx.entity().downgrade();
+                    move |key, _, cx| {
+                        this.update(cx, |this, cx| this.key(key, cx)).ok();
+                    }
+                })
+                .size_full()
                 .child(
-                    browse::group("library-browse", &self.cursor, {
-                        let this = cx.entity().downgrade();
-                        move |key, _, cx| {
-                            this.update(cx, |this, cx| this.key(key, cx)).ok();
-                        }
-                    })
+                    uniform_list(
+                        "library-grid",
+                        rows,
+                        cx.processor(|this, range, window, cx| this.render_rows(range, window, cx)),
+                    )
                     .size_full()
-                    .child(
-                        uniform_list(
-                            "library-grid",
-                            rows,
-                            cx.processor(|this, range, window, cx| {
-                                this.render_rows(range, window, cx)
-                            }),
-                        )
-                        .size_full()
-                        .track_scroll(&self.scroll),
-                    ),
-                )
-                .into_any_element()
+                    .track_scroll(&self.scroll),
+                ),
+            )
+            .flex_1()
+            .min_h_0()
+            .into_any_element()
         };
 
         let retry: OnClick = Box::new(cx.listener(|this, _, _, cx| this.refresh(cx)));

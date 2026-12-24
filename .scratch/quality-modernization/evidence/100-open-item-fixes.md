@@ -62,12 +62,23 @@ The tests marked "added later" each fail with their fix disabled. The one for 34
 - 21: a capped request opens the static file only when the server allows Direct Play.
 - 22: an offer for another media source is an error, not a fallback.
 
+## Live run after 0.13.0
+
+Worked: Quick Connect; a failed preference save (reported, file untouched); reset all settings; intro skip (server reply faked); media key pause and resume; audio language matching; search errors with per-section Retry; quit during playback while the server held the "stopped" report for 20 s (app gone in under 1 s, report delivered).
+
+Two faults found and fixed, each with a test:
+
+- With a subtitle file numbered ahead of the embedded tracks, a track picked in a conversion came back as its neighbour in Original quality. Jellyfin counts the files beside the video and mpv does not. About 290 films and episodes on the test server have that numbering.
+- A conversion asked for no audio track, so it played the server's default whatever had been picked or preferred.
+
 ## Still open
 
 - **No automated test:** 34 (6), reduced motion, Hero dot focus.
-- **Not tried live:** asset cap, reduced motion, dropping logged-out searches, language matching, Hero with no art, countdown after a reload, Now Playing and media keys, Quick Connect, segment skip, search failure, subtitle burn-in and transcode sidecars, long-operation saves and save failures.
+- **Not tried live:** asset cap, reduced motion, dropping logged-out searches, Hero with no art, countdown after a reload, the system's Now Playing panel, subtitle shortcuts in a conversion, saves during a long operation.
 - **Needs a platform:** Linux and Windows app runs (deferred); a real update from an installed release, with relaunch, on macOS and Windows.
-- **Needs measurements:** 81, and the on-screen half of 80 (retained memory, time to posters). Paging (82) waits on them; 83 records what is measured. Posters loaded by `img()` are uncapped.
+- **Measurements:** 80 and 81 are recorded in 83. Paging (82) has not been decided from them. Posters loaded by `img()` are uncapped.
+- **Server limit:** one film's image subtitle track declares no canvas size, and the server's conversion draws it off-screen. The app requested the right track, and Original quality shows it.
+- **One audio track in a conversion:** changing audio needs Original quality first.
 - **Owner's calls, made after 0.13.0:**
   - Signing key (92): set up.
   - Legacy track memory (10): fixed. The ownerless map of older versions is no longer read and goes at the next save. Picks that 0.12.0 or 0.13.0 already moved to an account stay, since they can't be told apart.

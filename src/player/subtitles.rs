@@ -6,7 +6,7 @@
 //! given) follow.
 
 use crate::config::{LanguagePref, TrackPrefs};
-use crate::jellyfin::{PlaybackItem, SubtitleStream};
+use crate::jellyfin::{PlaybackItem, ServerStream};
 use crate::mpv::{Track, TrackKind};
 
 use super::tracks::{find_track, indexed, track_by_lang};
@@ -60,7 +60,7 @@ pub(super) fn burn_in(
     let streams = item.subtitle_streams();
     let tracks: Vec<Track> = (1..)
         .zip(&streams)
-        .map(|(id, stream)| track(id, stream, false))
+        .map(|(id, stream)| track(TrackKind::Subtitle, id, stream, false))
         .collect();
     let index = match wanted(&tracks, item, prefs, preferred) {
         Some(id) => id.and_then(|id| burnable(item, id)),
@@ -107,23 +107,30 @@ pub(super) fn listed(item: &PlaybackItem, mut tracks: Vec<Track>) -> Vec<Track> 
     let own = (1..)
         .zip(item.subtitle_streams())
         .filter(|(_, s)| !s.external)
-        .map(|(id, stream)| track(id, &stream, drawn == Some(stream.index)));
+        .map(|(id, stream)| {
+            track(
+                TrackKind::Subtitle,
+                id,
+                &stream,
+                drawn == Some(stream.index),
+            )
+        });
     tracks.splice(0..0, own);
     tracks
 }
 
 /// A stream the server describes, as list entry `id`.
-fn track(id: i64, stream: &SubtitleStream, selected: bool) -> Track {
+pub(super) fn track(kind: TrackKind, id: i64, stream: &ServerStream, selected: bool) -> Track {
     Track {
         id,
-        kind: TrackKind::Subtitle,
+        kind,
         label: stream.title.clone(),
         title: stream.name.clone(),
         selected,
         secondary: false,
         lang: stream.lang.clone(),
         external: stream.external.then(String::new),
-        ff_index: (!stream.external).then_some(stream.index),
+        ff_index: stream.file_index,
     }
 }
 
@@ -172,7 +179,8 @@ mod tests {
         let burn = |prefs: &TrackPrefs, preferred: &LanguagePref| burn_in(&item, prefs, preferred);
 
         assert_eq!(burn(&TrackPrefs::default(), &none), Some(2));
-        assert_eq!(burn(&picked(Some(3), "ara", false), &none), Some(3));
+        // a pick holds the file's own number: the sidecar puts the server one ahead
+        assert_eq!(burn(&picked(Some(2), "ara", false), &none), Some(3));
         assert_eq!(burn(&picked(None, "eng", false), &none), None);
         // the sidecar is mpv's to show, so nothing is drawn over it
         assert_eq!(burn(&picked(Some(0), "fre", true), &none), None);
@@ -214,6 +222,9 @@ mod tests {
             ]
         );
 
+        // the numbers mpv will use in Direct Play, which a pick is remembered by
+        assert_eq!(tracks[0].ff_index, Some(1));
+        assert_eq!(tracks[1].ff_index, Some(2));
         assert_eq!(burnable(&item, 2), Some(3));
         assert_eq!(burnable(&item, 3), None);
         assert_eq!(mpv_id(&item, Some(2)), None);

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crate::components::browse::{self, Cursor, Key, Move, reveal_child, step};
 use crate::components::button::{GhostState as _, VegaSize as _, icon_button};
 use crate::components::hero::HeroPlaceholder;
-use crate::components::image_cache::{LruImages, lru_images};
+use crate::components::image_cache::{LruImages, cached_images};
 use crate::components::layout::{rows_page, scroll_row};
 use crate::components::row::{failed_row, paged_row};
 use crate::components::status::{Placeholder, Status, error_banner, full_status};
@@ -809,16 +809,16 @@ impl Render for HomeView {
         }
         self.rows = states;
         // the view owns the cache, so returning to Home shows images at once
-        image_cache(lru_images(&self.images))
-            .size_full()
-            .child(
-                rows_page("home")
-                    .track_scroll(&self.page_scroll)
-                    .children(placeholder)
-                    .children(hero)
-                    .children(drawn),
-            )
-            .into_any_element()
+        cached_images(
+            &self.images,
+            rows_page("home")
+                .track_scroll(&self.page_scroll)
+                .children(placeholder)
+                .children(hero)
+                .children(drawn),
+        )
+        .size_full()
+        .into_any_element()
     }
 }
 

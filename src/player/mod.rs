@@ -29,7 +29,7 @@ pub use crate::components::subtitle_sync::{
 };
 use crate::components::video::InfoGroup;
 use crate::config::{Config, LanguagePref, TrackPrefs};
-use crate::jellyfin::{Api, Item, PlaybackItem, Report};
+use crate::jellyfin::{Api, Item, Picks, PlaybackItem, Report};
 use crate::mpv::{BenchAction, Mpv, VideoSize};
 use crate::now_playing::{NowPlaying, RemoteCommand};
 use crate::platform::cursor::hide as hide_cursor;
@@ -383,8 +383,11 @@ impl PlayerView {
         let max_mbps = self.max_bitrate_mbps;
         let (prefs, preferred) = (self.track_prefs.clone(), self.language.clone());
         self.playback._load = cx.spawn(async move |this, cx| {
-            let burn = |item: &PlaybackItem| subtitles::burn_in(item, &prefs, &preferred);
-            let result = api.playback_item(&item_id, max_mbps, burn).await;
+            let picks = |item: &PlaybackItem| Picks {
+                audio: tracks::converted_audio(item, &prefs, &preferred),
+                subtitle: subtitles::burn_in(item, &prefs, &preferred),
+            };
+            let result = api.playback_item(&item_id, max_mbps, picks).await;
             let Ok(item) = &result else {
                 this.update(cx, |this, cx| this.start(result, start_at, cx))
                     .ok();
