@@ -168,7 +168,11 @@ This is a build and test check, not verification of playback on a Linux desktop.
 
 ## Releases
 
-Pushing to the `prod` branch (or deliberately dispatching Release on `prod`) runs `.github/workflows/release.yml`. It first tags the next version and creates the GitHub release, then builds macOS, Windows and Linux in parallel from that same revision. Each platform attaches its download (macOS also its GPL source archive) as soon as its own build succeeds, so a failing platform doesn't hold back the others; rerun its job to attach it later. The updater skips any release that doesn't have its platform's download yet. The version is bumped from the commit messages since the last release:
+Pushing to the `prod` branch (or deliberately dispatching Release on `prod`) runs `.github/workflows/release.yml`. It works out the next version, then builds macOS, Windows and Linux in parallel from that one revision. Only when all three succeed does it sign the macOS and Windows zips, push the tag and publish the release with every download (macOS also its GPL source archive).
+
+The app installs an update only if its `.sig` matches `assets/update-public-key.hex`. `scripts/sign-release.sh` signs with the private key in the `TBIS_UPDATE_SIGNING_KEY` secret; `.scratch/setup-update-signing.sh` creates the pair. Keep a copy of the private key: installed apps can't update to a release signed with any other.
+
+The version is bumped from the commit messages since the last release:
 
 - a breaking change (`feat!:` or `BREAKING CHANGE`) bumps the major version
 - any `feat:` commit bumps the minor version

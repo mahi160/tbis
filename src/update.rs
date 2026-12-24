@@ -1,6 +1,8 @@
 //! Self-update from GitHub Releases (built by .github/workflows/release.yml):
 //! find a newer release, download the zip for this OS, check it against the SHA-256
-//! GitHub records for the asset, swap it in for the running app, and relaunch.
+//! GitHub records for the asset (catches corruption) and the signature made with the
+//! tbis release key (catches a replaced release), swap it in for the running app, and
+//! relaunch.
 //! macOS swaps the `tbis.app` bundle; Windows renames the running files aside in-process
 //! (`bundle`). Linux has no self-update: `installed` is `None`. Only works when running
 //! from an installed bundle.
@@ -9,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, ensure};
+use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 use gpui_kit::http_client::{HttpClient, HttpRequestExt as _, RedirectPolicy, Request};
 use sha2::{Digest as _, Sha256};
 
@@ -59,7 +62,16 @@ pub struct Update {
     size: u64,
     /// SHA-256 of the zip, as recorded by GitHub.
     sha256: [u8; 32],
+    /// The name the release workflow signs for this version and platform, so another
+    /// release's zip served as this one doesn't verify.
+    signed_name: String,
+    signature_url: String,
 }
+
+/// The public half of the key releases are signed with (scripts/sign-release.sh).
+const PUBLIC_KEY: &str = include_str!("../assets/update-public-key.hex");
+/// An Ed25519 signature.
+const SIGNATURE_LEN: u64 = 64;
 
 /// Far above a hundred releases with the longest notes GitHub allows.
 const MAX_LISTING: u64 = 32 << 20;
@@ -128,7 +140,17 @@ fn pick(releases: Vec<Release>, current: &str, suffix: Option<&str>) -> Result<O
         .into_iter()
         .find(|(_, release)| release.assets.iter().any(|a| a.name.ends_with(suffix)))
         .with_context(|| format!("no newer release has a download ending in {suffix}"))?;
-    let asset = select_asset(release.assets, suffix)?;
+    let version = release.tag_name.trim_start_matches('v').to_string();
+    let (signatures, assets): (Vec<_>, Vec<_>) = release
+        .assets
+        .into_iter()
+        .partition(|asset| asset.name.ends_with(".sig"));
+    let asset = select_asset(assets, suffix)?;
+    let signature = format!("{}.sig", asset.name);
+    let signature = signatures
+        .into_iter()
+        .find(|asset| asset.name == signature)
+        .with_context(|| format!("release {version} is not signed"))?;
     let digest = asset.digest.context("release has no SHA-256 checksum")?;
     let sha256 = parse_checksum(digest.strip_prefix("sha256:").unwrap_or(&digest))?;
     ensure!(
@@ -138,7 +160,9 @@ fn pick(releases: Vec<Release>, current: &str, suffix: Option<&str>) -> Result<O
     let mut notes = release.body.unwrap_or_default();
     notes.truncate(notes.floor_char_boundary(MAX_NOTES));
     Ok(Some(Update {
-        version: release.tag_name.trim_start_matches('v').to_string(),
+        signed_name: format!("tbis-{version}{suffix}"),
+        signature_url: signature.browser_download_url,
+        version,
         notes,
         page: format!(
             "https://github.com/{REPO}/releases/tag/{}",
@@ -185,6 +209,19 @@ fn verify_checksum(bytes: &[u8], expected: &[u8; 32]) -> Result<()> {
     Ok(())
 }
 
+/// Rejects a zip the release workflow did not sign as `name`. What is signed is the
+/// line `shasum -a 256` prints for it.
+fn verify_signature(zip: &[u8], name: &str, signature: &[u8], public_key: &str) -> Result<()> {
+    let key = parse_checksum(public_key.trim()).context("this build's update key is invalid")?;
+    let digest: String = Sha256::digest(zip)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    UnparsedPublicKey::new(&ED25519, key)
+        .verify(format!("{digest}  {name}\n").as_bytes(), signature)
+        .map_err(|_| anyhow!("the download isn't signed by tbis, so it was not installed"))
+}
+
 /// `x.y.z` of a tag, with or without its `v`.
 fn version(tag: &str) -> Option<(u64, u64, u64)> {
     let mut parts = tag
@@ -200,25 +237,39 @@ fn version(tag: &str) -> Option<(u64, u64, u64)> {
 /// is only replaced once the new one is fully in place.
 pub async fn install(http: Arc<dyn HttpClient>, update: &Update) -> Result<()> {
     let installed = installed().ok_or_else(unavailable)?;
-    let response = http
-        .get(&update.url, Default::default(), true)
+    let zip = download(http, update, PUBLIC_KEY).await?;
+    installed.install(&zip)
+}
+
+/// The release zip, once it is both what GitHub recorded and what tbis signed.
+async fn download(http: Arc<dyn HttpClient>, update: &Update, public_key: &str) -> Result<Vec<u8>> {
+    // first: it is tiny, and there is no point fetching a zip that can't be checked
+    let signature = fetch(&http, &update.signature_url, SIGNATURE_LEN)
         .await
-        .context("download failed")?;
-    ensure!(
-        response.status().is_success(),
-        "download failed: HTTP {}",
-        response.status().as_u16()
-    );
-    let zip = read_limited(response, update.size)
+        .context("could not download the update's signature")?;
+    let zip = fetch(&http, &update.url, update.size)
         .await
         .context("download failed")?;
     verify_checksum(&zip, &update.sha256)?;
-    installed.install(&zip)
+    verify_signature(&zip, &update.signed_name, &signature, public_key)?;
+    Ok(zip)
+}
+
+async fn fetch(http: &Arc<dyn HttpClient>, url: &str, limit: u64) -> Result<Vec<u8>> {
+    let response = http.get(url, Default::default(), true).await?;
+    ensure!(
+        response.status().is_success(),
+        "HTTP {}",
+        response.status().as_u16()
+    );
+    Ok(read_limited(response, limit).await?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::executor::block_on;
+    use gpui_kit::http_client::{FakeHttpClient, Response};
 
     fn asset(name: &str) -> Asset {
         Asset {
@@ -229,14 +280,101 @@ mod tests {
         }
     }
 
+    /// A published release: each of `assets` with its signature beside it.
     fn release(tag: &str, assets: &[&str]) -> Release {
         Release {
             tag_name: tag.into(),
             prerelease: false,
             draft: false,
             body: Some(format!("notes for {tag}")),
-            assets: assets.iter().copied().map(asset).collect(),
+            assets: assets
+                .iter()
+                .flat_map(|name| [asset(name), asset(&format!("{name}.sig"))])
+                .collect(),
         }
+    }
+
+    // Made by scripts/sign-release.sh with a throwaway key: a file holding `release zip`,
+    // signed as tbis-1.2.3-macos-arm64.zip.
+    const KEY: &str = "3dfddcc1d077b2528e1c1589063aaf30df0ce958fea3641c986da363a611edd1\n";
+    const SIGNATURE: &str = "197139463597721d6efd1739bff9eb171d5bf0de9a113b4b5efaec2dc52dab12\
+                             f72d49f7f6247009a1ea3758c0610d04e221cf1ec6efd734e2ebd205804afe07";
+
+    fn signature() -> Vec<u8> {
+        (0..SIGNATURE.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&SIGNATURE[at..at + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// Downloads release 1.2.3 from a server holding `zip`, whose checksum GitHub
+    /// records correctly, and `signature`.
+    fn downloaded(zip: &'static [u8], signature: Option<Vec<u8>>) -> Result<Vec<u8>> {
+        let http = FakeHttpClient::create(move |request| {
+            let found = if request.uri().path().ends_with(".sig") {
+                signature.clone()
+            } else {
+                Some(zip.to_vec())
+            };
+            async move {
+                let status = if found.is_some() { 200 } else { 404 };
+                let body = found.unwrap_or_default().into();
+                Ok(Response::builder().status(status).body(body)?)
+            }
+        });
+        let update = Update {
+            version: "1.2.3".into(),
+            notes: String::new(),
+            page: String::new(),
+            url: "https://example.com/tbis-1.2.3-macos-arm64.zip".into(),
+            size: 64,
+            sha256: Sha256::digest(zip).into(),
+            signed_name: "tbis-1.2.3-macos-arm64.zip".into(),
+            signature_url: "https://example.com/tbis-1.2.3-macos-arm64.zip.sig".into(),
+        };
+        block_on(download(http, &update, KEY))
+    }
+
+    #[test]
+    fn a_zip_the_release_script_signed_is_accepted() {
+        let zip = downloaded(b"release zip", Some(signature())).unwrap();
+        assert_eq!(zip, b"release zip");
+    }
+
+    #[test]
+    fn a_replaced_or_unsigned_download_is_refused() {
+        // the checksum matches, as it does when the release itself was replaced
+        assert!(downloaded(b"release zap", Some(signature())).is_err());
+        assert!(downloaded(b"release zip", None).is_err());
+        assert!(downloaded(b"release zip", Some(Vec::new())).is_err());
+    }
+
+    #[test]
+    fn a_signature_holds_for_its_own_version_and_platform_only() {
+        let verified = |name| verify_signature(b"release zip", name, &signature(), KEY);
+        assert!(verified("tbis-1.2.3-macos-arm64.zip").is_ok());
+        assert!(verified("tbis-9.0.0-macos-arm64.zip").is_err());
+        assert!(verified("tbis-1.2.3-windows-x86_64.zip").is_err());
+        // what pick asks for is that name
+        let release = release("v1.2.3", &["tbis-1.2.3-macos-arm64.zip"]);
+        let update = pick(vec![release], "0.9.0", Some("-macos-arm64.zip"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(update.signed_name, "tbis-1.2.3-macos-arm64.zip");
+    }
+
+    #[test]
+    fn the_embedded_key_is_a_public_key() {
+        assert!(parse_checksum(PUBLIC_KEY.trim()).is_ok());
+    }
+
+    #[test]
+    fn a_newer_release_without_a_signature_is_not_offered() {
+        let mut unsigned = release("v1.0.0", &["tbis-mac.zip"]);
+        unsigned
+            .assets
+            .retain(|asset| !asset.name.ends_with(".sig"));
+        assert!(picked(vec![unsigned]).is_err());
     }
 
     const SUFFIX: Option<&str> = Some("-mac.zip");
@@ -279,9 +417,9 @@ mod tests {
         assert!(picked(vec![release("v1.0.0", &[])]).is_err());
         // two candidates, no checksum, or an absurd size
         assert!(picked(vec![release("v1.0.0", &["a-mac.zip", "b-mac.zip"])]).is_err());
-        let mut unsigned = release("v1.0.0", &["tbis-mac.zip"]);
-        unsigned.assets[0].digest = None;
-        assert!(picked(vec![unsigned]).is_err());
+        let mut unhashed = release("v1.0.0", &["tbis-mac.zip"]);
+        unhashed.assets[0].digest = None;
+        assert!(picked(vec![unhashed]).is_err());
         let mut huge = release("v1.0.0", &["tbis-mac.zip"]);
         huge.assets[0].size = MAX_DOWNLOAD + 1;
         assert!(picked(vec![huge]).is_err());
