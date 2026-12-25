@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 use crate::components::browse::{self, Cursor, Key, Move, reveal_child, step};
 use crate::components::button::{GhostState as _, VegaSize as _, icon_button};
 use crate::components::hero::HeroPlaceholder;
-use crate::components::image_cache::{LruImages, cached_images};
 use crate::components::layout::{rows_page, scroll_row};
 use crate::components::row::{failed_row, paged_row};
 use crate::components::status::{Placeholder, Status, error_banner, full_status};
@@ -24,8 +23,6 @@ mod hero;
 use hero::{Carousel, HERO_SLIDES};
 
 const PER_ROW: usize = 24;
-// four rows of up to 24 cards, with room to scroll back
-const IMAGES_KEPT: usize = 120;
 const PAGE_ANIMATION: Duration = Duration::from_millis(350);
 /// One independently loaded part of Home. It keeps its data while reloading and after
 /// a failed reload.
@@ -138,8 +135,6 @@ pub struct HomeView {
     paging: Option<Paging>,
     /// Loaded once every section has answered without an error.
     freshness: Freshness,
-    /// Lives with the view so its images survive pages drawn on top.
-    images: Entity<LruImages>,
     hero: Carousel,
     hero_focus: FocusHandle,
     hero_dots_focus: FocusHandle,
@@ -177,7 +172,6 @@ impl HomeView {
             page_scroll: ScrollHandle::new(),
             paging: None,
             freshness: Freshness::default(),
-            images: cx.new(|cx| LruImages::new(IMAGES_KEPT, cx)),
             hero: Carousel::default(),
             hero_focus: cx.focus_handle(),
             hero_dots_focus: cx.focus_handle(),
@@ -808,17 +802,13 @@ impl Render for HomeView {
             }
         }
         self.rows = states;
-        // the view owns the cache, so returning to Home shows images at once
-        cached_images(
-            &self.images,
-            rows_page("home")
-                .track_scroll(&self.page_scroll)
-                .children(placeholder)
-                .children(hero)
-                .children(drawn),
-        )
-        .size_full()
-        .into_any_element()
+        rows_page("home")
+            .track_scroll(&self.page_scroll)
+            .children(placeholder)
+            .children(hero)
+            .children(drawn)
+            .size_full()
+            .into_any_element()
     }
 }
 

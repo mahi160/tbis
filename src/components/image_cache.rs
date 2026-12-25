@@ -1,5 +1,5 @@
-//! View-owned image cache for poster grids and rows: keeps recently drawn images
-//! when a page is hidden and evicts older images once the cache reaches its limit.
+//! The app's one cache of decoded images: keeps recently drawn ones while their page
+//! is hidden, and lets the longest-unused go once they outgrow a byte budget.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -86,38 +86,89 @@ struct Provider(Entity<LruImages>);
 
 impl ImageCacheProvider for Provider {
     fn provide(&mut self, _window: &mut Window, cx: &mut App) -> AnyImageCache {
-        self.0.update(cx, |cache, _| cache.pass_start = cache.clock);
+        self.0.update(cx, |cache, _| {
+            cache.on_screen = cache.pass_start;
+            cache.pass_start = cache.clock;
+        });
         self.0.clone().into()
     }
 }
 
-/// A view's least-recently-used cache of decoded images.
+/// A least-recently-used cache of decoded images.
 pub struct LruImages {
-    max: usize,
+    /// Decoded bytes to keep; each is held again as graphics memory.
+    budget: usize,
     /// Bumped on every load; an entry's stamp is when it was last drawn.
     clock: u64,
     /// `clock` when the current layout, prepaint or paint pass began.
     pass_start: u64,
+    /// `pass_start` of the pass before: what was drawn since is still on screen.
+    on_screen: u64,
     images: HashMap<u64, (ImageCacheItem, u64)>,
 }
 
 impl LruImages {
-    pub fn new(max: usize, cx: &mut Context<Self>) -> Self {
-        cx.on_release(|this, cx| {
-            for (item, _) in std::mem::take(&mut this.images).into_values() {
-                if let Some(Ok(image)) = item.get() {
-                    cx.drop_image(image, None);
-                }
-            }
-        })
-        .detach();
+    pub fn new(budget: usize, cx: &mut Context<Self>) -> Self {
+        cx.on_release(|this, cx| this.clear(None, cx)).detach();
         Self {
-            max,
+            budget,
             clock: 0,
             pass_start: 0,
+            on_screen: 0,
             images: HashMap::new(),
         }
     }
+
+    /// Lets every image go.
+    pub fn clear(&mut self, mut window: Option<&mut Window>, cx: &mut App) {
+        for (item, _) in std::mem::take(&mut self.images).into_values() {
+            if let Some(Ok(image)) = item.get() {
+                cx.drop_image(image, window.as_deref_mut());
+            }
+        }
+    }
+
+    /// Drops failed loads, so they are tried again when next shown, then the
+    /// longest-unused images until the rest fit the budget. What is on screen stays,
+    /// whatever its size: evicting it would refetch it every frame.
+    fn evict(&mut self, window: &mut Window, cx: &mut App) {
+        let kept = self.on_screen;
+        self.images
+            .retain(|_, (item, used)| *used > kept || !matches!(item.get(), Some(Err(_))));
+        let mut total = 0;
+        let mut idle = Vec::new();
+        for (key, (item, used)) in &self.images {
+            let Some(Ok(image)) = item.get() else {
+                continue;
+            };
+            let size = decoded_bytes(&image);
+            total += size;
+            if *used <= kept {
+                idle.push((*used, *key, size));
+            }
+        }
+        idle.sort_unstable();
+        for (_, key, size) in idle {
+            if total <= self.budget {
+                break;
+            }
+            if let Some((item, _)) = self.images.remove(&key)
+                && let Some(Ok(image)) = item.get()
+            {
+                cx.drop_image(image, Some(window));
+                total -= size;
+            }
+        }
+    }
+}
+
+fn decoded_bytes(image: &RenderImage) -> usize {
+    (0..image.frame_count())
+        .map(|frame| {
+            let size = image.size(frame);
+            size.width.0 as usize * size.height.0 as usize * 4
+        })
+        .sum()
 }
 
 impl ImageCache for LruImages {
@@ -133,20 +184,7 @@ impl ImageCache for LruImages {
             *used = self.clock;
             return item.use_image(window);
         }
-        if self.images.len() >= self.max
-            && let Some(oldest) = self
-                .images
-                .iter()
-                .min_by_key(|(_, (_, used))| *used)
-                // one pass drawing more than `max` images would otherwise evict and
-                // refetch all of them every frame, exhausting the OS's local ports
-                .filter(|(_, (_, used))| *used <= self.pass_start)
-                .map(|(key, _)| *key)
-            && let Some((item, _)) = self.images.remove(&oldest)
-            && let Some(Ok(image)) = item.get()
-        {
-            cx.drop_image(image, Some(window));
-        }
+        self.evict(window, cx);
         let item = ImageCacheItem::new(resource, cx);
         let result = item.use_image(window);
         self.images.insert(key, (item, self.clock));
@@ -180,6 +218,66 @@ mod tests {
         }
     }
 
+    /// A 1x1 GIF: four bytes once decoded.
+    const PIXEL: &[u8] = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff!\xf9\x04\0\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
+
+    /// Draws one image, chosen by the test.
+    struct Single {
+        images: Entity<LruImages>,
+        url: SharedString,
+    }
+
+    impl Render for Single {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            cached_images(&self.images, img(self.url.clone()).size_4()).size_full()
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_longest_unused_images_go_once_the_budget_is_full(cx: &mut TestAppContext) {
+        let fetched = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = fetched.clone();
+        cx.update(|cx| {
+            cx.set_http_client(FakeHttpClient::create(move |request| {
+                let path = request.uri().path().to_string();
+                let failing = path == "/broken";
+                log.lock().unwrap().push(path);
+                async move {
+                    Ok(Response::builder()
+                        .status(if failing { 500 } else { 200 })
+                        .body(PIXEL.to_vec().into())?)
+                }
+            }))
+        });
+        let (view, cx) = cx.add_window_view(|_, cx| Single {
+            // room for two
+            images: cx.new(|cx| LruImages::new(8, cx)),
+            url: "https://jf/a".into(),
+        });
+        let mut show = |url: SharedString| {
+            view.update(cx, |view, cx| {
+                view.url = url;
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        let pages = [
+            "a", "b", "c", "d", "c", "a", "broken", "d", "c", "b", "broken",
+        ];
+        for page in pages {
+            show(format!("https://jf/{page}").into());
+        }
+
+        // `c` stayed, being recently drawn; `a` and `b` had made way and came back; the
+        // failure, long off screen, is tried again
+        assert_eq!(
+            *fetched.lock().unwrap(),
+            [
+                "/a", "/b", "/c", "/d", "/a", "/broken", "/d", "/b", "/broken"
+            ]
+        );
+    }
+
     #[gpui_kit::test]
     fn a_lazy_lists_posters_are_fetched_once_by_their_cache(cx: &mut TestAppContext) {
         let fetches = Arc::new(AtomicUsize::new(0));
@@ -191,7 +289,7 @@ mod tests {
             }))
         });
         cx.add_window_view(|_, cx| Grid {
-            images: cx.new(|cx| LruImages::new(8, cx)),
+            images: cx.new(|cx| LruImages::new(1 << 20, cx)),
         });
         cx.run_until_parked();
 
