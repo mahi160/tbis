@@ -420,6 +420,8 @@ pub struct Stream {
     pub drawn: Option<Option<i64>>,
     /// The audio stream index a capped conversion holds, when the server names it.
     pub audio: Option<i64>,
+    /// The limit in Mbps it was negotiated under; Auto's choice when on Auto.
+    pub cap: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -523,6 +525,11 @@ impl PlaybackItem {
         streams
     }
 
+    /// The playing source's bits per second.
+    pub fn bitrate(&self) -> Option<u64> {
+        self.source()?.bitrate
+    }
+
     /// The subtitle stream the server would pick for this user.
     pub fn default_subtitle_index(&self) -> Option<i64> {
         self.source()?.default_subtitle_stream_index
@@ -586,6 +593,8 @@ impl Fetched {
 pub(super) struct MediaSource {
     pub(super) id: String,
     pub(super) default_subtitle_stream_index: Option<i64>,
+    /// The whole file, in bits per second.
+    bitrate: Option<u64>,
     #[serde(default)]
     pub(super) media_streams: Vec<StreamInfo>,
     #[serde(default)]

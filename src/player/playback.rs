@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::pin;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use futures::channel::{
     mpsc::{self, UnboundedSender},
@@ -12,8 +13,8 @@ use futures::channel::{
 use futures::{FutureExt as _, StreamExt as _};
 use gpui_kit::*;
 
-use crate::config::AutoSkip;
-use crate::jellyfin::{Api, Item, Kind, PlaybackItem, Report, Segment, SegmentKind};
+use crate::config::{AUTO_MBPS, AutoSkip};
+use crate::jellyfin::{Api, Item, Kind, PlaybackItem, Report, Segment, SegmentKind, step_below};
 use crate::mpv::{BenchAction, EndReason, FileEvent, MpvEvent, PlayerEvent, Track};
 
 use super::PlayerView;
@@ -123,6 +124,36 @@ pub(super) const LOAD_FAILED: &str = "This item could not be loaded";
 pub(super) const STOPPED: &str = "Playback stopped";
 
 /// Everything tied to the Episode/Movie currently loaded; replaced whole by
+/// Auto lowers the quality at this many stalls within `STALL_WINDOW`.
+const STALLS: usize = 3;
+const STALL_WINDOW: Duration = Duration::from_secs(120);
+/// Waiting for data this soon after a start or a seek is to be expected.
+const SETTLING: Duration = Duration::from_secs(10);
+
+/// When playback ran out of data, leaving out the waits a start or a seek causes.
+#[derive(Default)]
+pub(super) struct Stalls {
+    /// `None` until the file has started.
+    quiet_until: Option<Instant>,
+    at: VecDeque<Instant>,
+}
+
+impl Stalls {
+    fn settle(&mut self, now: Instant) {
+        self.quiet_until = Some(now + SETTLING);
+    }
+
+    /// Counts a stall at `now`; whether that makes too many.
+    fn one_too_many(&mut self, now: Instant) -> bool {
+        if self.quiet_until.is_none_or(|until| now < until) {
+            return false;
+        }
+        self.at.push_back(now);
+        self.at.retain(|at| now.duration_since(*at) <= STALL_WINDOW);
+        self.at.len() >= STALLS
+    }
+}
+
 /// `Playback::new` on Autoplay so no field can be missed on reset (former bug:
 /// `play_next` cleared 14 fields by hand and skipped `error`).
 pub(super) struct Playback {
@@ -149,6 +180,7 @@ pub(super) struct Playback {
     pub(super) subtitle_readiness: SubtitleReadiness,
     /// mpv's own track list, which `tracks` presents.
     pub(super) mpv_tracks: Vec<Track>,
+    stalls: Stalls,
     /// The conversion's subtitle being fetched, by stream index; dropping it cancels.
     pub(super) fetching: Option<(i64, Task<()>)>,
     /// Reading the stream warned or failed at some point during this load.
@@ -209,6 +241,7 @@ impl Playback {
             retry_timeout: Task::ready(()),
             subtitle_readiness: SubtitleReadiness::default(),
             mpv_tracks: Vec::new(),
+            stalls: Stalls::default(),
             fetching: None,
             read_failed: false,
             finished: false,
@@ -314,11 +347,14 @@ impl PlayerView {
                 self.show_controls(window, cx);
             }
             FileEvent::CoreIdle(idle) => self.core_idle = idle,
+            FileEvent::Seek => self.playback.stalls.settle(Instant::now()),
+            FileEvent::Stalled => self.stalled(cx),
             FileEvent::Tracks(tracks) => {
                 self.tracks_changed(tracks, cx);
                 self.sync_lines(cx);
             }
             FileEvent::FileLoaded => {
+                self.playback.stalls.settle(Instant::now());
                 if !self.playback.started {
                     if let Some(mpv) = &self.mpv {
                         let delay = self
@@ -573,6 +609,31 @@ impl PlayerView {
         prefs.bitrate_set = true;
         prefs.max_bitrate_mbps = mbps;
         self.reload_current(cx);
+    }
+
+    /// On Auto, a connection that keeps running dry gets the next limit down. It never
+    /// goes back up during a play: that would restart the stream to find out.
+    fn stalled(&mut self, cx: &mut Context<Self>) {
+        if self.max_bitrate_mbps != Some(AUTO_MBPS)
+            || !self.playback.stalls.one_too_many(Instant::now())
+        {
+            return;
+        }
+        let Some(item) = &self.playback.item else {
+            return;
+        };
+        let playing = (item.stream.cap)
+            .map(|mbps| u64::from(mbps) * 1_000_000)
+            .or(item.bitrate());
+        let Some(mbps) = playing.and_then(step_below) else {
+            return;
+        };
+        self.api.assume_link(mbps);
+        self.reload_current(cx);
+        self.flash(
+            format!("Slow connection: quality lowered to {mbps} Mbps"),
+            cx,
+        );
     }
 
     /// Restarts the current item in a fresh session from where it is (else its start
@@ -908,6 +969,29 @@ mod tests {
                 Queued::Flushed(_) => "flush".into(),
             })
             .collect()
+    }
+
+    #[test]
+    fn auto_counts_only_stalls_a_start_or_seek_does_not_explain() {
+        let start = std::time::Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        let mut stalls = super::Stalls::default();
+        // still opening
+        assert!(!stalls.one_too_many(at(1)));
+        stalls.settle(at(2));
+        for second in [5, 8, 11] {
+            assert!(!stalls.one_too_many(at(second)), "{second}");
+        }
+        stalls.settle(at(20));
+        for (second, too_many) in [(25, false), (40, false), (50, false), (60, true)] {
+            assert_eq!(stalls.one_too_many(at(second)), too_many, "{second}");
+        }
+        // far apart, they are hiccups
+        let mut stalls = super::Stalls::default();
+        stalls.settle(at(0));
+        for second in [100, 300, 500, 700] {
+            assert!(!stalls.one_too_many(at(second)));
+        }
     }
 
     #[test]

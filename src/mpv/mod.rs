@@ -77,6 +77,10 @@ pub enum FileEvent {
     /// Audio and subtitle tracks of the current file.
     Tracks(Vec<Track>),
     SubtitleAdded(Result<(), String>),
+    /// A seek began, the player's own or the resume jump.
+    Seek,
+    /// Playback ran out of data and is waiting for more.
+    Stalled,
 }
 
 /// Why a file ended, read from mpv's end reason and the file's own log lines.
@@ -651,7 +655,6 @@ impl Handle {
         // hwdec-current is known only once the decoder is up; first thing any stutter
         // report needs.
         let bench_properties = [
-            ("paused-for-cache", mpv_format_MPV_FORMAT_FLAG),
             ("frame-drop-count", mpv_format_MPV_FORMAT_INT64),
             ("decoder-frame-drop-count", mpv_format_MPV_FORMAT_INT64),
         ];
@@ -661,6 +664,7 @@ impl Handle {
             ("duration", mpv_format_MPV_FORMAT_DOUBLE),
             ("pause", mpv_format_MPV_FORMAT_FLAG),
             ("core-idle", mpv_format_MPV_FORMAT_FLAG),
+            ("paused-for-cache", mpv_format_MPV_FORMAT_FLAG),
             ("volume", mpv_format_MPV_FORMAT_DOUBLE),
             ("mute", mpv_format_MPV_FORMAT_FLAG),
             ("track-list", mpv_format_MPV_FORMAT_NONE),

@@ -634,7 +634,8 @@ impl SettingsView {
         )
         .description(
             "Files above the limit are transcoded by the server; Original plays the file \
-             itself. Applies from the next playback; the Player can change it per session.",
+             itself, and Auto picks the limit your connection keeps up with. Applies from \
+             the next playback; the Player can change it per session.",
         );
         SettingGroup::new().title("Streaming").items([cap])
     }

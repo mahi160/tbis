@@ -2,9 +2,11 @@
 //! approves for an item's own file, and how that play is reported and torn down.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
-use gpui_kit::http_client::Method;
+use futures::AsyncReadExt as _;
+use gpui_kit::http_client::{AsyncBody, Method, Request};
 use serde::Deserialize;
 
 use super::api::Api;
@@ -12,6 +14,32 @@ use super::types::{
     Conversion, PlaybackItem, Report, Route, Stream, normalize_id, seconds_to_ticks,
 };
 use super::{Picks, read_json};
+use crate::config::AUTO_MBPS;
+
+/// The limits Auto chooses among, in Mbps, highest first.
+const STEPS: [u32; 5] = [40, 20, 10, 4, 2];
+/// How long a measured connection speed is trusted.
+const LINK_KNOWN_FOR: Duration = Duration::from_secs(600);
+/// How long a connection is measured for, at most: it delays the start.
+const PROBE: Duration = Duration::from_millis(1500);
+
+/// The limit for a file of `file` bits per second over a connection of `link`: none when
+/// the file fits with room to spare, else the highest step using at most four fifths.
+fn fitting(file: u64, link: u64) -> Option<u32> {
+    if file.saturating_mul(13) / 10 <= link {
+        return None;
+    }
+    let usable = link / 5 * 4;
+    let fits = |mbps: &u32| u64::from(*mbps) * 1_000_000 <= usable;
+    Some(STEPS.into_iter().find(fits).unwrap_or(STEPS[4]))
+}
+
+/// The next of Auto's limits under `bits` per second, if any is.
+pub fn step_below(bits: u64) -> Option<u32> {
+    STEPS
+        .into_iter()
+        .find(|mbps| u64::from(*mbps) * 1_000_000 < bits)
+}
 
 /// The Player's quality setting, as negotiated with the server.
 #[derive(Clone, Copy)]
@@ -180,11 +208,71 @@ impl Api {
         if item.id != item_id || item.source().is_none() {
             bail!("The requested version of this item is unavailable");
         }
+        let max_mbps = match max_mbps {
+            Some(AUTO_MBPS) => self.auto_cap(item.bitrate()).await,
+            cap => cap,
+        };
         let picks = max_mbps.map(|_| picks(&item)).unwrap_or_default();
         item.stream = self
             .negotiate_stream(&item.id, Quality::from_mbps(max_mbps), picks)
             .await?;
+        item.stream.cap = max_mbps;
         Ok(item)
+    }
+
+    /// Auto's limit for a file of `file` bits per second. Unknown, or a connection that
+    /// cannot be measured, plays the original.
+    async fn auto_cap(&self, file: Option<u64>) -> Option<u32> {
+        let file = file?;
+        let known = (self.link.lock().ok()?)
+            .filter(|(at, _)| at.elapsed() < LINK_KNOWN_FOR)
+            .map(|(_, link)| link);
+        let link = match known {
+            Some(link) => link,
+            None => match self.measure_link().await {
+                Ok(link) => {
+                    self.remember_link(link);
+                    link
+                }
+                Err(err) => {
+                    crate::log::write(&format!("connection speed test failed: {err}"));
+                    return None;
+                }
+            },
+        };
+        fitting(file, link)
+    }
+
+    /// Bits per second the server's test download arrives at.
+    async fn measure_link(&self) -> Result<u64> {
+        let request = Request::builder()
+            .uri(format!("{}/Playback/BitrateTest?Size=8000000", self.server))
+            .header("Authorization", self.auth_header())
+            .body(AsyncBody::empty())?;
+        let mut body = self.send(request).await?.into_body();
+        let mut buffer = vec![0; 64 << 10];
+        let mut total = 0;
+        let start = Instant::now();
+        while start.elapsed() < PROBE {
+            match body.read(&mut buffer).await? {
+                0 => break,
+                read => total += read,
+            }
+        }
+        let seconds = start.elapsed().as_secs_f64().max(0.001);
+        Ok((total as f64 * 8. / seconds) as u64)
+    }
+
+    fn remember_link(&self, link: u64) {
+        if let Ok(mut known) = self.link.lock() {
+            *known = Some((Instant::now(), link));
+        }
+    }
+
+    /// Playback stalled above `mbps`: Auto starts no higher for a while.
+    pub fn assume_link(&self, mbps: u32) {
+        // the speed at which `mbps` is what `fitting` picks
+        self.remember_link(u64::from(mbps) * 1_250_000);
     }
 
     /// Asks the server (PlaybackInfo) how to play `item_id` under `quality`: the file
@@ -207,6 +295,7 @@ impl Api {
                 route: Route::DirectPlay,
                 drawn: None,
                 audio: None,
+                cap: None,
             });
         }
         let session =
@@ -232,6 +321,7 @@ impl Api {
             route: Route::Server(conversion),
             drawn: quality.bitrate().map(|_| picks.subtitle),
             audio,
+            cap: None,
         })
     }
 
@@ -670,6 +760,45 @@ mod tests {
             assert_eq!(body["AlwaysBurnInSubtitleWhenTranscoding"], true);
             assert_eq!(item.stream.drawn, Some(Some(2)));
         }
+    }
+
+    #[test]
+    fn auto_plays_the_original_when_it_fits_else_the_highest_step_that_does() {
+        let mbps = 1_000_000;
+        for (file, link, cap) in [
+            (2 * mbps, 9 * mbps, None),
+            (7 * mbps, 9 * mbps, Some(4)),
+            (30 * mbps, 30 * mbps, Some(20)),
+            (60 * mbps, 100 * mbps, None),
+            (60 * mbps, 55 * mbps, Some(40)),
+            // nothing fits: the lowest step, not nothing
+            (5 * mbps, mbps, Some(2)),
+        ] {
+            assert_eq!(super::fitting(file, link), cap, "{file} over {link}");
+        }
+        assert_eq!(super::step_below(30 * mbps), Some(20));
+        assert_eq!(super::step_below(4 * mbps), Some(2));
+        assert_eq!(super::step_below(2 * mbps), None);
+    }
+
+    #[test]
+    fn auto_negotiates_under_the_limit_the_connection_takes() {
+        let path = "/Videos/i/master.m3u8?MediaSourceId=i&PlaySessionId=ps&VideoCodec=h264";
+        let mut item = item_json(&["i"]);
+        item["MediaSources"][0]["Bitrate"] = 30_000_000.into();
+        let (api, requests) = scripted_api(vec![(200, item), (200, server_offer(path))]);
+        // as after a stall: no new measurement
+        api.assume_link(10);
+        let item = futures::executor::block_on(api.playback_item(
+            "i",
+            Some(crate::config::AUTO_MBPS),
+            |_| PICKS,
+        ))
+        .unwrap();
+        next_request(&requests);
+        let body: serde_json::Value = serde_json::from_str(&next_request(&requests).1).unwrap();
+        assert_eq!(body["MaxStreamingBitrate"], 10_000_000);
+        assert_eq!(item.stream.cap, Some(10));
     }
 
     #[test]

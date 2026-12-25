@@ -143,12 +143,19 @@ pub(super) fn event_thread(
                     b"duration" => send_file(load, FileEvent::Duration(double())),
                     b"pause" => send_file(load, FileEvent::Pause(flag())),
                     b"core-idle" => send_file(load, FileEvent::CoreIdle(flag())),
+                    b"paused-for-cache" => {
+                        if let Some(bench) = &mut bench {
+                            bench.buffering(flag());
+                        }
+                        if flag() {
+                            send_file(load, FileEvent::Stalled);
+                        }
+                    }
                     _ => {
                         // observed only while benchmarking
                         if let Some(bench) = &mut bench {
                             let int = || unsafe { *(prop.data as *const i64) };
                             match name {
-                                b"paused-for-cache" => bench.buffering(flag()),
                                 b"frame-drop-count" => bench.vo_dropped(int()),
                                 b"decoder-frame-drop-count" => bench.decoder_dropped(int()),
                                 _ => {}
@@ -158,6 +165,9 @@ pub(super) fn event_thread(
                 }
             }
             mpv_event_id_MPV_EVENT_SEEK => {
+                if load.is_some() {
+                    send_file(load, FileEvent::Seek);
+                }
                 if let Some(bench) = &mut bench {
                     bench.seek();
                 }

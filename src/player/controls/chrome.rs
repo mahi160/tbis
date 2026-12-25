@@ -13,7 +13,7 @@ use crate::components::video::{
     bottom_bar, hover_reveal, keeping_focus, scrub_preview, sprite_thumb, timeline, top_bar,
     video_meta, video_tag, video_title,
 };
-use crate::config::BITRATE_CAPS;
+use crate::config::{AUTO_MBPS, BITRATE_CAPS};
 use crate::design::{self, color, font, gap, overlay, text};
 use crate::mpv::{Track, TrackKind};
 use crate::platform::video::SUPPORTS_PIP;
@@ -430,6 +430,13 @@ impl PlayerView {
     fn bitrate_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity().downgrade();
         let current = self.max_bitrate_mbps;
+        let auto = match &self.playback.item {
+            Some(item) if current == Some(AUTO_MBPS) => Some(match item.stream.cap {
+                Some(mbps) => format!("Auto ({mbps} Mbps)"),
+                None => "Auto (Original)".into(),
+            }),
+            _ => None,
+        };
         let label = BITRATE_CAPS
             .iter()
             .find(|(cap, _)| *cap == current)
@@ -437,6 +444,7 @@ impl PlayerView {
                 || current.map(|m| format!("{m} Mbps")).unwrap_or_default(),
                 |(_, label)| label.to_string(),
             );
+        let label = auto.unwrap_or(label);
         choice_menu(
             round_icon_button(
                 "player-bitrate",
