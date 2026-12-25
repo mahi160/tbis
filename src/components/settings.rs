@@ -357,37 +357,32 @@ impl RenderOnce for Settings {
             }
         }
 
-        let groups: Vec<AnyElement> = if query.is_empty() {
-            let page = &self.pages[selected];
-            page.groups
-                .iter()
-                .enumerate()
-                .filter(|(ix, _)| selected_group.is_none_or(|g| g == *ix))
-                .filter_map(|(ix, g)| g.render(&format!("s-{selected}-{ix}"), |_| true, cx))
-                .collect()
-        } else {
-            self.pages
-                .iter()
-                .enumerate()
-                .flat_map(|(p, page)| {
-                    page.groups
-                        .iter()
-                        .enumerate()
-                        .map(move |(g, group)| (p, g, group))
-                })
-                .filter_map(|(p, g, group)| {
-                    let group_hit = group
+        let searching = !query.is_empty();
+        let groups: Vec<AnyElement> = self
+            .pages
+            .iter()
+            .enumerate()
+            .filter(|(p, _)| searching || *p == selected)
+            .flat_map(|(p, page)| {
+                page.groups
+                    .iter()
+                    .enumerate()
+                    .map(move |(g, group)| (p, g, group))
+            })
+            .filter(|(_, g, _)| searching || selected_group.is_none_or(|s| s == *g))
+            .filter_map(|(p, g, group)| {
+                let group_hit = !searching
+                    || group
                         .title
                         .as_ref()
                         .is_some_and(|t| t.to_lowercase().contains(&query));
-                    group.render(
-                        &format!("s-{p}-{g}"),
-                        |item| group_hit || item.matches(&query),
-                        cx,
-                    )
-                })
-                .collect()
-        };
+                group.render(
+                    &format!("s-{p}-{g}"),
+                    |item| group_hit || item.matches(&query),
+                    cx,
+                )
+            })
+            .collect();
 
         h_flex()
             .size_full()

@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 use crate::components::browse::{self, Cursor, Key, Move, reveal_child, step};
 use crate::components::button::{GhostState as _, VegaSize as _, icon_button};
 use crate::components::hero::HeroPlaceholder;
-use crate::components::image_cache::{LruImages, cached_images};
 use crate::components::layout::{rows_page, scroll_row};
 use crate::components::row::{failed_row, paged_row};
 use crate::components::status::{Placeholder, Status, error_banner, full_status};
@@ -20,12 +19,12 @@ use crate::jellyfin::{Api, Item, Kind, Library, UserDataChange, apply_user_data,
 use crate::nav::Nav;
 
 mod hero;
+#[cfg(test)]
+mod tests;
 
 use hero::{Carousel, HERO_SLIDES};
 
 const PER_ROW: usize = 24;
-// four rows of up to 24 cards, with room to scroll back
-const IMAGES_KEPT: usize = 120;
 const PAGE_ANIMATION: Duration = Duration::from_millis(350);
 /// One independently loaded part of Home. It keeps its data while reloading and after
 /// a failed reload.
@@ -65,52 +64,69 @@ impl<T> Section<T> {
     }
 }
 
+/// What one part of Home loads, and which part of the screen it is.
 #[derive(Clone)]
 enum Slot {
     ContinueWatching,
     NextUp,
     Movies,
     Series,
-    /// Modern layout: which Libraries there are.
+    /// Modern layout: which Libraries there are. Its row never has cards.
     Libraries,
     /// Modern layout: one Library's newest items.
-    Library(String),
+    Library(Library),
 }
 
-/// Why a row has no fresh data, and what Retry asks for again.
-struct Failure {
-    slots: Vec<Slot>,
-    message: SharedString,
-    retrying: bool,
-}
+impl Slot {
+    /// The row's element id, and what tells rows apart.
+    fn id(&self) -> SharedString {
+        match self {
+            Self::ContinueWatching => "row-continue".into(),
+            Self::NextUp => "row-next-up".into(),
+            Self::Movies => "row-movies".into(),
+            Self::Series => "row-series".into(),
+            Self::Libraries => "row-libraries".into(),
+            Self::Library(library) => format!("row-library-{}", library.id).into(),
+        }
+    }
 
-impl Failure {
-    fn of(slot: Slot, (retrying, error): (bool, Option<&SharedString>)) -> Option<Self> {
-        Some(Self {
-            slots: vec![slot],
-            message: format!("Could not load: {}", error?).into(),
-            retrying,
-        })
+    fn title(&self) -> SharedString {
+        match self {
+            Self::ContinueWatching => "Continue Watching".into(),
+            Self::NextUp => "Next Up".into(),
+            Self::Movies => "Movies".into(),
+            Self::Series => "Series".into(),
+            Self::Libraries => "Libraries".into(),
+            Self::Library(library) => library.name.clone().into(),
+        }
+    }
+
+    /// Continue Watching and Next Up: stills that play, captions that open.
+    fn is_wide(&self) -> bool {
+        matches!(self, Self::ContinueWatching | Self::NextUp)
     }
 }
 
-struct RowView {
-    title: SharedString,
+/// One part of Home: what it loaded, and the scroll and keyboard place of its row.
+struct Row {
+    slot: Slot,
     id: SharedString,
-    failure: Option<Failure>,
-}
-
-/// A row's scroll position and keyboard place, kept by row id while rows come and go.
-struct RowState {
-    id: SharedString,
+    section: Section<Vec<Item>>,
     /// Drives the heading arrows.
     scroll: ScrollHandle,
     cursor: Cursor,
 }
 
-/// Continue Watching and Next Up: stills that play, captions that open.
-fn is_wide(row: &str) -> bool {
-    matches!(row, "row-continue" | "row-next-up")
+impl Row {
+    fn new(slot: Slot, cx: &App) -> Self {
+        Self {
+            id: slot.id(),
+            slot,
+            section: Section::default(),
+            scroll: ScrollHandle::new(),
+            cursor: Cursor::new(cx),
+        }
+    }
 }
 
 /// Simple: Continue Watching, Next Up, Movies row, Series row, all Libraries merged.
@@ -119,27 +135,17 @@ fn is_wide(row: &str) -> bool {
 pub struct HomeView {
     api: Api,
     layout: HomeLayout,
-    continue_watching: Section<Vec<Item>>,
-    next_up: Section<Vec<Item>>,
-    /// Simple's Movies and Series rows; Modern's hero picks from the same.
-    movies: Section<Vec<Item>>,
-    series: Section<Vec<Item>>,
-    /// Modern only: the lookup of which Libraries there are.
-    libraries: Section<()>,
-    /// Modern only: each Library's row, in server order.
-    library_rows: Vec<(Library, Section<Vec<Item>>)>,
+    /// Every part either layout uses, in screen order: the four fixed ones, the lookup of
+    /// Libraries, then one per Library.
+    rows: Vec<Row>,
     /// Modern only: the hero's slides, replaced by full details as those arrive.
     featured: Vec<Item>,
-    /// Per row, same order as `render`'s rows.
-    rows: Vec<RowState>,
     /// The page's own scroll, to bring the keyboard's row into view.
     page_scroll: ScrollHandle,
     /// Arrow-driven slide in progress; advanced each frame in `render`.
     paging: Option<Paging>,
     /// Loaded once every section has answered without an error.
     freshness: Freshness,
-    /// Lives with the view so its images survive pages drawn on top.
-    images: Entity<LruImages>,
     hero: Carousel,
     hero_focus: FocusHandle,
     hero_dots_focus: FocusHandle,
@@ -153,7 +159,9 @@ pub struct HomeView {
 }
 
 struct Paging {
-    row: usize,
+    /// The id of the row sliding, and its scroll.
+    row: SharedString,
+    scroll: ScrollHandle,
     from: Pixels,
     to: Pixels,
     start: Instant,
@@ -166,18 +174,19 @@ impl HomeView {
         Self {
             api,
             layout,
-            continue_watching: Section::default(),
-            next_up: Section::default(),
-            movies: Section::default(),
-            series: Section::default(),
-            libraries: Section::default(),
-            library_rows: Vec::new(),
+            rows: [
+                Slot::ContinueWatching,
+                Slot::NextUp,
+                Slot::Movies,
+                Slot::Series,
+                Slot::Libraries,
+            ]
+            .map(|slot| Row::new(slot, cx))
+            .into(),
             featured: Vec::new(),
-            rows: Vec::new(),
             page_scroll: ScrollHandle::new(),
             paging: None,
             freshness: Freshness::default(),
-            images: cx.new(|cx| LruImages::new(IMAGES_KEPT, cx)),
             hero: Carousel::default(),
             hero_focus: cx.focus_handle(),
             hero_dots_focus: cx.focus_handle(),
@@ -202,13 +211,8 @@ impl HomeView {
     pub fn mark_stale(&mut self) {
         self.freshness.mark_stale();
         // loads already in flight may predate the change
-        self.continue_watching.cancel();
-        self.next_up.cancel();
-        self.movies.cancel();
-        self.series.cancel();
-        self.libraries.cancel();
-        for (_, row) in &mut self.library_rows {
-            row.cancel();
+        for row in &mut self.rows {
+            row.section.cancel();
         }
         self._enrich = Task::ready(());
     }
@@ -231,16 +235,8 @@ impl HomeView {
     /// Patch existing cards; row membership is refreshed separately.
     pub fn apply_user_data(&mut self, changes: &[UserDataChange], cx: &mut Context<Self>) {
         let mut changed = false;
-        for items in [
-            &mut self.continue_watching.data,
-            &mut self.next_up.data,
-            &mut self.movies.data,
-            &mut self.series.data,
-            &mut self.featured,
-        ]
-        .into_iter()
-        .chain(self.library_rows.iter_mut().map(|(_, row)| &mut row.data))
-        {
+        let rows = self.rows.iter_mut().map(|row| &mut row.section.data);
+        for items in rows.chain([&mut self.featured]) {
             changed |= apply_user_data(items, changes);
         }
         if changed {
@@ -268,6 +264,14 @@ impl HomeView {
         let api = self.api.clone();
         let modern = self.layout == HomeLayout::Modern;
         let request: BoxFuture<'static, anyhow::Result<Vec<Item>>> = match &slot {
+            Slot::Libraries => {
+                let load = fetch(
+                    async move { api.libraries().await },
+                    Self::libraries_loaded,
+                    cx,
+                );
+                return self.start(&slot, load, cx);
+            }
             Slot::ContinueWatching => async move { api.resume(PER_ROW).await }.boxed(),
             // over-fetch here and below: what Continue Watching holds is left out
             Slot::NextUp => async move { api.next_up_all(PER_ROW * 2).await }.boxed(),
@@ -279,22 +283,9 @@ impl HomeView {
                 let limit = if modern { HERO_SLIDES } else { PER_ROW };
                 async move { api.latest_unplayed(Kind::Series, limit).await }.boxed()
             }
-            Slot::Library(id) => {
-                let Some((library, _)) = self.library_rows.iter().find(|(l, _)| l.id == *id) else {
-                    return;
-                };
+            Slot::Library(library) => {
                 let library = library.clone();
                 async move { api.latest_in(&library, PER_ROW).await }.boxed()
-            }
-            Slot::Libraries => {
-                let load = fetch(
-                    async move { api.libraries().await },
-                    Self::libraries_loaded,
-                    cx,
-                );
-                self.libraries.start(load);
-                cx.notify();
-                return;
             }
         };
         let loaded = slot.clone();
@@ -303,8 +294,12 @@ impl HomeView {
             move |this, result, cx| this.items_loaded(loaded, result, cx),
             cx,
         );
-        if let Some(section) = self.items_section(&slot) {
-            section.start(load);
+        self.start(&slot, load, cx);
+    }
+
+    fn start(&mut self, slot: &Slot, load: Task<()>, cx: &mut Context<Self>) {
+        if let Some(row) = self.row_mut(&slot.id()) {
+            row.section.start(load);
         }
         cx.notify();
     }
@@ -312,29 +307,44 @@ impl HomeView {
     /// Asks again for what failed, unless it is already being asked.
     fn retry(&mut self, slots: &[Slot], cx: &mut Context<Self>) {
         for slot in slots {
-            let loading = match slot {
-                Slot::Libraries => self.libraries.loading,
-                _ => self.items_section(slot).is_some_and(|s| s.loading),
-            };
-            if !loading {
+            if self.row(&slot.id()).is_some_and(|r| !r.section.loading) {
                 self.load(slot.clone(), cx);
             }
         }
     }
 
-    fn items_section(&mut self, slot: &Slot) -> Option<&mut Section<Vec<Item>>> {
-        match slot {
-            Slot::ContinueWatching => Some(&mut self.continue_watching),
-            Slot::NextUp => Some(&mut self.next_up),
-            Slot::Movies => Some(&mut self.movies),
-            Slot::Series => Some(&mut self.series),
-            Slot::Libraries => None,
-            Slot::Library(id) => self
-                .library_rows
-                .iter_mut()
-                .find(|(library, _)| library.id == *id)
-                .map(|(_, section)| section),
-        }
+    fn position(&self, id: &str) -> Option<usize> {
+        self.rows.iter().position(|row| row.id == id)
+    }
+
+    fn row(&self, id: &str) -> Option<&Row> {
+        self.rows.iter().find(|row| row.id == id)
+    }
+
+    fn row_mut(&mut self, id: &str) -> Option<&mut Row> {
+        self.rows.iter_mut().find(|row| row.id == id)
+    }
+
+    /// What `slot` last loaded, as the server answered.
+    fn loaded(&self, slot: &Slot) -> &[Item] {
+        self.row(&slot.id())
+            .map_or(&[], |row| row.section.data.as_slice())
+    }
+
+    fn is_loading(&self, slot: &Slot) -> bool {
+        self.row(&slot.id()).is_some_and(|row| row.section.loading)
+    }
+
+    /// Whether the current layout loads `slot`.
+    fn uses(&self, slot: &Slot) -> bool {
+        self.layout == HomeLayout::Modern || !matches!(slot, Slot::Libraries | Slot::Library(_))
+    }
+
+    /// Whether it draws a row for `slot`: Modern's Movies and Series only feed the hero.
+    fn draws(&self, slot: &Slot) -> bool {
+        let feeds_hero =
+            self.layout == HomeLayout::Modern && matches!(slot, Slot::Movies | Slot::Series);
+        self.uses(slot) && !feeds_hero
     }
 
     fn items_loaded(
@@ -343,66 +353,60 @@ impl HomeView {
         result: Result<Vec<Item>, SharedString>,
         cx: &mut Context<Self>,
     ) {
-        let Some(section) = self.items_section(&slot) else {
+        let Some(row) = self.row_mut(&slot.id()) else {
             return;
         };
-        section.finish(result);
+        row.section.finish(result);
         if matches!(slot, Slot::Movies | Slot::Series)
             && self.layout == HomeLayout::Modern
-            && !self.movies.loading
-            && !self.series.loading
+            && !self.is_loading(&Slot::Movies)
+            && !self.is_loading(&Slot::Series)
         {
             self.choose_featured(cx);
         }
         self.settle();
     }
 
-    /// A successful lookup decides which Library rows exist; kept ones keep their items.
+    /// A successful lookup decides which Library rows exist; kept ones keep their items
+    /// and place.
     fn libraries_loaded(
         &mut self,
         result: Result<Vec<Library>, SharedString>,
         cx: &mut Context<Self>,
     ) {
         let result = result.map(|libraries| {
-            let mut old = std::mem::take(&mut self.library_rows);
-            self.library_rows = libraries
-                .into_iter()
-                .map(|library| {
-                    let kept = old.iter().position(|(o, _)| o.id == library.id);
-                    let section = kept.map(|ix| old.remove(ix).1).unwrap_or_default();
-                    (library, section)
-                })
-                .collect();
-            let ids: Vec<_> = self
-                .library_rows
-                .iter()
-                .map(|(l, _)| l.id.clone())
-                .collect();
-            for id in ids {
-                self.load(Slot::Library(id), cx);
+            let first = (self.rows.iter())
+                .position(|row| matches!(row.slot, Slot::Library(_)))
+                .unwrap_or(self.rows.len());
+            let mut old = self.rows.split_off(first);
+            let slots: Vec<_> = libraries.into_iter().map(Slot::Library).collect();
+            for slot in &slots {
+                let id = slot.id();
+                let kept = old.iter().position(|row| row.id == id);
+                let mut row = match kept {
+                    Some(ix) => old.remove(ix),
+                    None => Row::new(slot.clone(), cx),
+                };
+                // the Library may have been renamed
+                row.slot = slot.clone();
+                self.rows.push(row);
             }
+            for slot in slots {
+                self.load(slot, cx);
+            }
+            Vec::new()
         });
-        self.libraries.finish(result);
+        if let Some(row) = self.row_mut(&Slot::Libraries.id()) {
+            row.section.finish(result);
+        }
         self.settle();
     }
 
     /// Loading and error of each section the current layout uses.
     fn states(&self) -> impl Iterator<Item = (bool, Option<&SharedString>)> {
-        let modern = self.layout == HomeLayout::Modern;
-        [
-            self.continue_watching.state(),
-            self.next_up.state(),
-            self.movies.state(),
-            self.series.state(),
-        ]
-        .into_iter()
-        .chain(modern.then(|| self.libraries.state()))
-        .chain(
-            self.library_rows
-                .iter()
-                .filter(move |_| modern)
-                .map(|(_, row)| row.state()),
-        )
+        (self.rows.iter())
+            .filter(|row| self.uses(&row.slot))
+            .map(|row| row.section.state())
     }
 
     /// Fresh only once every section has answered without an error.
@@ -415,58 +419,53 @@ impl HomeView {
         }
     }
 
-    /// What row `id` shows, in order.
-    fn row_items(&self, id: &str) -> Vec<&Item> {
-        let resumed = &self.continue_watching.data;
-        match id {
-            "row-continue" => resumed.iter().collect(),
-            "row-next-up" => not_resumed(&self.next_up.data, resumed)
-                .take(PER_ROW)
-                .collect(),
-            "row-movies" => not_resumed(&self.movies.data, resumed)
+    /// The cards `row` shows, in order.
+    fn shown_items<'a>(&'a self, row: &'a Row) -> Vec<&'a Item> {
+        let resumed = self.loaded(&Slot::ContinueWatching);
+        let items = &row.section.data;
+        match row.slot {
+            Slot::NextUp => not_resumed(items, resumed).take(PER_ROW).collect(),
+            Slot::Movies => not_resumed(items, resumed)
                 // unstarted only
                 .filter(|i| i.user_data.playback_position_ticks == 0)
                 .take(PER_ROW)
                 .collect(),
-            "row-series" => self.series.data.iter().take(PER_ROW).collect(),
-            _ => self
-                .library_rows
-                .iter()
-                .find(|(library, _)| id.strip_prefix("row-library-") == Some(&library.id))
-                .map(|(_, section)| section.data.iter().collect())
-                .unwrap_or_default(),
+            Slot::Series => items.iter().take(PER_ROW).collect(),
+            Slot::ContinueWatching | Slot::Libraries | Slot::Library(_) => items.iter().collect(),
         }
     }
 
-    /// Picks item `ix` of `row` for the keyboard, then plays or opens it.
+    /// Puts row `row`'s keyboard on item `id`, then plays or opens it.
     fn activate(&mut self, row: &str, id: &str, play: bool, cx: &mut Context<Self>) {
-        let items = self.row_items(row);
-        let Some((ix, item)) = items
-            .iter()
-            .enumerate()
-            .find(|(_, item)| item.id == id)
-            .map(|(ix, item)| (ix, (*item).clone()))
-        else {
+        let Some(row_ix) = self.position(row) else {
             return;
         };
-        if let Some(state) = self.rows.iter_mut().find(|state| state.id == row) {
-            state.cursor.set(&item.id, ix);
-        }
+        let row = &self.rows[row_ix];
+        let wide = row.slot.is_wide();
+        let found = (self.shown_items(row).into_iter().enumerate())
+            .find(|(_, item)| item.id == id)
+            .map(|(ix, item)| (ix, item.clone()));
+        let Some((ix, item)) = found else {
+            return;
+        };
+        self.rows[row_ix].cursor.set(&item.id, ix);
         cx.emit(match play {
             true => Nav::Play(item),
             // an Episode's caption names its Series, so it opens that
-            false if is_wide(row) => Nav::Open(item.detail_target()),
+            false if wide => Nav::Open(item.detail_target()),
             false => Nav::Open(item),
         });
     }
 
     fn row_key(&mut self, row: &str, key: Key, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(row_ix) = self.rows.iter().position(|state| state.id == row) else {
+        let Some(row_ix) = self.position(row) else {
             return;
         };
-        let ids: Vec<String> = self.row_items(row).iter().map(|i| i.id.clone()).collect();
-        let cursor = &self.rows[row_ix].cursor;
-        let Some(ix) = cursor.index(ids.iter().map(String::as_str)) else {
+        let current = &self.rows[row_ix];
+        let ids: Vec<String> = (self.shown_items(current).iter())
+            .map(|i| i.id.clone())
+            .collect();
+        let Some(ix) = current.cursor.index(ids.iter().map(String::as_str)) else {
             return;
         };
         match key {
@@ -479,7 +478,10 @@ impl HomeView {
                 }
             }
             Key::Move(to) => {
-                let filled = |other: &usize| !self.row_items(&self.rows[*other].id).is_empty();
+                let filled = |other: &usize| {
+                    let row = &self.rows[*other];
+                    self.draws(&row.slot) && !self.shown_items(row).is_empty()
+                };
                 let other = match to {
                     Move::Up => (0..row_ix).rev().find(filled),
                     _ => (row_ix + 1..self.rows.len()).find(filled),
@@ -494,25 +496,20 @@ impl HomeView {
         }
     }
 
-    /// Row `id`'s cards, the keyboard's one marked.
-    fn cards(
-        &self,
-        id: &SharedString,
-        cursor: &Cursor,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let items = self.row_items(id);
-        let focused = cursor
+    /// `row`'s cards, the keyboard's one marked.
+    fn cards(&self, row: &Row, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let items = self.shown_items(row);
+        let focused = row
+            .cursor
             .index(items.iter().map(|i| i.id.as_str()))
-            .filter(|_| cursor.shown(window));
+            .filter(|_| row.cursor.shown(window));
         let hide_spoilers = cx.global::<HideSpoilers>().0;
         items
             .iter()
             .enumerate()
             .map(|(ix, item)| {
                 let click = |play: bool, cx: &mut Context<Self>| -> OnClick {
-                    let (row, item) = (id.clone(), SharedString::from(&item.id));
+                    let (row, item) = (row.id.clone(), SharedString::from(&item.id));
                     Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.activate(&row, &item, play, cx)
                     }))
@@ -522,7 +519,7 @@ impl HomeView {
                     width,
                     focused: focused == Some(ix),
                 };
-                if !is_wide(id) {
+                if !row.slot.is_wide() {
                     let slot = slot(size::poster_w());
                     return card::poster_card(&self.api, item, slot, on_play, on_open, window, cx);
                 }
@@ -540,9 +537,12 @@ impl HomeView {
 
     /// Slides row `row` about one viewport forward (`next`) or back, snapping so a card
     /// starts at the left gutter: forward brings the first cropped card there.
-    fn page(&mut self, row: usize, next: bool, window: &mut Window) {
+    fn page(&mut self, row: &str, next: bool, window: &mut Window) {
         let gutter = page();
-        let scroll = &self.rows[row].scroll;
+        let Some(row) = self.row(row) else {
+            return;
+        };
+        let (row, scroll) = (row.id.clone(), row.scroll.clone());
         let viewport = scroll.bounds();
         // card lefts/rights in content coords (child bounds are unscrolled)
         let cards: Vec<(Pixels, Pixels)> = (0..)
@@ -572,6 +572,7 @@ impl HomeView {
         let to = -target.clamp(px(0.), scroll.max_offset().x);
         self.paging = Some(Paging {
             row,
+            scroll,
             from,
             to,
             start: Instant::now(),
@@ -582,7 +583,7 @@ impl HomeView {
     fn page_button(
         id: String,
         icon: IconName,
-        row: usize,
+        row: SharedString,
         next: bool,
         disabled: bool,
         cx: &mut Context<Self>,
@@ -591,11 +592,11 @@ impl HomeView {
         icon_button(ElementId::Name(id.into()), icon, tooltip, cx)
             .icon_xs()
             .ghost_disabled(disabled, cx)
-            .on_click(cx.listener(move |this, _, window, _| this.page(row, next, window)))
+            .on_click(cx.listener(move |this, _, window, _| this.page(&row, next, window)))
     }
 
     /// Moves the sliding row one frame along; requests the next frame until done.
-    fn advance_paging(&mut self, rows: &[RowState], window: &mut Window, cx: &App) {
+    fn advance_paging(&mut self, window: &mut Window, cx: &App) {
         let Some(paging) = &self.paging else {
             return;
         };
@@ -604,10 +605,9 @@ impl HomeView {
         } else {
             (paging.start.elapsed().as_secs_f32() / PAGE_ANIMATION.as_secs_f32()).min(1.)
         };
-        let scroll = &rows[paging.row].scroll;
-        let mut offset = scroll.offset();
+        let mut offset = paging.scroll.offset();
         offset.x = paging.from + (paging.to - paging.from) * ease_out_quint()(t);
-        scroll.set_offset(offset);
+        paging.scroll.set_offset(offset);
         if t < 1. {
             window.request_animation_frame();
         } else {
@@ -615,33 +615,53 @@ impl HomeView {
         }
     }
 
-    /// One Home row: its cards plus page arrows wired to this row's paging, or only
-    /// why there are none.
-    fn row(
-        view: RowView,
-        row: usize,
-        state: &RowState,
-        cards: Vec<AnyElement>,
+    /// Why `id`'s row has no fresh data, with a Retry that asks for `slots` again.
+    fn notice(
+        id: &SharedString,
+        slots: Vec<Slot>,
+        error: &SharedString,
+        retrying: bool,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let RowView { title, id, failure } = view;
-        let scroll = state.scroll.clone();
-        let notice = failure.map(|failure| {
-            let slots = failure.slots;
-            let retry = cx.listener(move |this, _: &ClickEvent, _, cx| this.retry(&slots, cx));
-            // the id keeps each row's Retry button distinct
-            div()
-                .id(SharedString::from(format!("{id}-error")))
-                .child(error_banner(
-                    failure.message,
-                    Box::new(retry),
-                    failure.retrying,
-                    cx,
-                ))
-                .into_any_element()
+    ) -> AnyElement {
+        let message = format!("Could not load: {error}").into();
+        let retry = cx.listener(move |this, _: &ClickEvent, _, cx| this.retry(&slots, cx));
+        // the id keeps each row's Retry button distinct
+        div()
+            .id(SharedString::from(format!("{id}-error")))
+            .child(error_banner(message, Box::new(retry), retrying, cx))
+            .into_any_element()
+    }
+
+    /// Modern: the hero's two lists have no row of their own to say they failed.
+    fn hero_failure(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.layout != HomeLayout::Modern {
+            return None;
+        }
+        let failed: Vec<_> = [Slot::Movies, Slot::Series]
+            .into_iter()
+            .filter_map(|slot| {
+                let error = self.row(&slot.id())?.section.error.clone()?;
+                Some((slot, error))
+            })
+            .collect();
+        let error = failed.first()?.1.clone();
+        let retrying = self.is_loading(&Slot::Movies) || self.is_loading(&Slot::Series);
+        let slots = failed.into_iter().map(|(slot, _)| slot).collect();
+        let notice = Self::notice(&"row-featured".into(), slots, &error, retrying, cx);
+        Some(failed_row(typography::title("Featured"), notice).into_any_element())
+    }
+
+    /// One Home row: its cards plus page arrows wired to its paging, or only why there
+    /// are none.
+    fn draw_row(row: &Row, cards: Vec<AnyElement>, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (id, scroll) = (row.id.clone(), row.scroll.clone());
+        let title = typography::title(row.slot.title());
+        let notice = row.section.error.as_ref().map(|error| {
+            let slots = vec![row.slot.clone()];
+            Self::notice(&id, slots, error, row.section.loading, cx)
         });
         if cards.is_empty() {
-            return notice.map(|n| failed_row(typography::title(title), n).into_any_element());
+            return notice.map(|n| failed_row(title, n).into_any_element());
         }
         let (offset, max) = (scroll.offset().x, scroll.max_offset().x);
         // max is 0 until first layout; keep right arrow live then (click is a clamped no-op)
@@ -649,7 +669,7 @@ impl HomeView {
         let previous = Self::page_button(
             format!("{id}-prev"),
             IconName::ChevronLeft,
-            row,
+            id.clone(),
             false,
             offset >= px(0.),
             cx,
@@ -657,12 +677,12 @@ impl HomeView {
         let next = Self::page_button(
             format!("{id}-next"),
             IconName::ChevronRight,
-            row,
+            id.clone(),
             true,
             at_end,
             cx,
         );
-        let group = browse::group(SharedString::from(format!("{id}-browse")), &state.cursor, {
+        let group = browse::group(SharedString::from(format!("{id}-browse")), &row.cursor, {
             let (this, row) = (cx.entity().downgrade(), id.clone());
             move |key, window, cx| {
                 this.update(cx, |this, cx| this.row_key(&row, key, window, cx))
@@ -672,7 +692,7 @@ impl HomeView {
         let strip = group.child(scroll_row(id, &scroll, cards));
         Some(
             paged_row(
-                typography::title(title),
+                title,
                 notice,
                 strip,
                 previous.into_any_element(),
@@ -687,66 +707,17 @@ impl Render for HomeView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_rotation(window, cx);
         let modern = self.layout == HomeLayout::Modern;
-        let row = |title: &str, id: &str, failure| RowView {
-            title: title.to_string().into(),
-            id: id.to_string().into(),
-            failure,
-        };
-        // in screen order; each row's index is its state
-        let mut rows = vec![
-            row(
-                "Continue Watching",
-                "row-continue",
-                Failure::of(Slot::ContinueWatching, self.continue_watching.state()),
-            ),
-            row(
-                "Next Up",
-                "row-next-up",
-                Failure::of(Slot::NextUp, self.next_up.state()),
-            ),
-        ];
         let hero = if modern { self.hero_carousel(cx) } else { None };
-        let pool_loading = self.movies.loading || self.series.loading;
-        if modern {
-            // the hero's two lists have no row of their own here
-            let failed: Vec<_> = [(Slot::Movies, &self.movies), (Slot::Series, &self.series)]
-                .into_iter()
-                .filter_map(|(slot, section)| Some((slot, section.error.clone()?)))
-                .collect();
-            if let Some((_, error)) = failed.first() {
-                let failure = Failure {
-                    message: format!("Could not load: {error}").into(),
-                    slots: failed.into_iter().map(|(slot, _)| slot).collect(),
-                    retrying: pool_loading,
-                };
-                rows.insert(0, row("Featured", "row-featured", Some(failure)));
-            }
-            rows.push(row(
-                "Libraries",
-                "row-libraries",
-                Failure::of(Slot::Libraries, self.libraries.state()),
-            ));
-            for (library, section) in &self.library_rows {
-                rows.push(row(
-                    &library.name,
-                    &format!("row-library-{}", library.id),
-                    Failure::of(Slot::Library(library.id.clone()), section.state()),
-                ));
-            }
-        } else {
-            rows.push(row(
-                "Movies",
-                "row-movies",
-                Failure::of(Slot::Movies, self.movies.state()),
-            ));
-            rows.push(row(
-                "Series",
-                "row-series",
-                Failure::of(Slot::Series, self.series.state()),
-            ));
-        }
+        let pool_loading = self.is_loading(&Slot::Movies) || self.is_loading(&Slot::Series);
+        let drawn_rows: Vec<usize> = (0..self.rows.len())
+            .filter(|&ix| self.draws(&self.rows[ix].slot))
+            .collect();
 
-        if hero.is_none() && rows.iter().all(|row| self.row_items(&row.id).is_empty()) {
+        if hero.is_none()
+            && drawn_rows
+                .iter()
+                .all(|&ix| self.shown_items(&self.rows[ix]).is_empty())
+        {
             let loading = self.states().any(|(loading, _)| loading);
             let error: Option<SharedString> = self
                 .states()
@@ -765,60 +736,40 @@ impl Render for HomeView {
             }
         }
 
-        let mut states = std::mem::take(&mut self.rows);
-        if !states
-            .iter()
-            .map(|state| &state.id)
-            .eq(rows.iter().map(|row| &row.id))
-        {
-            // a running slide targets a row by index, which may now be another row
-            self.paging = None;
-            let mut old = states;
-            states = rows
-                .iter()
-                .map(|row| {
-                    let kept = old.iter().position(|o| o.id == row.id);
-                    kept.map(|ix| old.remove(ix)).unwrap_or_else(|| RowState {
-                        id: row.id.clone(),
-                        scroll: ScrollHandle::new(),
-                        cursor: Cursor::new(cx),
-                    })
-                })
-                .collect();
-        }
-        self.advance_paging(&states, window, cx);
+        self.advance_paging(window, cx);
         let placeholder = (modern && hero.is_none() && pool_loading).then_some(HeroPlaceholder);
+        let hero_failure = self.hero_failure(cx);
         // the rows' place among the page's children, after what sits above them
-        let mut child = usize::from(placeholder.is_some()) + usize::from(hero.is_some());
-        let mut drawn = Vec::with_capacity(rows.len());
-        for (ix, (row, state)) in rows.into_iter().zip(&mut states).enumerate() {
-            if state.cursor.take_reveal(window) {
-                let items = self.row_items(&row.id);
-                if let Some(at) = state.cursor.index(items.iter().map(|i| i.id.as_str())) {
+        let mut child = usize::from(placeholder.is_some())
+            + usize::from(hero.is_some())
+            + usize::from(hero_failure.is_some());
+        let mut drawn = Vec::with_capacity(drawn_rows.len());
+        for ix in drawn_rows {
+            if self.rows[ix].cursor.take_reveal(window) {
+                let row = &self.rows[ix];
+                let items = self.shown_items(row);
+                if let Some(at) = row.cursor.index(items.iter().map(|i| i.id.as_str())) {
                     // the keyboard wins over a slide in progress
-                    self.paging.take_if(|paging| paging.row == ix);
-                    reveal_child(&state.scroll, at, Axis::Horizontal, page());
+                    self.paging.take_if(|paging| paging.row == row.id);
+                    reveal_child(&row.scroll, at, Axis::Horizontal, page());
                     reveal_child(&self.page_scroll, child, Axis::Vertical, page());
                 }
             }
-            let cards = self.cards(&row.id, &state.cursor, window, cx);
-            if let Some(element) = Self::row(row, ix, state, cards, cx) {
+            let row = &self.rows[ix];
+            let cards = self.cards(row, window, cx);
+            if let Some(element) = Self::draw_row(row, cards, cx) {
                 drawn.push(element);
                 child += 1;
             }
         }
-        self.rows = states;
-        // the view owns the cache, so returning to Home shows images at once
-        cached_images(
-            &self.images,
-            rows_page("home")
-                .track_scroll(&self.page_scroll)
-                .children(placeholder)
-                .children(hero)
-                .children(drawn),
-        )
-        .size_full()
-        .into_any_element()
+        rows_page("home")
+            .track_scroll(&self.page_scroll)
+            .children(placeholder)
+            .children(hero)
+            .children(hero_failure)
+            .children(drawn)
+            .size_full()
+            .into_any_element()
     }
 }
 
@@ -848,7 +799,7 @@ fn not_resumed<'a>(items: &'a [Item], resumed: &'a [Item]) -> impl Iterator<Item
 }
 
 #[cfg(test)]
-mod tests {
+mod row_tests {
     use super::{Section, not_resumed};
     use crate::jellyfin::Item;
 

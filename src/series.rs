@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use gpui_kit::component::button::Button;
 use gpui_kit::component::{IconName, h_flex};
@@ -15,14 +16,15 @@ use crate::components::episode::{EpisodeRow, episode_row};
 use crate::components::layout::scroll_page;
 use crate::components::status::{Status, episode_skeletons, error_banner, inline_status};
 use crate::components::tabs::scrolling_tabs;
-use crate::components::toggle_button::{Toggle, toggle_button};
+use crate::components::toggle_button::Toggle;
 use crate::components::typography::{paragraph, title};
 use crate::components::windowed::{RowsHandle, windowed_rows};
 use crate::config::HideSpoilers;
 use crate::design::{gap, page, size};
-use crate::detail::{self, UserDataView};
+use crate::detail;
 use crate::jellyfin::{Api, Item, UserData, blurred, episode_code};
 use crate::nav::Nav;
+use crate::user_data::{UserDataMutations, UserDataView};
 
 /// Series detail: header, season tabs, and the Episodes of the selected season.
 pub struct SeriesView {
@@ -35,13 +37,12 @@ pub struct SeriesView {
     next_up: Option<Item>,
     loading: bool,
     error: Option<SharedString>,
-    mutation_error: Option<(String, bool, SharedString)>,
     /// Kept by the view so Back from an Episode page lands where the user was.
     scroll: ScrollHandle,
     /// The keyboard's place in the Episode list, and where that list is on the page.
     cursor: Cursor,
     rows: RowsHandle,
-    mutations: detail::UserDataMutations,
+    mutations: UserDataMutations,
     _load: Task<()>,
     _next_up: Task<()>,
 }
@@ -49,6 +50,10 @@ pub struct SeriesView {
 impl EventEmitter<Nav> for SeriesView {}
 
 impl UserDataView for SeriesView {
+    fn api(&self) -> &Api {
+        &self.api
+    }
+
     fn user_data(&mut self, id: &str) -> Option<&mut UserData> {
         if self.series.id == id {
             return Some(&mut self.series.user_data);
@@ -59,25 +64,12 @@ impl UserDataView for SeriesView {
             .map(|e| &mut e.user_data)
     }
 
-    fn mutations(&mut self) -> &mut detail::UserDataMutations {
+    fn mutations(&mut self) -> &mut UserDataMutations {
         &mut self.mutations
-    }
-
-    fn set_error(&mut self, id: &str, toggle: Toggle, error: SharedString) {
-        self.mutation_error = Some((id.to_string(), matches!(toggle, Toggle::Favorite), error));
     }
 
     /// Whole-Series watched flips every Episode server-side; reload them.
     fn saved(&mut self, id: &str, toggle: Toggle, cx: &mut Context<Self>) {
-        if self
-            .mutation_error
-            .as_ref()
-            .is_some_and(|(failed_id, favorite, _)| {
-                failed_id == id && *favorite == matches!(toggle, Toggle::Favorite)
-            })
-        {
-            self.mutation_error = None;
-        }
         if matches!(toggle, Toggle::Played) {
             if id == self.series.id {
                 self.load_episodes(cx);
@@ -107,11 +99,10 @@ impl SeriesView {
             next_up: None,
             loading: true,
             error: None,
-            mutation_error: None,
             scroll: ScrollHandle::new(),
             cursor: Cursor::new(cx),
             rows: RowsHandle::default(),
-            mutations: detail::UserDataMutations::default(),
+            mutations: UserDataMutations::default(),
             _load: Task::ready(()),
             _next_up: Task::ready(()),
         };
@@ -310,24 +301,6 @@ impl SeriesView {
         }
     }
 
-    fn toggle_button(
-        &self,
-        item: &Item,
-        element_id: ElementId,
-        toggle: Toggle,
-        cx: &mut Context<Self>,
-    ) -> Button {
-        let id = item.id.clone();
-        toggle_button(element_id, toggle, &item.user_data, cx).on_click(cx.listener(
-            move |this, _, _, cx| {
-                // gpui-kit Button doesn't stop the click; Episode row would play
-                cx.stop_propagation();
-                let api = this.api.clone();
-                detail::toggle(this, &api, &id, toggle, cx)
-            },
-        ))
-    }
-
     /// `Resume S01E03` / `Play S01E03` for the Next Up Episode.
     fn play_button(&self, cx: &mut Context<Self>) -> Option<Button> {
         let episode = self.next_up.clone()?;
@@ -370,9 +343,9 @@ impl SeriesView {
                     .gap(gap::item())
                     .children(self.play_button(cx))
                     .children([Toggle::Played, Toggle::Favorite].map(|toggle| {
-                        self.toggle_button(
+                        Self::toggle_button(
+                            ("series-toggle", toggle as usize),
                             &self.series,
-                            ("series-toggle", toggle as usize).into(),
                             toggle,
                             cx,
                         )
@@ -420,21 +393,16 @@ impl SeriesView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let episode = &self.episodes[at];
-        let open = {
-            let episode = episode.clone();
-            cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.cursor.set(&episode.id, at);
-                cx.emit(Nav::Open(episode.clone()))
-            })
-        };
-        let play = {
-            let episode = episode.clone();
-            cx.listener(move |this, _: &ClickEvent, _, cx| {
-                cx.stop_propagation(); // row itself opens the Episode page
-                this.cursor.set(&episode.id, at);
-                cx.emit(Nav::Play(episode.clone()))
-            })
-        };
+        let [open, play] = browse::picks(
+            |this: &mut Self| &mut this.cursor,
+            at,
+            Rc::new(episode.clone()),
+            cx,
+        );
+        let play: OnClick = Box::new(move |event, window, cx| {
+            cx.stop_propagation(); // row itself opens the Episode page
+            play(event, window, cx)
+        });
         let progress = episode.user_data.played_percentage.filter(|p| *p > 0.);
         let number = episode
             .index_number
@@ -459,16 +427,15 @@ impl SeriesView {
             progress,
             played: episode.user_data.played,
         };
-        let toggle = self
-            .toggle_button(
-                episode,
-                ElementId::Name(format!("episode-played-{}", episode.id).into()),
-                Toggle::Played,
-                cx,
-            )
-            // one Tab stop after the list, for the current row, not one per Episode
-            .tab_stop(current);
-        episode_row(row, focused, Box::new(open), Box::new(play), toggle, cx)
+        let toggle = Self::toggle_button(
+            ElementId::Name(format!("episode-played-{}", episode.id).into()),
+            episode,
+            Toggle::Played,
+            cx,
+        )
+        // one Tab stop after the list, for the current row, not one per Episode
+        .tab_stop(current);
+        episode_row(row, focused, open, play, toggle, cx)
     }
 }
 
@@ -492,9 +459,7 @@ impl Render for SeriesView {
 
         let none = self.episodes.is_empty();
         let status = Status::pick(
-            self.mutation_error
-                .as_ref()
-                .map(|(_, _, error)| error.clone()),
+            self.mutations.error(),
             self.loading && none,
             // a failed load says so itself, with a Retry
             (none && self.error.is_none()).then(|| "No episodes".into()),

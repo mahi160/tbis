@@ -12,8 +12,8 @@ fi
 current=${last#v}
 range="$last..HEAD"
 
-subjects=$(git log --format=%s "$range")
-bodies=$(git log --format=%b "$range")
+subjects=$(git log --no-merges --format=%s "$range")
+bodies=$(git log --no-merges --format=%b "$range")
 
 IFS=. read -r major minor patch <<EOF
 $current

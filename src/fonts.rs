@@ -1,5 +1,5 @@
 //! The app's one font, Onest (assets/fonts/onest/LICENSE-OFL), for UI text, numbers
-//! (tabular figures, see app.rs), and subtitles. Embedded so it renders regardless of
+//! (tabular figures, see app/render.rs), and subtitles. Embedded so it renders regardless of
 //! what's installed on the machine.
 //!
 //! Used two ways: [`embed`] registers it with GPUI's text system for the UI;
@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use crate::embed::embedded_by_name;
+use crate::embed::{embedded_by_name, extract};
 
 /// (file name, bytes) pairs; the name is also the on-disk name [`extract_dir`] writes.
 const FILES: &[(&str, &[u8])] = &embedded_by_name!(
@@ -42,14 +42,5 @@ pub fn embed(cx: &gpui_kit::App) -> gpui_kit::Result<()> {
 /// open.
 pub fn extract_dir() -> Option<PathBuf> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
-    DIR.get_or_init(write_dir).clone()
-}
-
-fn write_dir() -> Option<PathBuf> {
-    let dir = crate::support_dir::app_support_dir().join("fonts");
-    std::fs::create_dir_all(&dir).ok()?;
-    for (name, bytes) in FILES {
-        std::fs::write(dir.join(name), bytes).ok()?;
-    }
-    Some(dir)
+    DIR.get_or_init(|| extract("fonts", FILES)).clone()
 }

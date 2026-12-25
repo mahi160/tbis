@@ -50,11 +50,7 @@ fn ghost(button: Button, cx: &App) -> Button {
 /// Text button `h` spacing units tall. gpui-kit Medium draws text-sm, which
 /// `theme::apply` makes the body size, so every size shares it.
 fn text_size(button: Button, h: f32) -> Button {
-    Styled::h(
-        button.with_size(Size::Medium),
-        text::fit(h, text::body(), px(0.)),
-    )
-    .px(gap::item())
+    Styled::h(button.with_size(Size::Medium), text::fit(h, text::body())).px(gap::item())
 }
 
 /// Icon-only button, `n` units square.
@@ -75,7 +71,7 @@ impl VegaSize for Button {
     fn xl(self) -> Self {
         Styled::h(
             self.with_size(Size::Large),
-            text::fit(tokens().button.xl, text::lead(), px(0.)),
+            text::fit(tokens().button.xl, text::lead()),
         )
         .px(gap::group())
     }

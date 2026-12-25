@@ -91,7 +91,7 @@ pub struct Item {
     pub people: Vec<Person>,
     /// Streams of the default media source; single-item requests only.
     #[serde(default)]
-    media_streams: Vec<StreamInfo>,
+    pub(super) media_streams: Vec<StreamInfo>,
     /// unverified: assumes the server always sends `Type`; falls back to `Kind::Other`
     /// when it's missing or not one of the kinds this app knows about (e.g. Season).
     #[serde(rename = "Type", default)]
@@ -111,11 +111,6 @@ impl Item {
             },
             _ => self.clone(),
         }
-    }
-
-    /// Special format tags (4K, HDR kind, premium audio, surround); see `media_tags`.
-    pub fn media_tags(&self) -> Vec<&'static str> {
-        media_tags(&self.media_streams)
     }
 
     /// `S02E03 · Name`, or just the name when numbers are missing.
@@ -164,14 +159,14 @@ pub(super) struct StreamInfo {
     pub(super) language: Option<String>,
     /// The container's own title tag, as mpv reports it for an embedded track.
     pub(super) title: Option<String>,
-    codec: Option<String>,
-    profile: Option<String>,
+    pub(super) codec: Option<String>,
+    pub(super) profile: Option<String>,
     pub(super) display_title: Option<String>,
-    width: Option<i32>,
-    height: Option<i32>,
-    channels: Option<i32>,
-    video_range: Option<String>,
-    video_range_type: Option<String>,
+    pub(super) width: Option<i32>,
+    pub(super) height: Option<i32>,
+    pub(super) channels: Option<i32>,
+    pub(super) video_range: Option<String>,
+    pub(super) video_range_type: Option<String>,
     #[serde(default)]
     pub(super) is_default: bool,
     /// Text (SRT, ASS, ...) rather than image (PGS, VobSub) subtitles.
@@ -179,71 +174,7 @@ pub(super) struct StreamInfo {
     pub(super) is_text_subtitle_stream: bool,
     /// The server will serve this subtitle on its own.
     #[serde(default)]
-    supports_external_stream: bool,
-}
-
-impl StreamInfo {
-    /// A `VobSub` track inside the file that declares no canvas size. The server draws it
-    /// on a canvas the size of the picture, which puts the text of a cropped film off
-    /// screen, so the player loads the track itself.
-    fn loads_apart(&self) -> bool {
-        let codec = self.codec.as_deref().unwrap_or_default();
-        !self.is_external
-            && self.supports_external_stream
-            && self.width.is_none()
-            && ["dvdsub", "dvd_subtitle"]
-                .iter()
-                .any(|vobsub| codec.eq_ignore_ascii_case(vobsub))
-    }
-}
-
-/// Tags only for formats worth calling out, best first: 4K, HDR kind, premium audio,
-/// surround layout (e.g. `4K`, `Dolby Vision`, `Dolby Atmos`, `7.1`). Plain HD/SD,
-/// SDR, stereo, and ordinary codecs get none.
-fn media_tags(streams: &[StreamInfo]) -> Vec<&'static str> {
-    let mut tags = Vec::new();
-    if let Some(video) = streams.iter().find(|s| s.kind == "Video") {
-        let (w, h) = (video.width.unwrap_or(0), video.height.unwrap_or(0));
-        if w >= 3200 || h >= 2000 {
-            tags.push("4K");
-        }
-        let range = video.video_range_type.as_deref().unwrap_or_default();
-        tags.extend(match range {
-            _ if range.starts_with("DOVI") => Some("Dolby Vision"),
-            "HDR10Plus" => Some("HDR10+"),
-            "HDR10" => Some("HDR10"),
-            "HLG" => Some("HLG"),
-            _ if video.video_range.as_deref() == Some("HDR") => Some("HDR"),
-            _ => None,
-        });
-    }
-    let mut audio_streams = streams.iter().filter(|s| s.kind == "Audio");
-    let audio = audio_streams
-        .clone()
-        .find(|s| s.is_default)
-        .or_else(|| audio_streams.next());
-    if let Some(audio) = audio {
-        let text =
-            |field: &Option<String>| field.as_deref().unwrap_or_default().to_ascii_lowercase();
-        let (profile, title) = (text(&audio.profile), text(&audio.display_title));
-        let atmos = profile.contains("atmos") || title.contains("atmos");
-        tags.extend(match text(&audio.codec).as_str() {
-            _ if atmos => Some("Dolby Atmos"),
-            "truehd" => Some("Dolby TrueHD"),
-            "eac3" => Some("Dolby Digital+"),
-            "ac3" => Some("Dolby Digital"),
-            "dts" if profile.contains("dts:x") || title.contains("dts:x") => Some("DTS:X"),
-            "dts" if profile.contains("ma") => Some("DTS-HD MA"),
-            "dts" => Some("DTS"),
-            _ => None,
-        });
-        tags.extend(match audio.channels {
-            Some(8) => Some("7.1"),
-            Some(6) => Some("5.1"),
-            _ => None,
-        });
-    }
-    tags
+    pub(super) supports_external_stream: bool,
 }
 
 /// Cast or crew member of an item.
@@ -343,31 +274,34 @@ pub fn normalize_id(id: &str) -> String {
     id.replace('-', "").to_ascii_lowercase()
 }
 
-/// [`apply_user_data`] for items shared with the cards that draw them: only a changed
-/// one is cloned.
-pub fn apply_user_data_shared(items: &mut [Rc<Item>], changes: &[UserDataChange]) -> bool {
-    let mut changed = false;
-    for item in items {
-        let latest = changes.iter().rev().find(|c| c.item_id == item.id);
-        if let Some(change) = latest
-            && item.user_data != change.data
-        {
-            Rc::make_mut(item).user_data = change.data.clone();
-            changed = true;
-        }
-    }
-    changed
+/// The data `item` should change to: the latest pushed for it, unless it already has that.
+fn newer<'a>(item: &Item, changes: &'a [UserDataChange]) -> Option<&'a UserData> {
+    let latest = changes.iter().rev().find(|c| c.item_id == item.id);
+    latest
+        .map(|change| &change.data)
+        .filter(|data| **data != item.user_data)
 }
 
 /// Copies pushed user data onto matching items; true when any changed, so the caller re-renders.
 pub fn apply_user_data(items: &mut [Item], changes: &[UserDataChange]) -> bool {
     let mut changed = false;
     for item in items {
-        for change in changes {
-            if item.id == change.item_id && item.user_data != change.data {
-                item.user_data = change.data.clone();
-                changed = true;
-            }
+        if let Some(data) = newer(item, changes) {
+            item.user_data = data.clone();
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// [`apply_user_data`] for items shared with the cards that draw them: only a changed
+/// one is cloned.
+pub fn apply_user_data_shared(items: &mut [Rc<Item>], changes: &[UserDataChange]) -> bool {
+    let mut changed = false;
+    for item in items {
+        if let Some(data) = newer(item, changes) {
+            Rc::make_mut(item).user_data = data.clone();
+            changed = true;
         }
     }
     changed
@@ -402,12 +336,12 @@ pub struct Stream {
     pub session_id: String,
     pub route: Route,
     /// Set for a capped conversion, which carries none of the file's subtitle tracks:
-    /// the stream index of the one shown with it, if any.
+    /// the stream index of the one drawn into its picture, if any.
     pub drawn: Option<Option<i64>>,
-    /// The `drawn` track is loaded by the player, not drawn into the picture.
-    pub loads_apart: bool,
     /// The audio stream index a capped conversion holds, when the server names it.
     pub audio: Option<i64>,
+    /// The limit in Mbps it was negotiated under; Auto's choice when on Auto.
+    pub cap: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -460,61 +394,9 @@ impl Route {
 }
 
 impl PlaybackItem {
-    /// Special format tags shown beside the Player's clock; see `media_tags`. None for
-    /// a conversion, which no longer has the file's formats.
-    pub fn media_tags(&self) -> Vec<&'static str> {
-        if self.stream.route.has_encoder() && self.stream.route != Route::Server(Conversion::Remux)
-        {
-            return Vec::new();
-        }
-        self.source()
-            .map_or_else(Vec::new, |s| media_tags(&s.media_streams))
-    }
-
-    /// The playing source's subtitles as Direct Play numbers them: the file's own
-    /// streams first, then the sidecars.
-    pub fn subtitle_streams(&self) -> Vec<ServerStream> {
-        self.streams("Subtitle")
-    }
-
-    /// The playing source's audio streams inside the file, as Direct Play lists them.
-    pub fn audio_streams(&self) -> Vec<ServerStream> {
-        let mut streams = self.streams("Audio");
-        streams.retain(|s| !s.external);
-        streams
-    }
-
-    fn streams(&self, kind: &str) -> Vec<ServerStream> {
-        let all = self
-            .source()
-            .map_or(&[][..], |source| source.media_streams.as_slice());
-        let hd = all
-            .iter()
-            .any(|s| s.kind == "Video" && s.width.is_some_and(|width| width > 1024));
-        let mut streams: Vec<_> = all
-            .iter()
-            .filter(|s| s.kind == kind)
-            .map(|s| ServerStream {
-                index: s.index,
-                file_index: (!s.is_external).then(|| file_index(all, s.index)),
-                title: s.display_title.clone().unwrap_or_default(),
-                name: s.title.clone(),
-                lang: s.language.clone(),
-                external: s.is_external,
-                // only a 1080p canvas is known to be what its absence means
-                loads_apart: s.loads_apart() && hd,
-            })
-            .collect();
-        streams.sort_by_key(|s| s.external);
-        streams
-    }
-
-    /// The subtitle stream the player is loading itself for this conversion.
-    pub fn loaded_apart(&self) -> Option<i64> {
-        self.stream
-            .drawn
-            .flatten()
-            .filter(|_| self.stream.loads_apart)
+    /// The playing source's bits per second.
+    pub fn bitrate(&self) -> Option<u64> {
+        self.source()?.bitrate
     }
 
     /// The subtitle stream the server would pick for this user.
@@ -529,8 +411,6 @@ impl PlaybackItem {
 pub struct Picks {
     pub audio: Option<i64>,
     pub subtitle: Option<i64>,
-    /// The player loads `subtitle` itself: the server is not to draw it.
-    pub loads_apart: bool,
 }
 
 /// The number mpv gives the file's stream that Jellyfin calls `index`. Jellyfin also
@@ -540,27 +420,31 @@ pub(super) fn file_index(streams: &[StreamInfo], index: i64) -> i64 {
     index - streams.iter().filter(beside).count() as i64
 }
 
-pub struct ServerStream {
-    /// Jellyfin's number, which its requests take.
-    pub index: i64,
-    /// mpv's number for a track inside the file.
-    pub file_index: Option<i64>,
-    pub title: String,
-    /// The container's own title tag.
-    pub name: Option<String>,
-    pub lang: Option<String>,
-    pub external: bool,
-    /// The player loads it rather than have the server draw it.
-    pub loads_apart: bool,
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub(super) struct MediaSource {
     pub(super) id: String,
     pub(super) default_subtitle_stream_index: Option<i64>,
+    /// The whole file, in bits per second.
+    bitrate: Option<u64>,
     #[serde(default)]
     pub(super) media_streams: Vec<StreamInfo>,
+    #[serde(default)]
+    pub(super) media_attachments: Vec<Attachment>,
+}
+
+/// A file carried inside the video's container.
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub(super) struct Attachment {
+    mime_type: Option<String>,
+}
+
+impl Attachment {
+    pub(super) fn is_font(&self) -> bool {
+        let mime = self.mime_type.as_deref().unwrap_or_default();
+        mime.contains("font") || mime.contains("opentype")
+    }
 }
 
 /// A chapter marker; Jellyfin's own (possibly auto-generated), not mpv's embedded ones --
@@ -740,51 +624,5 @@ mod tests {
             "S04E15 · Show - S04E15 - "
         );
         assert_eq!(label("Pilot", 1, 1), "S01E01 · Pilot");
-    }
-
-    #[test]
-    fn a_converted_stream_claims_none_of_the_files_formats() {
-        let mut item: super::PlaybackItem = serde_json::from_value(serde_json::json!({
-            "Id": "m",
-            "MediaSources": [{"Id": "m", "MediaStreams": [
-                {"Type": "Video", "Width": 3840, "Height": 1600, "VideoRangeType": "HDR10"},
-            ]}]
-        }))
-        .unwrap();
-        for (route, tags) in [
-            (super::Route::DirectPlay, &["4K", "HDR10"][..]),
-            (
-                super::Route::Server(super::Conversion::Remux),
-                &["4K", "HDR10"],
-            ),
-            (super::Route::Server(super::Conversion::Video), &[]),
-        ] {
-            item.stream.route = route;
-            assert_eq!(item.media_tags(), tags);
-        }
-    }
-
-    #[test]
-    fn media_tags_from_streams() {
-        let item: Item = serde_json::from_value(serde_json::json!({
-            "Id": "m", "Name": "Movie",
-            "MediaStreams": [
-                {"Type": "Video", "Width": 3840, "Height": 1600, "VideoRange": "HDR", "VideoRangeType": "DOVIWithHDR10"},
-                {"Type": "Audio", "Codec": "eac3", "Channels": 6},
-                {"Type": "Audio", "Codec": "truehd", "Profile": "TrueHD + Dolby Atmos", "Channels": 8, "IsDefault": true},
-            ]
-        }))
-        .unwrap();
-        assert_eq!(
-            item.media_tags(),
-            ["4K", "Dolby Vision", "Dolby Atmos", "7.1"]
-        );
-
-        let plain: Item = serde_json::from_value(serde_json::json!({
-            "Id": "e", "Name": "Ep",
-            "MediaStreams": [{"Type": "Video", "Width": 1920, "Height": 1080}, {"Type": "Audio", "Codec": "aac", "Channels": 2}]
-        }))
-        .unwrap();
-        assert!(plain.media_tags().is_empty(), "1080p stereo is not special");
     }
 }

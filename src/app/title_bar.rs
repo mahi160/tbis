@@ -79,7 +79,7 @@ impl AppView {
                     )
                     .item(
                         PopupMenuItem::new("Log out").on_click(move |_, window, cx| {
-                            this.update(cx, |this, cx| this.log_out(window, cx)).ok();
+                            this.update(cx, |this, cx| this.sign_out(window, cx)).ok();
                         }),
                     )
             });

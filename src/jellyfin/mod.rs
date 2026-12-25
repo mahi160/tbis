@@ -1,21 +1,26 @@
-//! Jellyfin server client: `types` holds the data, `api` the signed-in client,
-//! `playback` stream negotiation and play reports, `images` its image URLs, `auth`
-//! sign-in, and `socket` server notifications.
+//! Jellyfin server client: `types` holds the data, `media` its format tags, `subtitles`
+//! how the Player loads them, `api` the signed-in client, `playback` stream negotiation
+//! and play reports, `images` its image URLs, `auth` sign-in, and `socket` server
+//! notifications.
 //! This file holds the shared request helpers.
 
 mod api;
 mod auth;
 mod images;
+mod media;
 mod playback;
 mod socket;
+mod subtitles;
 mod types;
 
-pub use api::{Api, loaded_apart_path};
+pub use api::Api;
 pub use auth::{
     login, public_users, quick_connect_initiate, quick_connect_login, quick_connect_poll,
 };
 pub use images::blurred;
+pub use playback::step_below;
 pub use socket::{LibraryChange, Listener, ServerEvent, listen};
+pub use subtitles::{Fetched, ServerStream};
 pub use types::*;
 
 use std::sync::Arc;
@@ -155,6 +160,8 @@ pub(crate) mod tests {
 
     #[derive(Clone)]
     pub(crate) struct Request {
+        /// The request line and headers.
+        pub(crate) head: String,
         pub(crate) method: String,
         /// Path and query.
         pub(crate) target: String,
@@ -162,13 +169,19 @@ pub(crate) mod tests {
     }
 
     impl Request {
+        /// The request line.
+        pub(crate) fn line(&self) -> &str {
+            self.head.lines().next().unwrap_or_default()
+        }
+
         /// The JSON body; `Null` when there is none.
         pub(crate) fn json(&self) -> serde_json::Value {
             serde_json::from_str(&self.body).unwrap_or_default()
         }
     }
 
-    /// Serves one request at a time with `answer`'s status and body; returns its URL.
+    /// Serves one request at a time with `answer`'s status and body, a redirect's body
+    /// being its `Location`; returns its URL.
     pub(crate) fn scripted_server(
         mut answer: impl FnMut(&Request) -> (u16, String) + Send + 'static,
     ) -> String {
@@ -190,14 +203,24 @@ pub(crate) mod tests {
                 let mut body = vec![0; length];
                 reader.read_exact(&mut body).unwrap();
                 let mut words = head.split_whitespace().map(String::from);
+                let (method, target) = (
+                    words.next().unwrap_or_default(),
+                    words.next().unwrap_or_default(),
+                );
                 let request = Request {
-                    method: words.next().unwrap_or_default(),
-                    target: words.next().unwrap_or_default(),
+                    head,
+                    method,
+                    target,
                     body: String::from_utf8(body).unwrap(),
                 };
-                let (status, body) = answer(&request);
+                let (status, mut body) = answer(&request);
+                let mut location = String::new();
+                if (300..400).contains(&status) {
+                    location = format!("Location: {body}\r\n");
+                    body.clear();
+                }
                 let response = format!(
-                    "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status} Test\r\n{location}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 reader.get_mut().write_all(response.as_bytes()).unwrap();
@@ -215,53 +238,42 @@ pub(crate) mod tests {
             user_name: "test".into(),
             token: "test-token".into(),
         };
-        let http = Arc::new(reqwest_client::ReqwestClient::new());
+        let http = Arc::new(crate::http_client());
         let api = Api::new(http, session, server.into(), "device".into(), tx);
         (api, rx)
     }
 
     /// Minimal fake Jellyfin: accepts password "right", or empty for passwordless "guest".
     pub(super) fn fake_server() -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let mut stream = stream.unwrap();
-                let mut buf = [0u8; 4096];
-                let n = stream.read(&mut buf).unwrap();
-                let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                let (status, body) = if req.starts_with("GET /System/Info/Public") {
-                    ("200 OK", r#"{"Version":"10.10.0"}"#)
-                } else if req.starts_with("POST /Users/AuthenticateByName") {
-                    let mahi =
-                        req.contains(r#""Username":"mahi""#) && req.contains(r#""Pw":"right""#);
-                    let guest = req.contains(r#""Username":"guest""#) && req.contains(r#""Pw":"""#);
-                    if (mahi || guest) && req.contains("DeviceId=\"dev\"") {
-                        (
-                            "200 OK",
-                            r#"{"AccessToken":"tok","User":{"Id":"u1","Name":"mahi"}}"#,
-                        )
-                    } else {
-                        ("401 Unauthorized", "")
-                    }
-                } else if req.starts_with("GET /MediaSegments/ep1") {
+        let url = scripted_server(|request| {
+            let (head, body) = (&request.head, &request.body);
+            let (status, body) = if head.starts_with("GET /System/Info/Public") {
+                (200, r#"{"Version":"10.10.0"}"#)
+            } else if head.starts_with("POST /Users/AuthenticateByName") {
+                let mahi =
+                    body.contains(r#""Username":"mahi""#) && body.contains(r#""Pw":"right""#);
+                let guest = body.contains(r#""Username":"guest""#) && body.contains(r#""Pw":"""#);
+                if (mahi || guest) && head.contains("DeviceId=\"dev\"") {
                     (
-                        "200 OK",
-                        r#"{"Items":[{"Type":"Outro","StartTicks":12000000000,"EndTicks":13000000000},{"Type":"Recap","StartTicks":0,"EndTicks":100},{"Type":"Intro","StartTicks":300000000,"EndTicks":900000000}]}"#,
+                        200,
+                        r#"{"AccessToken":"tok","User":{"Id":"u1","Name":"mahi"}}"#,
                     )
-                } else if req.starts_with("GET /Expired") {
-                    ("401 Unauthorized", "")
                 } else {
-                    ("404 Not Found", "")
-                };
-                let resp = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                stream.write_all(resp.as_bytes()).unwrap();
-            }
+                    (401, "")
+                }
+            } else if head.starts_with("GET /MediaSegments/ep1") {
+                (
+                    200,
+                    r#"{"Items":[{"Type":"Outro","StartTicks":12000000000,"EndTicks":13000000000},{"Type":"Recap","StartTicks":0,"EndTicks":100},{"Type":"Intro","StartTicks":300000000,"EndTicks":900000000}]}"#,
+                )
+            } else if head.starts_with("GET /Expired") {
+                (401, "")
+            } else {
+                (404, "")
+            };
+            (status, body.to_string())
         });
-        format!("{addr}/")
+        format!("{}/", url.trim_start_matches("http://"))
     }
 
     #[test]

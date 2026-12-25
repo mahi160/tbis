@@ -5,7 +5,7 @@ use std::time::Duration;
 use futures::stream::{FuturesUnordered, StreamExt as _};
 use gpui_kit::*;
 
-use super::HomeView;
+use super::{HomeView, Slot};
 use crate::components::OnClick;
 use crate::components::detail::tag_labels;
 use crate::components::hero::{Hero, HeroCarousel, Peek, SIDES};
@@ -99,7 +99,8 @@ impl HomeView {
     /// no overview, age rating or streams. A failed lookup keeps the list item.
     pub(super) fn choose_featured(&mut self, cx: &mut Context<Self>) {
         let active = self.featured.get(self.hero.active).map(|f| f.id.clone());
-        let picked: Vec<Item> = interleave(&self.movies.data, &self.series.data)
+        let movies = self.loaded(&Slot::Movies);
+        let picked: Vec<Item> = interleave(movies, self.loaded(&Slot::Series))
             .into_iter()
             // a slide already detailed stays so until its new details arrive
             .map(|item| {
@@ -259,7 +260,7 @@ mod tests {
 
     use gpui_kit::{AppContext as _, Task, TestAppContext};
 
-    use super::{HomeView, interleave};
+    use super::{HomeView, Slot, interleave};
     use crate::config::HomeLayout;
     use crate::jellyfin::{Api, Item, Session};
 
@@ -278,7 +279,11 @@ mod tests {
         let home = cx.new(|cx| HomeView::new(api, HomeLayout::Modern, cx));
 
         home.update(cx, |this, cx| {
-            this.movies.data = vec![item("m1", 0), item("m2", 0)];
+            let films = |this: &mut HomeView, ids: [&str; 2]| {
+                let row = this.row_mut(&Slot::Movies.id()).unwrap();
+                row.section.data = ids.map(|id| item(id, 0)).into();
+            };
+            films(this, ["m1", "m2"]);
             this.choose_featured(cx);
             // a wait is running
             this.advance = Some(Task::ready(()));
@@ -286,7 +291,7 @@ mod tests {
             this.choose_featured(cx);
             assert!(this.advance.is_some());
 
-            this.movies.data = vec![item("m3", 0), item("m2", 0)];
+            films(this, ["m3", "m2"]);
             this.choose_featured(cx);
             assert!(this.advance.is_none());
             // the slides' details are not what is under test

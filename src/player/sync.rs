@@ -9,8 +9,10 @@
 use gpui_kit::*;
 
 use crate::components::subtitle_sync::{StripLine, SubtitleStrip, subtitle_strip};
+use crate::jellyfin::Fetched;
 use crate::mpv::TrackKind;
 
+use super::subtitles::{self, Entry};
 use super::{PlayerView, SubSyncAlign, SubSyncNext, SubSyncPrevious, ToggleSubSync};
 
 /// Seconds the strip shows each side of the playhead.
@@ -202,6 +204,12 @@ impl PlayerView {
             return;
         };
         let url = self.playback.item.as_ref().and_then(|item| {
+            // a text track the player loaded over a conversion, listed as the file's own
+            if let Some(Entry::Fetched(stream)) = subtitles::entry(item, track.id)
+                && matches!(stream.fetched, Some(Fetched::Srt | Fetched::Ass))
+            {
+                return Some(self.api.subtitle_url(item, stream.index, "srt"));
+            }
             self.api.subtitle_lines_url(
                 item,
                 track.external.as_deref(),
@@ -262,11 +270,7 @@ impl PlayerView {
             return;
         };
         let start = cues[ix].start;
-        let Some(time) = self
-            .mpv
-            .as_ref()
-            .and_then(|mpv| mpv.property("time-pos")?.parse::<f64>().ok())
-        else {
+        let Some(time) = self.mpv.as_ref().and_then(|mpv| mpv.number("time-pos")) else {
             return;
         };
         if self.set_sub_delay(time - start, window, cx)

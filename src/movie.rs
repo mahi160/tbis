@@ -9,12 +9,13 @@ use crate::components::detail::{
 };
 use crate::components::layout::scroll_page;
 use crate::components::status::{Status, inline_status};
-use crate::components::toggle_button::{Toggle, toggle_button};
+use crate::components::toggle_button::Toggle;
 use crate::components::typography::{caption, paragraph, title};
 use crate::design::{gap, size};
-use crate::detail::{self, UserDataView};
+use crate::detail;
 use crate::jellyfin::{Api, Item, Kind, UserData, episode_code};
 use crate::nav::Nav;
+use crate::user_data::{UserDataMutations, UserDataView};
 
 /// Movie or Episode detail: art, title, meta, overview, and a Play/Resume button.
 /// An Episode shows its still instead of a poster, under its Series and code.
@@ -23,36 +24,23 @@ pub struct MovieView {
     movie: Item,
     loading: bool,
     error: Option<SharedString>,
-    mutation_error: Option<(String, bool, SharedString)>,
-    mutations: detail::UserDataMutations,
+    mutations: UserDataMutations,
     _load: Task<()>,
 }
 
 impl EventEmitter<Nav> for MovieView {}
 
 impl UserDataView for MovieView {
+    fn api(&self) -> &Api {
+        &self.api
+    }
+
     fn user_data(&mut self, id: &str) -> Option<&mut UserData> {
         (self.movie.id == id).then_some(&mut self.movie.user_data)
     }
 
-    fn mutations(&mut self) -> &mut detail::UserDataMutations {
+    fn mutations(&mut self) -> &mut UserDataMutations {
         &mut self.mutations
-    }
-
-    fn set_error(&mut self, id: &str, toggle: Toggle, error: SharedString) {
-        self.mutation_error = Some((id.to_string(), matches!(toggle, Toggle::Favorite), error));
-    }
-
-    fn saved(&mut self, id: &str, toggle: Toggle, _: &mut Context<Self>) {
-        if self
-            .mutation_error
-            .as_ref()
-            .is_some_and(|(failed_id, favorite, _)| {
-                failed_id == id && *favorite == matches!(toggle, Toggle::Favorite)
-            })
-        {
-            self.mutation_error = None;
-        }
     }
 }
 
@@ -63,8 +51,7 @@ impl MovieView {
             movie,
             loading: true,
             error: None,
-            mutation_error: None,
-            mutations: detail::UserDataMutations::default(),
+            mutations: UserDataMutations::default(),
             _load: Task::ready(()),
         };
         this.refresh(cx);
@@ -167,17 +154,12 @@ impl Render for MovieView {
                             })),
                     )
                     .children([Toggle::Played, Toggle::Favorite].map(|toggle| {
-                        let id = self.movie.id.clone();
-                        toggle_button(
+                        Self::toggle_button(
                             ("movie-toggle", toggle as usize),
+                            &self.movie,
                             toggle,
-                            &self.movie.user_data,
                             cx,
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let api = this.api.clone();
-                            detail::toggle(this, &api, &id, toggle, cx)
-                        }))
                     })),
             );
         let image = if episode {
@@ -196,10 +178,7 @@ impl Render for MovieView {
         let header = detail_header(image, back, body, cx);
 
         let status = Status::pick(
-            self.mutation_error
-                .as_ref()
-                .map(|(_, _, error)| error.clone())
-                .or_else(|| self.error.clone()),
+            self.mutations.error().or_else(|| self.error.clone()),
             self.loading,
             None,
         );

@@ -31,16 +31,23 @@ pub fn choice_menu(
 /// A labelled `(label, checked)` list opened as a submenu.
 pub type Submenu = (SharedString, Vec<(SharedString, bool)>);
 
+/// The row picked in a `choice_menu_with_submenu`; lists give the index within them.
+#[derive(Clone, Copy)]
+pub enum Pick {
+    Option(usize),
+    Submenu(usize),
+    Action,
+}
+
 /// `choice_menu` whose last rows open `submenu`, a second list of choices, then run
-/// `actions`; `on_pick` gets the list (0: `options`, 1: `submenu`, 2: `actions`) and
-/// the index within it.
+/// `action`; `on_pick` gets the picked row.
 pub fn choice_menu_with_submenu(
     button: Button,
     options: Vec<(SharedString, bool)>,
     submenu: Submenu,
-    actions: Vec<SharedString>,
+    action: SharedString,
     scrollable: bool,
-    on_pick: impl Fn(usize, usize, &mut App) + 'static,
+    on_pick: impl Fn(Pick, &mut App) + 'static,
     on_open: impl Fn(&bool, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let on_pick = Rc::new(on_pick);
@@ -49,23 +56,21 @@ pub fn choice_menu_with_submenu(
         .dropdown_menu(move |menu, window, cx| {
             let main = on_pick.clone();
             let menu = choices(menu.scrollable(scrollable), &options, move |ix, cx| {
-                main(0, ix, cx)
+                main(Pick::Option(ix), cx)
             })
             .separator();
             let (sub_pick, nested) = (on_pick.clone(), nested.clone());
-            let mut menu = menu.submenu(label.clone(), window, cx, move |menu, _, _| {
+            let action_pick = on_pick.clone();
+            menu.submenu(label.clone(), window, cx, move |menu, _, _| {
                 let on_pick = sub_pick.clone();
                 choices(menu.scrollable(scrollable), &nested, move |ix, cx| {
-                    on_pick(1, ix, cx)
+                    on_pick(Pick::Submenu(ix), cx)
                 })
-            });
-            for (ix, action) in actions.iter().enumerate() {
-                let on_pick = on_pick.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(action.clone()).on_click(move |_, _, cx| on_pick(2, ix, cx)),
-                );
-            }
-            menu
+            })
+            .item(
+                PopupMenuItem::new(action.clone())
+                    .on_click(move |_, _, cx| action_pick(Pick::Action, cx)),
+            )
         })
         .on_open_change(on_open)
         .into_any_element()

@@ -1,8 +1,9 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use anyhow::Result;
 use futures::channel::mpsc::UnboundedSender;
-use gpui_kit::http_client::{AsyncBody, HttpClient, Method, Request, Response};
+use gpui_kit::http_client::{AsyncBody, HttpClient, Method, Request, Response, http};
 use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::language::same_language;
@@ -11,7 +12,7 @@ use super::types::{
     ExternalSubtitle, Item, Kind, Library, PlaybackItem, Segment, SegmentKind, Session, Sort,
     StreamInfo, file_index, ticks_to_seconds,
 };
-use super::{HttpStatus, SessionExpired, auth_header, read_json, read_json_within, send};
+use super::{HttpStatus, MAX_JSON, SessionExpired, auth_header, read_json_within, send};
 
 /// Tags needed by `Api::wide_image_url`.
 const WIDE_IMAGES: &str = "EnableImageTypes=Primary,Thumb,Backdrop&ImageTypeLimit=1";
@@ -89,6 +90,8 @@ pub struct Api {
     pub(super) device_id: String,
     /// Fired on every 401 so the app can drop the session and return to sign-in.
     expired: UnboundedSender<()>,
+    /// The connection's speed in bits per second, and when it was taken.
+    pub(super) link: Arc<Mutex<Option<(Instant, u64)>>>,
 }
 
 impl Api {
@@ -105,6 +108,7 @@ impl Api {
             server,
             device_id,
             expired,
+            link: Arc::default(),
         }
     }
 
@@ -120,22 +124,34 @@ impl Api {
         })
     }
 
-    pub(super) async fn get<T: DeserializeOwned>(&self, path_and_query: &str) -> Result<T> {
-        let request = Request::builder()
-            .uri(format!("{}{path_and_query}", self.server))
+    /// A request for `url` carrying the session token.
+    pub(super) fn authorized(&self, url: &str) -> http::request::Builder {
+        Request::builder()
+            .uri(url)
             .header("Authorization", self.auth_header())
-            .body(AsyncBody::empty())?;
-        read_json(self.send(request).await?).await
     }
 
-    /// `get` for every item of a Library or of the watch history, whose size nothing
-    /// caps: no limit until real ones are measured.
-    async fn get_collection(&self, path_and_query: &str) -> Result<ItemsResult> {
-        let request = Request::builder()
-            .uri(format!("{}{path_and_query}", self.server))
-            .header("Authorization", self.auth_header())
-            .body(AsyncBody::empty())?;
-        read_json_within(self.send(request).await?, u64::MAX).await
+    pub(super) async fn get<T: DeserializeOwned>(&self, path_and_query: &str) -> Result<T> {
+        self.get_within(path_and_query, MAX_JSON).await
+    }
+
+    /// `get` reading at most `limit` bytes of the answer.
+    async fn get_within<T: DeserializeOwned>(&self, path_and_query: &str, limit: u64) -> Result<T> {
+        let url = format!("{}{path_and_query}", self.server);
+        let request = self.authorized(&url).body(AsyncBody::empty())?;
+        read_json_within(self.send(request).await?, limit).await
+    }
+
+    /// The items of an item listing.
+    async fn get_items(&self, path_and_query: &str) -> Result<Vec<Item>> {
+        Ok(self.get::<ItemsResult>(path_and_query).await?.items)
+    }
+
+    /// `get_items` for every item of a Library or of the watch history, whose size
+    /// nothing caps: no limit until real ones are measured.
+    async fn get_collection(&self, path_and_query: &str) -> Result<Vec<Item>> {
+        let result: ItemsResult = self.get_within(path_and_query, u64::MAX).await?;
+        Ok(result.items)
     }
 
     pub(super) async fn request(
@@ -154,11 +170,10 @@ impl Api {
         path: &str,
         body: serde_json::Value,
     ) -> Result<Request<AsyncBody>> {
-        Ok(Request::builder()
+        Ok(self
+            .authorized(&format!("{}{path}", self.server))
             .method(method)
-            .uri(format!("{}{path}", self.server))
             .header("Content-Type", "application/json")
-            .header("Authorization", self.auth_header())
             .body(AsyncBody::from(body.to_string()))?)
     }
 
@@ -170,7 +185,7 @@ impl Api {
     /// `items` asking for the image tags `images` names instead of the poster's.
     async fn items_with(&self, kind: Kind, images: &str, extra: &str) -> Result<Vec<Item>> {
         let query = self.items_path(kind, images, extra);
-        Ok(self.get::<ItemsResult>(&query).await?.items)
+        self.get_items(&query).await
     }
 
     fn items_path(&self, kind: Kind, images: &str, extra: &str) -> String {
@@ -218,42 +233,29 @@ impl Api {
         let Some(source) = item.source() else {
             return Vec::new();
         };
-        let mut sidecars: Vec<_> = source
+        let sidecars: Vec<_> = source
             .media_streams
             .iter()
             .filter(|s| s.kind == "Subtitle" && s.is_external)
             .map(|s| ExternalSubtitle {
-                url: self.subtitle_srt_url(item, s.index),
+                url: self.subtitle_url(item, s.index, "srt"),
                 title: s.display_title.clone().unwrap_or_default(),
                 lang: s.language.clone().unwrap_or_default(),
                 is_default: s.is_default,
             })
             .collect();
-        // last, so the sidecars keep their numbers and it is the one left selected
-        if let Some(index) = item.loaded_apart() {
-            let stream = item.subtitle_streams().into_iter();
-            sidecars.extend(
-                stream
-                    .filter(|s| s.index == index)
-                    .map(|s| ExternalSubtitle {
-                        url: format!("{}{}", self.server, loaded_apart_path(&item.id, index)),
-                        title: s.title,
-                        lang: s.lang.unwrap_or_default(),
-                        is_default: true,
-                    }),
-            );
-        }
         sidecars
     }
 
-    /// Subtitle stream `index` of `item` as SRT, extracted by the server if embedded.
+    /// Subtitle stream `index` of `item` on its own, as `format` (`srt`, `ass` or
+    /// `mks`), extracted by the server if embedded.
     // Not the item's `DeliveryUrl` (often absent outright on this generic detail
     // endpoint, unlike PlaybackInfo): it also bakes in the resume position as the
     // subtitle's own zero point, so on a resumed item every cue would land before
     // mpv's real (absolute-timeline) seek target.
-    fn subtitle_srt_url(&self, item: &PlaybackItem, index: i64) -> String {
+    pub fn subtitle_url(&self, item: &PlaybackItem, index: i64, format: &str) -> String {
         format!(
-            "{}/Videos/{}/{}/Subtitles/{}/Stream.srt",
+            "{}/Videos/{}/{}/Subtitles/{}/Stream.{format}",
             self.server, item.id, item.id, index
         )
     }
@@ -277,7 +279,7 @@ impl Api {
         }
         let source = item.source()?;
         let index = embedded_text_subtitle(&source.media_streams, ff_index?, lang)?;
-        Some(self.subtitle_srt_url(item, index))
+        Some(self.subtitle_url(item, index, "srt"))
     }
 
     /// Text at `url` on the server, e.g. a subtitle's SRT.
@@ -312,7 +314,7 @@ impl Api {
         within: Option<&Library>,
     ) -> Result<Vec<Item>> {
         let query = self.items_path(kind, POSTER_IMAGES, &library_query(kind, sort, within));
-        Ok(self.get_collection(&query).await?.items)
+        self.get_collection(&query).await
     }
 
     /// Random items of `kind` (Movies and Series when `None`) that have a backdrop, for
@@ -323,7 +325,14 @@ impl Api {
             self.session.user_id,
             kind.map_or("Movie,Series", Kind::as_str),
         );
-        Ok(self.get::<ItemsResult>(&path).await?.items)
+        self.get_items(&path).await
+    }
+
+    /// Ends this token on the server, so a copy of it stops working.
+    pub async fn log_out(&self) -> Result<()> {
+        let path = "/Sessions/Logout";
+        self.request(Method::POST, path, serde_json::Value::Null)
+            .await
     }
 
     /// Every played Movie and Episode (no images), for Watch stats.
@@ -332,7 +341,7 @@ impl Api {
             "/Items?userId={}&Recursive=true&IncludeItemTypes=Movie,Episode&Filters=IsPlayed&EnableImages=false",
             self.session.user_id
         );
-        Ok(self.get_collection(&path).await?.items)
+        self.get_collection(&path).await
     }
 
     /// Any item with its overview.
@@ -344,7 +353,7 @@ impl Api {
     /// Numbered seasons first, Specials (season 0) last.
     pub async fn seasons(&self, series_id: &str) -> Result<Vec<Item>> {
         let path = format!("/Shows/{series_id}/Seasons?userId={}", self.session.user_id);
-        let mut seasons = self.get::<ItemsResult>(&path).await?.items;
+        let mut seasons = self.get_items(&path).await?;
         seasons.sort_by_key(|s| match s.index_number {
             Some(0) | None => i32::MAX,
             Some(n) => n,
@@ -357,7 +366,7 @@ impl Api {
             "/Shows/{series_id}/Episodes?userId={}&seasonId={season_id}&Fields=Overview&EnableImageTypes=Primary&ImageTypeLimit=1",
             self.session.user_id
         );
-        Ok(self.get::<ItemsResult>(&path).await?.items)
+        self.get_items(&path).await
     }
 
     /// Episodes before and after `episode_id` in the server's order, crossing seasons.
@@ -370,7 +379,7 @@ impl Api {
             "/Shows/{series_id}/Episodes?userId={}&{WIDE_IMAGES}",
             self.session.user_id
         );
-        let mut episodes = self.get::<ItemsResult>(&path).await?.items;
+        let mut episodes = self.get_items(&path).await?;
         let Some(at) = episodes.iter().position(|e| e.id == episode_id) else {
             return Ok((None, None));
         };
@@ -385,12 +394,7 @@ impl Api {
             "/Shows/NextUp?seriesId={series_id}&userId={}&Limit=1",
             self.session.user_id
         );
-        Ok(self
-            .get::<ItemsResult>(&path)
-            .await?
-            .items
-            .into_iter()
-            .next())
+        Ok(self.get_items(&path).await?.into_iter().next())
     }
 
     /// Started, unfinished Movies and Episodes, most recent first.
@@ -399,7 +403,7 @@ impl Api {
             "/UserItems/Resume?userId={}&IncludeItemTypes=Movie,Episode&Limit={limit}&{WIDE_IMAGES}",
             self.session.user_id
         );
-        Ok(self.get::<ItemsResult>(&path).await?.items)
+        self.get_items(&path).await
     }
 
     /// Next Episode of every followed Series.
@@ -408,7 +412,7 @@ impl Api {
             "/Shows/NextUp?userId={}&Limit={limit}&{WIDE_IMAGES}",
             self.session.user_id
         );
-        Ok(self.get::<ItemsResult>(&path).await?.items)
+        self.get_items(&path).await
     }
 
     /// Unplayed items of one kind, newest first (Series by newest Episode).
@@ -453,11 +457,6 @@ impl Api {
     }
 }
 
-/// The server path of subtitle stream `index` of `item_id` on its own, container and all.
-pub fn loaded_apart_path(item_id: &str, index: i64) -> String {
-    format!("/Videos/{item_id}/{item_id}/Subtitles/{index}/Stream.mks")
-}
-
 /// Whether `url` is on `server`, so it may carry the access token.
 fn own_url(server: &str, url: &str) -> bool {
     url.strip_prefix(server)
@@ -495,15 +494,14 @@ fn library_query(kind: Kind, sort: Sort, within: Option<&Library>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Api, UserViewsResult, embedded_text_subtitle, library_query, own_url};
-    use crate::jellyfin::tests::fake_server;
+    use super::{UserViewsResult, embedded_text_subtitle, library_query, own_url};
+    use crate::jellyfin::tests::{api_for, fake_server};
     use crate::jellyfin::types::StreamInfo;
     use crate::jellyfin::{
-        Item, Kind, Library, Person, PlaybackItem, Segment, SegmentKind, Session, SessionExpired,
-        Sort, TrickplayInfo,
+        Item, Kind, Library, Person, PlaybackItem, Segment, SegmentKind, SessionExpired, Sort,
+        TrickplayInfo,
     };
     use gpui_kit::http_client::Method;
-    use std::sync::Arc;
 
     #[test]
     fn subtitle_lines_come_only_from_this_server() {
@@ -595,16 +593,8 @@ mod tests {
 
     #[test]
     fn unauthorized_signals_session_expired() {
-        let (tx, mut rx) = futures::channel::mpsc::unbounded();
-        let session = Session {
-            server: format!("http://{}", fake_server().trim_end_matches('/')),
-            user_id: "u1".into(),
-            user_name: "mahi".into(),
-            token: "tok".into(),
-        };
-        let http = Arc::new(reqwest_client::ReqwestClient::new());
-        let server = session.server.clone();
-        let api = Api::new(http, session, server, "dev".into(), tx);
+        let server = format!("http://{}", fake_server().trim_end_matches('/'));
+        let (api, mut rx) = api_for(&server);
         let get = |path| futures::executor::block_on(api.get::<serde_json::Value>(path));
 
         assert!(get("/Expired").unwrap_err().is::<SessionExpired>());
@@ -634,17 +624,10 @@ mod tests {
 
     #[test]
     fn urls_follow_server_in_use() {
-        let (tx, _rx) = futures::channel::mpsc::unbounded();
-        let session = Session {
-            // nothing listens here: a request built from the saved address fails
-            server: "http://127.0.0.1:1".into(),
-            user_id: "u1".into(),
-            user_name: "mahi".into(),
-            token: "tok".into(),
-        };
         let in_use = format!("http://{}", fake_server().trim_end_matches('/'));
-        let http = Arc::new(reqwest_client::ReqwestClient::new());
-        let api = Api::new(http, session, in_use.clone(), "dev".into(), tx);
+        let (mut api, _expired) = api_for(&in_use);
+        // nothing listens here: a request built from the saved address fails
+        api.session.server = "http://127.0.0.1:1".into();
 
         let segments = futures::executor::block_on(api.segments("ep1"));
         assert_eq!(

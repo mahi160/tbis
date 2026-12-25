@@ -206,7 +206,7 @@ pub fn check_badge() -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .bg(black(0.6))
+        .bg(overlay::SCRIM)
         .text_color(overlay::WHITE)
         .child(Icon::new(IconName::Check).size(icon::sm()))
 }
@@ -228,6 +228,16 @@ pub fn progress_bar(id: impl Into<ElementId>, percent: f64, cx: &App) -> Progres
         .w_auto()
 }
 
+/// Muted rounded tile with its content centered, shown in place of a missing picture.
+pub(super) fn fallback_tile(muted: Hsla) -> Div {
+    div()
+        .rounded(radius::base())
+        .bg(muted)
+        .flex()
+        .items_center()
+        .justify_center()
+}
+
 /// Image filling its `relative` parent; the tbis mark on a muted tile when missing.
 /// Corner radius has to sit on the image itself: a wrapping div's
 /// `overflow_hidden` clips to a plain rectangle, not to its rounded shape.
@@ -241,13 +251,8 @@ pub fn image(url: Option<String>, cx: &App) -> AnyElement {
         radius::base(),
     );
     let placeholder = move || {
-        div()
+        fallback_tile(muted)
             .size_full()
-            .rounded(radius)
-            .bg(muted)
-            .flex()
-            .items_center()
-            .justify_center()
             .child(logo_mark(sp(8.)).text_color(muted_fg.opacity(opacity::HALF)))
             .into_any_element()
     };

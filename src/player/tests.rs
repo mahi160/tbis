@@ -196,6 +196,21 @@ fn a_menu_that_goes_away_unannounced_leaves_the_keys_and_the_hiding(cx: &mut Tes
     assert!(!player.read_with(cx, |this, _| this.controls_visible));
 }
 
+#[gpui_kit::test]
+fn a_reload_keeps_what_the_viewer_decided_about_the_item(cx: &mut TestAppContext) {
+    let (player, cx) = open(cx);
+    player.update(cx, |this, cx| {
+        // Up next cancelled, and an intro already skipped that the viewer may sit through
+        this.playback.about.next_cancelled = true;
+        this.playback.about.auto_skipped = Some(12.);
+        // as after a quality change, Auto's step down, or Retry
+        this.reload_current(cx);
+
+        assert!(this.playback.about.next_cancelled);
+        assert_eq!(this.playback.about.auto_skipped, Some(12.));
+    });
+}
+
 /// A window that never draws its Player, as a minimized one doesn't.
 struct Undrawn;
 

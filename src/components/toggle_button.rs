@@ -8,7 +8,7 @@ use super::button::{GhostState as _, icon_button};
 use crate::jellyfin::UserData;
 
 /// Watched/Favorite flag a detail page can flip on one of its items.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Toggle {
     Played,
     Favorite,

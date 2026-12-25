@@ -2,9 +2,11 @@
 //! approves for an item's own file, and how that play is reported and torn down.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
-use gpui_kit::http_client::Method;
+use futures::AsyncReadExt as _;
+use gpui_kit::http_client::{AsyncBody, Method};
 use serde::Deserialize;
 
 use super::api::Api;
@@ -12,118 +14,125 @@ use super::types::{
     Conversion, PlaybackItem, Report, Route, Stream, normalize_id, seconds_to_ticks,
 };
 use super::{Picks, read_json};
+use crate::config::Cap;
 
-/// The Player's quality setting, as negotiated with the server.
-#[derive(Clone, Copy)]
-enum Quality {
-    /// No client cap: only the original file, or a server route that copies its video.
-    Original,
-    /// Capped, in bits per second: the server may convert anything to fit.
-    Capped(u64),
+/// The limits Auto chooses among, in Mbps, highest first.
+const STEPS: [u32; 5] = [40, 20, 10, 4, 2];
+/// How long a measured connection speed is trusted.
+const LINK_KNOWN_FOR: Duration = Duration::from_secs(600);
+/// How long a connection is measured for, at most: it delays the start.
+const PROBE: Duration = Duration::from_millis(1500);
+
+/// The limit for a file of `file` bits per second over a connection of `link`: none when
+/// the file fits with room to spare, else the highest step using at most four fifths.
+fn fitting(file: u64, link: u64) -> Option<u32> {
+    if file.saturating_mul(13) / 10 <= link {
+        return None;
+    }
+    let usable = link / 5 * 4;
+    let fits = |mbps: &u32| u64::from(*mbps) * 1_000_000 <= usable;
+    Some(STEPS.into_iter().find(fits).unwrap_or(STEPS[4]))
 }
 
-impl Quality {
-    fn from_mbps(max_mbps: Option<u32>) -> Self {
-        max_mbps.map_or(Self::Original, |mbps| {
-            Self::Capped(u64::from(mbps) * 1_000_000)
-        })
-    }
+/// The next of Auto's limits under `bits` per second, if any is.
+pub fn step_below(bits: u64) -> Option<u32> {
+    STEPS
+        .into_iter()
+        .find(|mbps| u64::from(*mbps) * 1_000_000 < bits)
+}
 
-    fn bitrate(self) -> Option<u64> {
-        match self {
-            Self::Original => None,
-            Self::Capped(bitrate) => Some(bitrate),
+/// PlaybackInfo's request for `item_id` under a cap of `bitrate` bits per second. With
+/// none only the original file, or a server route that copies its video, will do; under
+/// one the server may convert anything to fit, and `picks` names the streams that
+/// conversion should carry.
+fn playback_info_request(
+    bitrate: Option<u64>,
+    user_id: &str,
+    item_id: &str,
+    picks: Picks,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "UserId": user_id,
+        "MaxStreamingBitrate": bitrate,
+        "DeviceProfile": device_profile(bitrate),
+        // 0, not the resume point: keeps the transcode on the file's own timeline,
+        // so mpv's resume seek, progress reports, and sidecar subtitles line up
+        "StartTimeTicks": 0,
+        "IsPlayback": true,
+        "AutoOpenLiveStream": false,
+        "MediaSourceId": item_id,
+    });
+    if bitrate.is_none() {
+        // mpv handles subtitles locally; they need not force conversion.
+        body["SubtitleStreamIndex"] = (-1).into();
+    } else {
+        if let Some(audio) = picks.audio {
+            body["AudioStreamIndex"] = audio.into();
         }
+        body["SubtitleStreamIndex"] = picks.subtitle.unwrap_or(-1).into();
+        // text tracks too: a conversion carries no subtitle tracks of its own
+        body["AlwaysBurnInSubtitleWhenTranscoding"] = true.into();
     }
+    body
+}
 
-    /// PlaybackInfo's request for `item_id` under this quality. `picks` names the
-    /// streams a capped conversion should carry.
-    fn request(self, user_id: &str, item_id: &str, picks: Picks) -> serde_json::Value {
-        let mut body = serde_json::json!({
-            "UserId": user_id,
-            "MaxStreamingBitrate": self.bitrate(),
-            "DeviceProfile": self.profile(),
-            // 0, not the resume point: keeps the transcode on the file's own timeline,
-            // so mpv's resume seek, progress reports, and sidecar subtitles line up
-            "StartTimeTicks": 0,
-            "IsPlayback": true,
-            "AutoOpenLiveStream": false,
-            "MediaSourceId": item_id,
-        });
-        match self {
-            // mpv handles subtitles locally; they need not force conversion.
-            Self::Original => body["SubtitleStreamIndex"] = (-1).into(),
-            Self::Capped(_) => {
-                if let Some(audio) = picks.audio {
-                    body["AudioStreamIndex"] = audio.into();
-                }
-                let draw = picks.subtitle.filter(|_| !picks.loads_apart);
-                body["SubtitleStreamIndex"] = draw.unwrap_or(-1).into();
-                // text tracks too: a conversion carries no subtitle tracks of its own
-                body["AlwaysBurnInSubtitleWhenTranscoding"] = true.into();
-            }
-        }
-        body
-    }
-
-    /// What mpv can play (ported from Photon's profile): anything direct, subtitles
-    /// kept as-is, and h264/aac HLS as the transcode target. Capped also accepts every
-    /// HDR range, else the server tonemaps needlessly; Original leaves only the
-    /// server's limits and policy able to refuse the file.
-    fn profile(self) -> serde_json::Value {
-        let mut profile = serde_json::json!({
-            "Name": "tbis",
-            "MaxStreamingBitrate": self.bitrate(),
-            "DirectPlayProfiles": [{ "Type": "Video" }, { "Type": "Audio" }],
-            "TranscodingProfiles": [{
-                "Container": "mp4",
-                "Type": "Video",
-                "VideoCodec": "h264",
-                "AudioCodec": "aac,mp3",
-                "Protocol": "hls",
-                "Context": "Streaming",
-                "MaxAudioChannels": "8",
-                "MinSegments": 2,
-                "BreakOnNonKeyFrames": true,
-            }],
-            "SubtitleProfiles": [
-                { "Format": "srt", "Method": "External" },
-                { "Format": "pgssub", "Method": "Embed" },
-                { "Format": "dvdsub", "Method": "Embed" },
-                { "Format": "dvbsub", "Method": "Embed" },
-                { "Format": "ass", "Method": "Embed" },
-                { "Format": "ssa", "Method": "Embed" },
-            ],
-        });
-        if let Self::Capped(_) = self {
-            let ranges = "SDR|HDR10|HDR10Plus|HLG|DOVI|DOVIWithHDR10|DOVIWithHLG|DOVIWithSDR|DOVIWithEL|DOVIWithHDR10Plus|DOVIWithELHDR10Plus";
-            let codecs = [
-                "h264",
-                "hevc",
-                "vp8",
-                "vp9",
-                "av1",
-                "mpeg2video",
-                "mpeg4",
-                "vc1",
-            ];
-            profile["CodecProfiles"] = codecs
-                .map(|codec| {
-                    serde_json::json!({
-                        "Type": "Video",
-                        "Codec": codec,
-                        "Conditions": [{
-                            "Condition": "EqualsAny",
-                            "Property": "VideoRangeType",
-                            "Value": ranges,
-                            "IsRequired": false,
-                        }],
-                    })
+/// What mpv can play (ported from Photon's profile): anything direct, subtitles
+/// kept as-is, and h264/aac HLS as the transcode target. Capped also accepts every
+/// HDR range, else the server tonemaps needlessly; Original leaves only the
+/// server's limits and policy able to refuse the file.
+fn device_profile(bitrate: Option<u64>) -> serde_json::Value {
+    let mut profile = serde_json::json!({
+        "Name": "tbis",
+        "MaxStreamingBitrate": bitrate,
+        "DirectPlayProfiles": [{ "Type": "Video" }, { "Type": "Audio" }],
+        "TranscodingProfiles": [{
+            "Container": "mp4",
+            "Type": "Video",
+            "VideoCodec": "h264",
+            "AudioCodec": "aac,mp3",
+            "Protocol": "hls",
+            "Context": "Streaming",
+            "MaxAudioChannels": "8",
+            "MinSegments": 2,
+            "BreakOnNonKeyFrames": true,
+        }],
+        "SubtitleProfiles": [
+            { "Format": "srt", "Method": "External" },
+            { "Format": "pgssub", "Method": "Embed" },
+            { "Format": "dvdsub", "Method": "Embed" },
+            { "Format": "dvbsub", "Method": "Embed" },
+            { "Format": "ass", "Method": "Embed" },
+            { "Format": "ssa", "Method": "Embed" },
+        ],
+    });
+    if bitrate.is_some() {
+        let ranges = "SDR|HDR10|HDR10Plus|HLG|DOVI|DOVIWithHDR10|DOVIWithHLG|DOVIWithSDR|DOVIWithEL|DOVIWithHDR10Plus|DOVIWithELHDR10Plus";
+        let codecs = [
+            "h264",
+            "hevc",
+            "vp8",
+            "vp9",
+            "av1",
+            "mpeg2video",
+            "mpeg4",
+            "vc1",
+        ];
+        profile["CodecProfiles"] = codecs
+            .map(|codec| {
+                serde_json::json!({
+                    "Type": "Video",
+                    "Codec": codec,
+                    "Conditions": [{
+                        "Condition": "EqualsAny",
+                        "Property": "VideoRangeType",
+                        "Value": ranges,
+                        "IsRequired": false,
+                    }],
                 })
-                .into();
-        }
-        profile
+            })
+            .into();
     }
+    profile
 }
 
 #[derive(Deserialize)]
@@ -163,13 +172,13 @@ struct NegotiatedSource {
 }
 
 impl Api {
-    /// Play details and an approved route for the item's own file. `max_mbps: None` is
-    /// Original: no client bitrate cap. Under a cap, `picks` chooses the streams a
-    /// conversion should carry: it holds one audio track, and its subtitle is drawn in.
+    /// Play details and an approved route for the item's own file. `Cap::Original` sets
+    /// no client bitrate cap. Under a cap, `picks` chooses the streams a conversion
+    /// should carry: it holds one audio track, and its subtitle is drawn in.
     pub async fn playback_item(
         &self,
         item_id: &str,
-        max_mbps: Option<u32>,
+        cap: Cap,
         picks: impl FnOnce(&PlaybackItem) -> Picks,
     ) -> Result<PlaybackItem> {
         let mut item: PlaybackItem = self
@@ -181,22 +190,84 @@ impl Api {
         if item.id != item_id || item.source().is_none() {
             bail!("The requested version of this item is unavailable");
         }
+        let max_mbps = match cap {
+            Cap::Original => None,
+            Cap::Auto => self.auto_cap(item.bitrate()).await,
+            Cap::Mbps(mbps) => Some(mbps),
+        };
         let picks = max_mbps.map(|_| picks(&item)).unwrap_or_default();
-        item.stream = self
-            .negotiate_stream(&item.id, Quality::from_mbps(max_mbps), picks)
-            .await?;
+        item.stream = self.negotiate_stream(&item.id, max_mbps, picks).await?;
+        item.stream.cap = max_mbps;
         Ok(item)
     }
 
-    /// Asks the server (PlaybackInfo) how to play `item_id` under `quality`: the file
+    /// Auto's limit for a file of `file` bits per second. Unknown, or a connection that
+    /// cannot be measured, plays the original.
+    async fn auto_cap(&self, file: Option<u64>) -> Option<u32> {
+        let file = file?;
+        let known = (self.link.lock().ok()?)
+            .filter(|(at, _)| at.elapsed() < LINK_KNOWN_FOR)
+            .map(|(_, link)| link);
+        let link = match known {
+            Some(link) => link,
+            None => match self.measure_link().await {
+                Ok(link) => {
+                    self.remember_link(link);
+                    link
+                }
+                Err(err) => {
+                    crate::log::write(&format!("connection speed test failed: {err}"));
+                    return None;
+                }
+            },
+        };
+        fitting(file, link)
+    }
+
+    /// Bits per second the server's test download arrives at.
+    async fn measure_link(&self) -> Result<u64> {
+        let url = format!("{}/Playback/BitrateTest?Size=8000000", self.server);
+        let request = self.authorized(&url).body(AsyncBody::empty())?;
+        let mut body = self.send(request).await?.into_body();
+        let mut buffer = vec![0; 64 << 10];
+        let mut total = 0;
+        let start = Instant::now();
+        while start.elapsed() < PROBE {
+            match body.read(&mut buffer).await? {
+                0 => break,
+                read => total += read,
+            }
+        }
+        // nothing arrived: no speed to remember
+        if total == 0 {
+            bail!("the speed test download was empty");
+        }
+        let seconds = start.elapsed().as_secs_f64().max(0.001);
+        Ok((total as f64 * 8. / seconds) as u64)
+    }
+
+    fn remember_link(&self, link: u64) {
+        if let Ok(mut known) = self.link.lock() {
+            *known = Some((Instant::now(), link));
+        }
+    }
+
+    /// Playback stalled above `mbps`: Auto starts no higher for a while.
+    pub fn assume_link(&self, mbps: u32) {
+        // the speed at which `mbps` is what `fitting` picks
+        self.remember_link(u64::from(mbps) * 1_250_000);
+    }
+
+    /// Asks the server (PlaybackInfo) how to play `item_id` under `max_mbps`: the file
     /// itself when the server allows it, else the server route it offers.
     async fn negotiate_stream(
         &self,
         item_id: &str,
-        quality: Quality,
+        max_mbps: Option<u32>,
         picks: Picks,
     ) -> Result<Stream> {
-        let body = quality.request(&self.session.user_id, item_id, picks);
+        let bitrate = max_mbps.map(|mbps| u64::from(mbps) * 1_000_000);
+        let body = playback_info_request(bitrate, &self.session.user_id, item_id, picks);
         let path = format!("/Items/{item_id}/PlaybackInfo");
         let request = self.json_request(Method::POST, &path, body)?;
         let info: PlaybackInfoResult = read_json(self.send(request).await?).await?;
@@ -207,8 +278,8 @@ impl Api {
                 session_id: session.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string()),
                 route: Route::DirectPlay,
                 drawn: None,
-                loads_apart: false,
                 audio: None,
+                cap: None,
             });
         }
         let session =
@@ -223,8 +294,8 @@ impl Api {
         };
         let url = expected.check(&self.server, &path)?;
         let query = query(&url)?;
-        let conversion = conversion(&query, url.path(), quality)?;
-        let audio = quality.bitrate().and_then(|_| {
+        let conversion = conversion(&query, url.path(), bitrate.is_none())?;
+        let audio = bitrate.and_then(|_| {
             let named = query.get("audiostreamindex").and_then(|i| i.parse().ok());
             named.or(picks.audio)
         });
@@ -232,9 +303,9 @@ impl Api {
             url: url.into(),
             session_id: session,
             route: Route::Server(conversion),
-            drawn: quality.bitrate().map(|_| picks.subtitle),
-            loads_apart: quality.bitrate().is_some() && picks.loads_apart,
+            drawn: bitrate.map(|_| picks.subtitle),
             audio,
+            cap: None,
         })
     }
 
@@ -356,7 +427,7 @@ fn query(url: &url::Url) -> Result<HashMap<String, String>> {
 /// What the server route at `path` does, from its query. Jellyfin's encoder can
 /// override a named codec with stream copy unless copy is disabled, so only an explicit
 /// `copy` or a disabled copy is evidence. Original accepts only routes that copy video.
-fn conversion(query: &HashMap<String, String>, path: &str, quality: Quality) -> Result<Conversion> {
+fn conversion(query: &HashMap<String, String>, path: &str, original: bool) -> Result<Conversion> {
     let get = |key: &str| query.get(key).map(String::as_str);
     let copies = |codec, allow_copy| match (get(codec), get(allow_copy)) {
         (Some("copy"), None | Some("true")) => Some(true),
@@ -364,7 +435,7 @@ fn conversion(query: &HashMap<String, String>, path: &str, quality: Quality) -> 
         _ => None,
     };
     let video = copies("videocodec", "allowvideostreamcopy");
-    if let Quality::Original = quality
+    if original
         && (video != Some(true)
         // Jellyfin can add HLS variants that disable copy, even when the master asks for it.
         || path.ends_with("/master.m3u8")
@@ -388,82 +459,32 @@ fn conversion(query: &HashMap<String, String>, path: &str, quality: Quality) -> 
 #[cfg(test)]
 mod tests {
     use super::Api;
+    use crate::config::Cap;
     use crate::jellyfin::Picks;
-    use crate::jellyfin::{Conversion, PlaybackItem, Report, Route, Session};
-    use std::sync::Arc;
+    use crate::jellyfin::tests::{api_for, scripted_server};
+    use crate::jellyfin::{Conversion, PlaybackItem, Report, Route};
 
     /// A server answering each request with the next of `responses` (status, JSON
     /// body), and the requests it got (first line, then body).
     fn scripted_api(
         responses: Vec<(u16, serde_json::Value)>,
     ) -> (Api, std::sync::mpsc::Receiver<(String, String)>) {
-        use std::io::{Read as _, Write as _};
-        use std::net::TcpListener;
-        use std::time::Duration;
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let server = format!("http://{}", listener.local_addr().unwrap());
         let (requests_tx, requests_rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            for (status, body) in responses {
-                let (mut stream, _) = listener.accept().unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
-                let mut request = Vec::new();
-                let mut buf = [0; 65536];
-                // headers, then as much body as Content-Length announces
-                let (head, body_len) = loop {
-                    let n = stream.read(&mut buf).unwrap();
-                    request.extend_from_slice(&buf[..n]);
-                    let text = String::from_utf8_lossy(&request).to_string();
-                    if let Some(end) = text.find("\r\n\r\n") {
-                        let len = text[..end]
-                            .lines()
-                            .find_map(|l| {
-                                l.to_ascii_lowercase()
-                                    .strip_prefix("content-length:")
-                                    .map(|v| v.trim().parse::<usize>().unwrap())
-                            })
-                            .unwrap_or(0);
-                        break (end + 4, len);
-                    }
-                };
-                while request.len() < head + body_len {
-                    let n = stream.read(&mut buf).unwrap();
-                    request.extend_from_slice(&buf[..n]);
-                }
-                let text = String::from_utf8_lossy(&request);
-                let line = text.lines().next().unwrap().to_string();
-                requests_tx.send((line, text[head..].to_string())).unwrap();
-                let body = if body.is_null() {
-                    String::new()
-                } else {
-                    body.to_string()
-                };
-                write!(
-                    stream,
-                    "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                )
+        let mut responses = responses.into_iter();
+        let server = scripted_server(move |request| {
+            requests_tx
+                .send((request.line().to_string(), request.body.clone()))
                 .unwrap();
-            }
+            // one request too many fails
+            let (status, body) = responses.next().unwrap_or((500, serde_json::Value::Null));
+            let body = if body.is_null() {
+                String::new()
+            } else {
+                body.to_string()
+            };
+            (status, body)
         });
-        let (tx, _rx) = futures::channel::mpsc::unbounded();
-        let session = Session {
-            server: server.clone(),
-            user_id: "user".into(),
-            user_name: "test".into(),
-            token: "test-token".into(),
-        };
-        let api = Api::new(
-            Arc::new(reqwest_client::ReqwestClient::new()),
-            session,
-            server,
-            "device".into(),
-            tx,
-        );
-        (api, requests_rx)
+        (api_for(&server).0, requests_rx)
     }
 
     fn next_request(requests: &std::sync::mpsc::Receiver<(String, String)>) -> (String, String) {
@@ -493,7 +514,6 @@ mod tests {
     const PICKS: Picks = Picks {
         audio: Some(1),
         subtitle: Some(2),
-        loads_apart: false,
     };
 
     #[test]
@@ -506,8 +526,10 @@ mod tests {
             ),
             (204, serde_json::Value::Null),
         ]);
-        let item = futures::executor::block_on(api.playback_item("i", None, |_| Picks::default()))
-            .unwrap();
+        let item = futures::executor::block_on(
+            api.playback_item("i", Cap::Original, |_| Picks::default()),
+        )
+        .unwrap();
         assert!(next_request(&requests).0.starts_with("GET /Items/i?"));
         let (line, body) = next_request(&requests);
         assert_eq!(line, "POST /Items/i/PlaybackInfo HTTP/1.1");
@@ -553,9 +575,10 @@ mod tests {
                 answer["PlaySessionId"] = session.into();
             }
             let (api, _requests) = scripted_api(vec![(200, item_json(&["i"])), (200, answer)]);
-            let item =
-                futures::executor::block_on(api.playback_item("i", None, |_| Picks::default()))
-                    .unwrap();
+            let item = futures::executor::block_on(
+                api.playback_item("i", Cap::Original, |_| Picks::default()),
+            )
+            .unwrap();
             assert_eq!(item.stream.session_id.len(), 32, "{session:?}");
         }
     }
@@ -565,10 +588,11 @@ mod tests {
         let (api, requests) =
             scripted_api(vec![(200, item_json(&["other"])), (200, item_json(&[]))]);
         for _ in 0..2 {
-            let err =
-                futures::executor::block_on(api.playback_item("i", None, |_| Picks::default()))
-                    .err()
-                    .expect("missing edition must be rejected");
+            let err = futures::executor::block_on(
+                api.playback_item("i", Cap::Original, |_| Picks::default()),
+            )
+            .err()
+            .expect("missing edition must be rejected");
             assert_eq!(
                 err.to_string(),
                 "The requested version of this item is unavailable"
@@ -624,8 +648,10 @@ mod tests {
         for response in cases {
             let (api, requests) = scripted_api(vec![(200, item_json(&["i"])), response]);
             assert!(
-                futures::executor::block_on(api.playback_item("i", None, |_| Picks::default()))
-                    .is_err()
+                futures::executor::block_on(
+                    api.playback_item("i", Cap::Original, |_| Picks::default())
+                )
+                .is_err()
             );
             next_request(&requests);
             assert_eq!(
@@ -660,8 +686,8 @@ mod tests {
             let path = format!("/Videos/i/master.m3u8?MediaSourceId=i&PlaySessionId=ps&{codecs}");
             let (api, requests) =
                 scripted_api(vec![(200, item_json(&["i"])), (200, server_offer(&path))]);
-            let item =
-                futures::executor::block_on(api.playback_item("i", Some(8), |_| PICKS)).unwrap();
+            let item = futures::executor::block_on(api.playback_item("i", Cap::Mbps(8), |_| PICKS))
+                .unwrap();
             assert!(item.stream.url.ends_with(&path));
             assert_eq!(item.stream.route, Route::Server(conversion));
             assert_eq!(item.stream.session_id, "ps");
@@ -677,23 +703,64 @@ mod tests {
     }
 
     #[test]
-    fn a_track_the_player_loads_is_not_drawn_by_the_server() {
+    fn auto_plays_the_original_when_it_fits_else_the_highest_step_that_does() {
+        let mbps = 1_000_000;
+        for (file, link, cap) in [
+            (2 * mbps, 9 * mbps, None),
+            (7 * mbps, 9 * mbps, Some(4)),
+            (30 * mbps, 30 * mbps, Some(20)),
+            (60 * mbps, 100 * mbps, None),
+            (60 * mbps, 55 * mbps, Some(40)),
+            // nothing fits: the lowest step, not nothing
+            (5 * mbps, mbps, Some(2)),
+        ] {
+            assert_eq!(super::fitting(file, link), cap, "{file} over {link}");
+        }
+        assert_eq!(super::step_below(30 * mbps), Some(20));
+        assert_eq!(super::step_below(4 * mbps), Some(2));
+        assert_eq!(super::step_below(2 * mbps), None);
+    }
+
+    #[test]
+    fn auto_negotiates_under_the_limit_the_connection_takes() {
         let path = "/Videos/i/master.m3u8?MediaSourceId=i&PlaySessionId=ps&VideoCodec=h264";
-        let (api, requests) =
-            scripted_api(vec![(200, item_json(&["i"])), (200, server_offer(path))]);
-        let picks = Picks {
-            loads_apart: true,
-            ..PICKS
-        };
-        let item = futures::executor::block_on(api.playback_item("i", Some(8), |_| picks)).unwrap();
+        let mut item = item_json(&["i"]);
+        item["MediaSources"][0]["Bitrate"] = 30_000_000.into();
+        let (api, requests) = scripted_api(vec![(200, item), (200, server_offer(path))]);
+        // as after a stall: no new measurement
+        api.assume_link(10);
+        let item =
+            futures::executor::block_on(api.playback_item("i", Cap::Auto, |_| PICKS)).unwrap();
         next_request(&requests);
         let body: serde_json::Value = serde_json::from_str(&next_request(&requests).1).unwrap();
-        assert_eq!(body["SubtitleStreamIndex"], -1);
-        assert_eq!(item.stream.drawn, Some(Some(2)));
-        let loaded = api.external_subtitles(&item);
-        let last = loaded.last().unwrap();
-        assert!(last.url.ends_with("/Videos/i/i/Subtitles/2/Stream.mks"));
-        assert!(last.is_default);
+        assert_eq!(body["MaxStreamingBitrate"], 10_000_000);
+        assert_eq!(item.stream.cap, Some(10));
+    }
+
+    #[test]
+    fn an_empty_speed_test_is_not_remembered_and_auto_plays_the_original() {
+        let mut item = item_json(&["i"]);
+        item["MediaSources"][0]["Bitrate"] = 30_000_000.into();
+        let (api, requests) = scripted_api(vec![
+            (200, item),
+            (200, serde_json::Value::Null),
+            (
+                200,
+                serde_json::json!({"MediaSources": [{"Id": "i", "SupportsDirectPlay": true}]}),
+            ),
+        ]);
+        let item =
+            futures::executor::block_on(api.playback_item("i", Cap::Auto, |_| PICKS)).unwrap();
+        assert_eq!(item.stream.cap, None);
+        assert!(api.link.lock().unwrap().is_none());
+        next_request(&requests);
+        assert!(
+            next_request(&requests)
+                .0
+                .starts_with("GET /Playback/BitrateTest?")
+        );
+        let body: serde_json::Value = serde_json::from_str(&next_request(&requests).1).unwrap();
+        assert!(body["MaxStreamingBitrate"].is_null());
     }
 
     #[test]
@@ -730,8 +797,9 @@ mod tests {
             let path = format!("/Videos/i/{endpoint}?MediaSourceId=i&PlaySessionId=ps&{hints}");
             let (api, _requests) =
                 scripted_api(vec![(200, item_json(&["i"])), (200, server_offer(&path))]);
-            let result =
-                futures::executor::block_on(api.playback_item("i", None, |_| Picks::default()));
+            let result = futures::executor::block_on(
+                api.playback_item("i", Cap::Original, |_| Picks::default()),
+            );
             if let Some(expected) = expected {
                 let item = result.unwrap();
                 assert_eq!(item.stream.route, Route::Server(expected));
@@ -753,7 +821,8 @@ mod tests {
             (200, server_offer(path)),
             (204, serde_json::Value::Null),
         ]);
-        let item = futures::executor::block_on(api.playback_item("i", Some(8), |_| PICKS)).unwrap();
+        let item =
+            futures::executor::block_on(api.playback_item("i", Cap::Mbps(8), |_| PICKS)).unwrap();
         futures::executor::block_on(api.stop_encoder(&item)).unwrap();
         next_request(&requests);
         next_request(&requests);
@@ -800,15 +869,7 @@ mod tests {
                     });
                 }
             });
-            let (tx, _rx) = futures::channel::mpsc::unbounded();
-            let session = Session {
-                server: server.clone(),
-                user_id: "user".into(),
-                user_name: "test".into(),
-                token: "test-token".into(),
-            };
-            let http = Arc::new(reqwest_client::ReqwestClient::new());
-            let api = Api::new(http, session, server, "device".into(), tx);
+            let (api, _expired) = api_for(&server);
             let mut item: PlaybackItem =
                 serde_json::from_value(serde_json::json!({"Id": "item"})).unwrap();
             item.stream.session_id = "transcode-session".into();

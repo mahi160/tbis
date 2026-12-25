@@ -2,7 +2,7 @@
 
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::v_flex;
-use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::OnClick;
@@ -27,6 +27,34 @@ fn is_cut(text: &str, size: Pixels, width: Pixels, window: &Window, cx: &App) ->
     run.font.family = font::ui(cx);
     let line = window.text_system().shape_line(text, size, &[run], None);
     line.width > width
+}
+
+/// The production year, empty when unknown.
+fn year_label(item: &Item) -> String {
+    item.production_year
+        .map(|y| y.to_string())
+        .unwrap_or_default()
+}
+
+/// One line of card title: truncated, primary while `group` is hovered or `focused`.
+fn card_title(title: impl IntoElement, group: &'static str, focused: bool, primary: Hsla) -> Div {
+    div()
+        .text_size(text::body())
+        .line_height(text::line(text::body()))
+        .truncate()
+        .group_hover(group, |this| this.text_color(primary))
+        .when(focused, |this| this.text_color(primary))
+        .child(title)
+}
+
+/// `element` showing `full`, a cut-off title, as its tooltip.
+fn full_tooltip<E: StatefulInteractiveElement + FluentBuilder>(
+    element: E,
+    full: Option<SharedString>,
+) -> E {
+    element.when_some(full, |this, full| {
+        this.tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+    })
 }
 
 /// `poster_card` art; only the play button (`on_play`) plays.
@@ -58,11 +86,7 @@ fn poster_meta(item: &Item, cx: &App) -> AnyElement {
         .line_height(text::line(text::meta()))
         .text_size(text::meta())
         .text_color(color::muted_foreground(cx))
-        .child(
-            item.production_year
-                .map(|y| y.to_string())
-                .unwrap_or_default(),
-        )
+        .child(year_label(item))
         .into_any_element()
 }
 
@@ -86,22 +110,16 @@ pub fn poster_card(
     let name: SharedString = item.name.clone().into();
     // a cut-off title is shown in full on hover and on focus
     let full: Option<SharedString> =
-        is_cut(&name, text::body(), slot.width, window, cx).then(|| match item.production_year {
-            Some(year) => format!("{name} ({year})").into(),
-            None => name.clone(),
+        is_cut(&name, text::body(), slot.width, window, cx).then(|| {
+            match year_label(item).as_str() {
+                "" => name.clone(),
+                year => format!("{name} ({year})").into(),
+            }
         });
-    let title = div()
-        .id(ElementId::Name(format!("poster-title-{}", item.id).into()))
+    let title = card_title(name, "poster", slot.focused, primary)
         .h(text::line(text::body()))
-        .line_height(text::line(text::body()))
-        .text_size(text::body())
-        .truncate()
-        .group_hover("poster", |this| this.text_color(primary))
-        .when(slot.focused, |this| this.text_color(primary))
-        .when_some(full.clone(), |this, full| {
-            this.tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
-        })
-        .child(name);
+        .id(ElementId::Name(format!("poster-title-{}", item.id).into()));
+    let title = full_tooltip(title, full.clone());
     v_flex()
         .id(SharedString::from(item.id.clone()))
         .w(slot.width)
@@ -132,12 +150,7 @@ pub fn wide_card(
             item.series_name.clone().unwrap_or_default(),
             item.episode_label(),
         ),
-        _ => (
-            item.name.clone(),
-            item.production_year
-                .map(|y| y.to_string())
-                .unwrap_or_default(),
-        ),
+        _ => (item.name.clone(), year_label(item)),
     };
     let cut = is_cut(&title, text::body(), width, window, cx)
         || is_cut(&subtitle, text::meta(), width, window, cx);
@@ -145,6 +158,22 @@ pub fn wide_card(
         "" => title.clone().into(),
         _ => format!("{title} \u{b7} {subtitle}").into(),
     });
+    let caption = v_flex()
+        .id(ElementId::Name(format!("wide-title-{}", item.id).into()))
+        .group("card-title")
+        .gap(gap::tight())
+        .cursor_pointer()
+        .on_click(on_open);
+    let caption = full_tooltip(caption, full.clone())
+        .child(card_title(title, "card-title", slot.focused, primary))
+        .child(
+            div()
+                .text_size(text::meta())
+                .line_height(text::line(text::meta()))
+                .text_color(muted_fg)
+                .truncate()
+                .child(subtitle),
+        );
     v_flex()
         .w(width)
         .flex_shrink_0()
@@ -169,37 +198,10 @@ pub fn wide_card(
                 .when(slot.focused, |this| {
                     this.shadow(shadow::lg())
                         // at the top, clear of the progress bar
-                        .children(full.clone().map(|full| full_caption(full, true)))
+                        .children(full.map(|full| full_caption(full, true)))
                         .child(focus_frame(cx))
                 }),
         )
-        .child(
-            v_flex()
-                .id(ElementId::Name(format!("wide-title-{}", item.id).into()))
-                .group("card-title")
-                .gap(gap::tight())
-                .cursor_pointer()
-                .on_click(on_open)
-                .when_some(full, |this, full| {
-                    this.tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
-                })
-                .child(
-                    div()
-                        .text_size(text::body())
-                        .line_height(text::line(text::body()))
-                        .truncate()
-                        .group_hover("card-title", |this| this.text_color(primary))
-                        .when(slot.focused, |this| this.text_color(primary))
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_size(text::meta())
-                        .line_height(text::line(text::meta()))
-                        .text_color(muted_fg)
-                        .truncate()
-                        .child(subtitle),
-                ),
-        )
+        .child(caption)
         .into_any_element()
 }

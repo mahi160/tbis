@@ -8,12 +8,12 @@ use gpui_kit::*;
 
 use crate::components::button::{round_ghost_button, round_icon, round_icon_button};
 use crate::components::layout::spacer;
-use crate::components::menu::{choice_menu, choice_menu_with_submenu};
+use crate::components::menu::{Pick, choice_menu, choice_menu_with_submenu};
 use crate::components::video::{
     bottom_bar, hover_reveal, keeping_focus, scrub_preview, sprite_thumb, timeline, top_bar,
     video_meta, video_tag, video_title,
 };
-use crate::config::BITRATE_CAPS;
+use crate::config::{BITRATE_CAPS, Cap};
 use crate::design::{self, color, font, gap, overlay, text};
 use crate::mpv::{Track, TrackKind};
 use crate::platform::video::SUPPORTS_PIP;
@@ -24,7 +24,7 @@ use super::super::{
     TogglePip, TogglePlaybackInfo,
 };
 use super::SPEEDS;
-use crate::player::{logged, subtitles};
+use crate::player::subtitles;
 
 /// Menu rows for `tracks`: (mpv track id, label, checked); `with_off` leads with "Off" (id None).
 fn track_choices(
@@ -55,8 +55,8 @@ impl PlayerView {
                     .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
             )
             .child(video_title(
-                self.playback.title.clone(),
-                self.playback.subtitle.clone(),
+                self.playback.about.title.clone(),
+                self.playback.about.subtitle.clone(),
                 mono.clone(),
             ))
             .child(
@@ -181,7 +181,7 @@ impl PlayerView {
                         "icons/backward-step.svg",
                         "Previous Episode",
                     )
-                    .disabled(self.playback.previous.is_none())
+                    .disabled(self.playback.about.previous.is_none())
                     .tooltip_with_action("Previous Episode", &PreviousEpisode, Some(CONTEXT))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.previous_episode(&PreviousEpisode, window, cx)
@@ -189,7 +189,7 @@ impl PlayerView {
                 )
                 .child(
                     round_icon_button("player-next", "icons/forward-step.svg", "Next Episode")
-                        .disabled(self.playback.next.is_none())
+                        .disabled(self.playback.about.next.is_none())
                         .tooltip_with_action("Next Episode", &NextEpisode, Some(CONTEXT))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.next_episode(&NextEpisode, window, cx)
@@ -355,13 +355,13 @@ impl PlayerView {
             round_icon_button(id, icon, tooltip),
             options,
             ("Secondary subtitles".into(), secondary_options),
-            vec!["Sync subtitles…".into()],
+            "Sync subtitles…".into(),
             true,
-            move |list, ix, cx| {
-                on_load(cx, &|this, cx| match list {
-                    0 => this.select_track(kind, choices[ix].0, cx),
-                    1 => this.select_secondary_subtitle(secondary_choices[ix].0),
-                    _ => this.toggle_sync(cx),
+            move |pick, cx| {
+                on_load(cx, &|this, cx| match pick {
+                    Pick::Option(ix) => this.select_track(kind, choices[ix].0, cx),
+                    Pick::Submenu(ix) => this.select_secondary_subtitle(secondary_choices[ix].0),
+                    Pick::Action => this.toggle_sync(cx),
                 });
             },
             self.on_menu_open(cx),
@@ -395,9 +395,7 @@ impl PlayerView {
             move |ix, cx| {
                 let seconds = chapters[ix].start_seconds();
                 this.update(cx, |this, _| {
-                    if let Some(mpv) = this.mpv.as_ref() {
-                        logged("seek", mpv.seek(seconds));
-                    }
+                    this.with_mpv("seek", |mpv| mpv.seek(seconds));
                 })
                 .ok();
             },
@@ -430,13 +428,25 @@ impl PlayerView {
     fn bitrate_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity().downgrade();
         let current = self.max_bitrate_mbps;
+        let auto = match &self.playback.item {
+            Some(item) if current == Cap::Auto => Some(match item.stream.cap {
+                Some(mbps) => format!("Auto ({mbps} Mbps)"),
+                None => "Auto (Original)".into(),
+            }),
+            _ => None,
+        };
         let label = BITRATE_CAPS
             .iter()
             .find(|(cap, _)| *cap == current)
             .map_or_else(
-                || current.map(|m| format!("{m} Mbps")).unwrap_or_default(),
+                || {
+                    Option::from(current)
+                        .map(|m: u32| format!("{m} Mbps"))
+                        .unwrap_or_default()
+                },
                 |(_, label)| label.to_string(),
             );
+        let label = auto.unwrap_or(label);
         choice_menu(
             round_icon_button(
                 "player-bitrate",

@@ -5,6 +5,10 @@ use std::rc::Rc;
 
 use gpui_kit::*;
 
+use super::OnClick;
+use crate::jellyfin::Item;
+use crate::nav::Nav;
+
 actions!(
     browse,
     [MoveLeft, MoveRight, MoveUp, MoveDown, OpenItem, PlayItem]
@@ -109,6 +113,24 @@ impl Cursor {
     pub fn shown(&self, window: &Window) -> bool {
         self.focus.is_focused(window) && window.last_input_was_keyboard()
     }
+}
+
+/// The open and play clicks for `item`, at `at` in a set: each puts the keyboard's
+/// `cursor` on it, then emits its `Nav`.
+pub fn picks<V: EventEmitter<Nav>>(
+    cursor: impl Fn(&mut V) -> &mut Cursor + Clone + 'static,
+    at: usize,
+    item: Rc<Item>,
+    cx: &mut Context<V>,
+) -> [OnClick; 2] {
+    let navs: [fn(Item) -> Nav; 2] = [Nav::Open, Nav::Play];
+    navs.map(|nav| {
+        let (cursor, item) = (cursor.clone(), item.clone());
+        Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            cursor(this).set(&item.id, at);
+            cx.emit(nav(Item::clone(&item)))
+        })) as OnClick
+    })
 }
 
 /// The neighbour of `ix` among `len` items in rows of `columns`; `None` past an edge.
