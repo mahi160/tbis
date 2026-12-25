@@ -41,6 +41,22 @@ impl Surface {
     }
 }
 
+/// The window's target beneath gpui's, which is the topmost one. A window holds only one
+/// of each, so this fails if gpui ever takes this one.
+fn target_beneath_gpui(
+    device: &IDCompositionDevice,
+    hwnd: HWND,
+) -> Result<IDCompositionTarget, String> {
+    unsafe { device.CreateTargetForHwnd(hwnd, false) }.map_err(|e| e.to_string())
+}
+
+/// Self-test: a gpui window leaves the video its target. Needs no GPU.
+pub fn check_target(window: &impl HasWindowHandle) -> Result<(), String> {
+    let device: IDCompositionDevice =
+        unsafe { DCompositionCreateDevice(None::<&IDXGIDevice>) }.map_err(|e| e.to_string())?;
+    target_beneath_gpui(&device, super::hwnd(window)?).map(drop)
+}
+
 pub struct Renderer {
     hwnd: HWND,
     runtime: Option<Runtime>,
@@ -202,8 +218,7 @@ impl Runtime {
                 .map_err(|e| e.to_string())?;
         let device: IDCompositionDevice =
             unsafe { DCompositionCreateDevice(&dxgi) }.map_err(|e| e.to_string())?;
-        let target =
-            unsafe { device.CreateTargetForHwnd(hwnd, false) }.map_err(|e| e.to_string())?;
+        let target = target_beneath_gpui(&device, hwnd)?;
         let visual = unsafe { device.CreateVisual() }.map_err(|e| e.to_string())?;
         let composition = Composition {
             target,

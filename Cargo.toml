@@ -75,6 +75,11 @@ zip = { version = "9.4.2", default-features = false, features = ["deflate-flate2
 embed-resource = "=3.0.11"
 pkg-config = "0.3.34"
 
+# gpui 0.3.15 takes the DirectComposition target the Windows video needs; one changed
+# line, see vendor/gpui-pre-windows/src/directx_renderer.rs.
+[patch.crates-io]
+gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
+
 # Shipped builds (scripts/bundle.sh). `release` stays fast for local runs.
 [profile.dist]
 inherits = "release"

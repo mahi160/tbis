@@ -66,6 +66,10 @@ if (Test-Path "$dist/tbis.log") { throw 'tbis self-test wrote tbis.log into the 
 
 $version = (Select-String '^version = "([^"]+)"' "$Repo/Cargo.toml" | Select-Object -First 1).Matches[0].Groups[1].Value
 $zip = "$Repo/target/tbis-$version-windows-x86_64.zip"
+# `cargo vendor` below skips the patched crate, so its notice is copied here
+$patched = "$dist/licenses/rust/gpui-pre-windows-0.3.15"
+New-Item -ItemType Directory -Force $patched | Out-Null
+Copy-Item "$Repo/vendor/gpui-pre-windows/LICENSE-APACHE" $patched
 # vendored only to collect the Rust crates' license notices
 $vendor = "$Deps/vendor"
 Invoke-Native cargo @('vendor', '--locked', '--versioned-dirs', '--manifest-path', "$Repo/Cargo.toml", $vendor) | Out-Null
