@@ -124,25 +124,30 @@ pub fn overlay_announcement(id: &'static str, message: SharedString) -> AnyEleme
     banner_layer(LiveRegion::new(id, message))
 }
 
-fn banner_layer(scrim: impl IntoElement + Styled) -> AnyElement {
+/// Layer filling its `relative` parent that centers its children.
+pub fn centered_overlay() -> Div {
     div()
         .absolute()
         .inset_0()
         .flex()
         .items_center()
         .justify_center()
-        .child(scrim.p(gap::group()).rounded(radius::base()).bg(black(0.6)))
+}
+
+fn banner_layer(scrim: impl IntoElement + Styled) -> AnyElement {
+    centered_overlay()
+        .child(
+            scrim
+                .p(gap::group())
+                .rounded(radius::base())
+                .bg(overlay::SCRIM),
+        )
         .into_any_element()
 }
 
 /// Spinner centered on the video, for buffering.
 pub fn overlay_spinner() -> AnyElement {
-    div()
-        .absolute()
-        .inset_0()
-        .flex()
-        .items_center()
-        .justify_center()
+    centered_overlay()
         .child(Spinner::new().large().color(overlay::WHITE))
         .into_any_element()
 }
@@ -167,7 +172,7 @@ pub fn pip_frame(
                 .gap(gap::tight())
                 .p(gap::tight())
                 .rounded(radius::base())
-                .bg(black(0.6))
+                .bg(overlay::SCRIM)
                 .opacity(0.)
                 .group_hover("pip", |s| s.opacity(1.))
                 // clicks on the buttons must not start a window drag
@@ -411,7 +416,7 @@ pub fn scrub_preview(thumb: Option<AnyElement>, time: impl IntoElement) -> Div {
             div()
                 .px(gap::tight())
                 .rounded(radius::base())
-                .bg(black(0.6))
+                .bg(overlay::SCRIM)
                 .text_size(text::meta())
                 .text_color(overlay::WHITE)
                 .child(time),

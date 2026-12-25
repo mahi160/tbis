@@ -13,7 +13,7 @@ fn input(state: &Entity<InputState>, height: f32, cx: &App) -> Input {
     // Input::h is its own multi-line height; Styled::h sets the box
     Styled::h(
         Input::new(state),
-        text::fit(height, text::body(), gap::tight()),
+        text::fit(height, text::body()).max(text::line(text::body()) + gap::tight() * 2.),
     )
     .px(gap::item())
     .py(gap::tight())

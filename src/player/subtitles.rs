@@ -7,11 +7,11 @@
 //! file's own come first, and mpv's (the sidecars it was given) follow.
 
 use crate::config::{LanguagePref, TrackPrefs};
-use std::path::Path;
 
-use crate::jellyfin::{Fetched, PlaybackItem, ServerStream};
+use crate::jellyfin::{PlaybackItem, ServerStream};
 use crate::mpv::{Track, TrackKind};
 
+use super::fetched::copy_index;
 use super::tracks::{find_track, indexed, track_by_lang};
 
 /// The subtitle this item's remembered pick, else a language preference, asks for:
@@ -90,6 +90,56 @@ pub(super) fn own(item: &PlaybackItem, id: i64) -> Option<ServerStream> {
     (!stream.external).then_some(stream)
 }
 
+/// What a subtitle list entry stands for.
+pub(super) enum Entry {
+    /// One of mpv's own tracks, by `sid`: every entry outside a conversion, a sidecar
+    /// within one.
+    Mpv(i64),
+    /// One of the file's, left out of a conversion, which the player loads itself.
+    Fetched(ServerStream),
+    /// One of the file's that only the server can show, drawn into a conversion's
+    /// picture: its stream index.
+    Drawn(i64),
+}
+
+pub(super) fn entry(item: &PlaybackItem, id: i64) -> Option<Entry> {
+    let offset = drawn_by_server(item);
+    if id > offset {
+        return Some(Entry::Mpv(id - offset));
+    }
+    let stream = own(item, id)?;
+    Some(match stream.fetched {
+        Some(_) => Entry::Fetched(stream),
+        None => Entry::Drawn(stream.index),
+    })
+}
+
+/// What it takes to show a list entry in a conversion already playing.
+pub(super) enum Switch {
+    /// A new stream: what the server draws into the picture has to change.
+    Reload,
+    Fetch(ServerStream),
+    /// Have mpv show this track of its own, or none.
+    Select(Option<i64>),
+}
+
+/// `id: None` turns subtitles off.
+pub(super) fn switch(item: &PlaybackItem, id: Option<i64>) -> Switch {
+    let entry = id.and_then(|id| entry(item, id));
+    let draw = match &entry {
+        Some(Entry::Drawn(index)) => Some(*index),
+        _ => None,
+    };
+    if draw != item.stream.drawn.flatten() {
+        return Switch::Reload;
+    }
+    match entry {
+        Some(Entry::Fetched(stream)) => Switch::Fetch(stream),
+        Some(Entry::Mpv(sid)) => Switch::Select(Some(sid)),
+        Some(Entry::Drawn(_)) | None => Switch::Select(None),
+    }
+}
+
 /// How many list entries come before mpv's own subtitle tracks.
 fn drawn_by_server(item: &PlaybackItem) -> i64 {
     if item.stream.drawn.is_none() {
@@ -103,64 +153,9 @@ fn drawn_by_server(item: &PlaybackItem) -> i64 {
 
 /// mpv's `sid` for list entry `id`; `None` for off and for one the server draws.
 pub(super) fn mpv_id(item: &PlaybackItem, id: Option<i64>) -> Option<i64> {
-    let offset = drawn_by_server(item);
-    id.filter(|id| *id > offset).map(|id| id - offset)
-}
-
-/// Fetched tracks are kept in the app's own folder under this.
-const COPY_PREFIX: &str = "conversion-subtitle-";
-
-pub(super) fn copy_name(index: i64, format: Fetched) -> String {
-    format!("{COPY_PREFIX}{index}.{}", format.extension())
-}
-
-/// The stream index of the fetched copy mpv knows as `external`.
-fn copy_index(external: &str) -> Option<i64> {
-    let name = Path::new(external).file_name()?.to_str()?;
-    name.strip_prefix(COPY_PREFIX)?
-        .split('.')
-        .next()?
-        .parse()
-        .ok()
-}
-
-/// mpv's `sid` for the fetched copy of stream `index`, once it has been added.
-pub(super) fn copy(tracks: &[Track], index: i64) -> Option<i64> {
-    tracks
-        .iter()
-        .find(|t| t.external.as_deref().and_then(copy_index) == Some(index))
-        .map(|t| t.id)
-}
-
-/// Drops the fetched copies, which are only good for the Player that fetched them.
-pub(super) fn remove_copies(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if (entry.file_name().to_str()).is_some_and(|name| name.starts_with(COPY_PREFIX)) {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
-}
-
-/// Writes the 1080p canvas into a `VobSub` track that declares none, so mpv places it
-/// as it does in Direct Play. Its header is the text of an .idx file: the spaces in the
-/// palette make room, so the file's length and element sizes still hold.
-pub(super) fn declare_canvas(mks: &mut [u8]) {
-    const PALETTE: &[u8] = b"palette: ";
-    let Some(start) = mks.windows(PALETTE.len()).position(|at| at == PALETTE) else {
-        return;
-    };
-    let line = &mut mks[start..];
-    let Some(len) = line.iter().position(|byte| *byte == b'\n') else {
-        return;
-    };
-    let colors = String::from_utf8_lossy(&line[PALETTE.len()..len]).replace(", ", ",");
-    let sized = format!("size:1920x1080\npalette:{colors}");
-    if sized.len() <= len {
-        line[..len].fill(b' ');
-        line[..sized.len()].copy_from_slice(sized.as_bytes());
+    match entry(item, id?)? {
+        Entry::Mpv(sid) => Some(sid),
+        Entry::Fetched(_) | Entry::Drawn(_) => None,
     }
 }
 
@@ -230,13 +225,12 @@ pub(super) fn track(kind: TrackKind, id: i64, stream: &ServerStream, selected: b
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        burn_in, copy, copy_name, declare_canvas, default_entry, listed, mpv_id, own, server_audio,
-    };
+    use super::{Switch, burn_in, default_entry, listed, mpv_id, own, server_audio, switch};
     use crate::config::{LanguagePref, TrackChoice, TrackKey, TrackPrefs};
     use crate::jellyfin::Fetched;
     use crate::jellyfin::PlaybackItem;
     use crate::mpv::{Track, TrackKind};
+    use crate::player::fetched::{copy, copy_name};
 
     /// A sidecar first, as some servers index them, then two tracks in the file.
     fn item() -> PlaybackItem {
@@ -287,6 +281,42 @@ mod tests {
             subtitles_enabled: Some(true),
         };
         assert_eq!(burn(&TrackPrefs::default(), &arabic), Some(3));
+    }
+
+    #[test]
+    fn a_pick_in_a_conversion_restarts_it_only_when_the_picture_must_change() {
+        // a sidecar, then a text track the player can load and a picture only the server can
+        let mut item: PlaybackItem = serde_json::from_value(serde_json::json!({
+            "Id": "m",
+            "MediaSources": [{"Id": "m", "MediaStreams": [
+                {"Type": "Subtitle", "Index": 0, "IsExternal": true},
+                {"Type": "Video", "Index": 1},
+                {"Type": "Subtitle", "Index": 2, "Codec": "subrip",
+                 "IsTextSubtitleStream": true, "SupportsExternalStream": true},
+                {"Type": "Subtitle", "Index": 3, "Codec": "PGSSUB",
+                 "SupportsExternalStream": true},
+            ]}]
+        }))
+        .unwrap();
+        let outcome = |item: &PlaybackItem, id| match switch(item, id) {
+            Switch::Reload => "reload".to_string(),
+            Switch::Fetch(stream) => format!("fetch {}", stream.index),
+            Switch::Select(sid) => format!("select {sid:?}"),
+        };
+        let (text, picture, sidecar) = (Some(1), Some(2), Some(3));
+
+        item.stream.drawn = Some(None);
+        assert_eq!(outcome(&item, text), "fetch 2");
+        assert_eq!(outcome(&item, picture), "reload");
+        assert_eq!(outcome(&item, sidecar), "select Some(1)");
+        assert_eq!(outcome(&item, None), "select None");
+
+        // with the picture track drawn in, anything else needs it gone
+        item.stream.drawn = Some(Some(3));
+        assert_eq!(outcome(&item, picture), "select None");
+        assert_eq!(outcome(&item, text), "reload");
+        assert_eq!(outcome(&item, sidecar), "reload");
+        assert_eq!(outcome(&item, None), "reload");
     }
 
     #[test]
@@ -370,25 +400,6 @@ mod tests {
         // the file itself: mpv switches between its own tracks
         item.stream.drawn = None;
         assert_eq!(server_audio(&item, 1), None);
-    }
-
-    #[test]
-    fn a_canvas_is_declared_without_moving_the_rest_of_the_file() {
-        let header = b"..palette: 000000, 0000ff, 00ff00, ff0000, ffff00, ff00ff, 00ffff, ffffff, \
-            808000, 8080ff, 800080, 80ff80, 008080, ff8080, 555555, aaaaaa\n..";
-        let mut mks = header.to_vec();
-        declare_canvas(&mut mks);
-        assert_eq!(mks.len(), header.len());
-        let text = String::from_utf8(mks).unwrap();
-        let mut lines = text.lines();
-        assert_eq!(lines.next(), Some("..size:1920x1080"));
-        assert!(lines.next().unwrap().starts_with("palette:000000,0000ff,"));
-        assert_eq!(lines.next(), Some(".."));
-
-        // no room for it: left as it was
-        let mut short = b"palette: 000000, 0000ff\n".to_vec();
-        declare_canvas(&mut short);
-        assert_eq!(short, b"palette: 000000, 0000ff\n");
     }
 
     /// A film `width` wide with one of each kind of embedded subtitle.

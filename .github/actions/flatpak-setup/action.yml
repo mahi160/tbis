@@ -1,0 +1,19 @@
+name: Flatpak setup
+description: Install the Flatpak tooling and the Freedesktop runtime and SDK
+
+runs:
+  using: composite
+  steps:
+    - name: Install Flatpak tooling
+      shell: bash
+      run: |
+        sudo apt-get update
+        # AppStream uses the GdkPixbuf SVG loader to render the installed icon.
+        sudo apt-get install -y flatpak flatpak-builder librsvg2-common
+    - name: Install Freedesktop runtime and SDK
+      shell: bash
+      run: |
+        flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+        flatpak install --user --noninteractive -y flathub \
+          org.freedesktop.Platform/x86_64/26.08 \
+          org.freedesktop.Sdk/x86_64/26.08

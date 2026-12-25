@@ -4,14 +4,15 @@
 use gpui_kit::Context;
 
 use crate::config::{LanguagePref, TrackKey, TrackPrefs};
-use crate::jellyfin::{Fetched, PlaybackItem, Stream};
+use crate::jellyfin::{Fetched, PlaybackItem, ServerStream, Stream};
 use crate::language::same_language;
 use crate::mpv::{Track, TrackKind};
 use crate::support_dir::app_support_dir;
 
 use super::PlayerView;
+use super::fetched::{copy, copy_name, declare_canvas};
 use super::logged;
-use super::subtitles;
+use super::subtitles::{self, Entry, Switch};
 
 /// When remembered tracks may be applied for one load: once, after every external
 /// subtitle it adds has settled (added or failed).
@@ -55,7 +56,7 @@ impl PlayerView {
     pub(super) fn tracks_changed(&mut self, tracks: Vec<Track>, cx: &mut Context<Self>) {
         // the fetched track has arrived
         if (self.playback.fetching.as_ref())
-            .is_some_and(|(index, _)| subtitles::copy(&tracks, *index).is_some())
+            .is_some_and(|(index, _)| copy(&tracks, *index).is_some())
         {
             self.playback.fetching = None;
         }
@@ -104,15 +105,16 @@ impl PlayerView {
         self.apply_tracks_if_ready(cx);
     }
 
-    /// Shows the conversion's subtitle `index`, which the player loads itself: fetched
+    /// Shows the conversion's subtitle `stream`, which the player loads itself: fetched
     /// once per load, then switched to like any of mpv's own.
-    fn show_fetched(&mut self, index: i64, cx: &mut Context<Self>) {
+    fn show_fetched(&mut self, stream: ServerStream, cx: &mut Context<Self>) {
+        let index = stream.index;
         let (Some(mpv), Some(item), Some(load)) =
             (&self.mpv, &self.playback.item, self.playback.load)
         else {
             return;
         };
-        if let Some(sid) = subtitles::copy(&self.playback.mpv_tracks, index) {
+        if let Some(sid) = copy(&self.playback.mpv_tracks, index) {
             logged(
                 "select_track",
                 mpv.select_track(TrackKind::Subtitle, Some(sid)),
@@ -123,9 +125,6 @@ impl PlayerView {
         if (self.playback.fetching.as_ref()).is_some_and(|(at, _)| *at == index) {
             return;
         }
-        let Some(stream) = (item.subtitle_streams().into_iter()).find(|s| s.index == index) else {
-            return;
-        };
         let Some(format) = stream.fetched else {
             return;
         };
@@ -147,7 +146,7 @@ impl PlayerView {
                 let Some(mpv) = &this.mpv else {
                     return;
                 };
-                let file = app_support_dir().join(subtitles::copy_name(index, format));
+                let file = app_support_dir().join(copy_name(index, format));
                 let added = fetched
                     .map_err(|err| err.to_string())
                     .and_then(|mut bytes| {
@@ -156,7 +155,7 @@ impl PlayerView {
                                 declare_canvas: true,
                             })
                         {
-                            subtitles::declare_canvas(&mut bytes);
+                            declare_canvas(&mut bytes);
                         }
                         std::fs::write(&file, bytes).map_err(|err| err.to_string())
                     })
@@ -180,27 +179,17 @@ impl PlayerView {
         let Some(item) = &self.playback.item else {
             return;
         };
-        let drawn = item.stream.drawn.flatten();
-        let stream = id.and_then(|id| subtitles::own(item, id));
-        let sidecar = subtitles::mpv_id(item, id);
+        let switch = subtitles::switch(item, id);
         // before any reload, which draws what is remembered
         self.remember_track(TrackKind::Subtitle, id);
-        // only a new stream changes what the server draws into the picture
-        let draw = stream.as_ref().filter(|s| s.fetched.is_none());
-        if draw.map(|s| s.index) != drawn {
-            self.reload_current(cx);
-            return;
-        }
-        match stream.filter(|s| s.fetched.is_some()) {
-            Some(stream) => self.show_fetched(stream.index, cx),
-            None => {
+        match switch {
+            Switch::Reload => return self.reload_current(cx),
+            Switch::Fetch(stream) => self.show_fetched(stream, cx),
+            Switch::Select(sid) => {
                 self.playback.fetching = None;
-                if let Some(mpv) = &self.mpv {
-                    logged(
-                        "select_track",
-                        mpv.select_track(TrackKind::Subtitle, sidecar),
-                    );
-                }
+                self.with_mpv("select_track", |mpv| {
+                    mpv.select_track(TrackKind::Subtitle, sid)
+                });
             }
         }
         self.relist();
@@ -395,10 +384,10 @@ impl PlayerView {
             .or_else(|| subtitles::default_entry(&item).map(Some))
             // a track drawn into the picture leaves mpv none to add over it
             .or(item.stream.drawn.flatten().map(|_| None));
-        let fetched = (primary.flatten())
-            .filter(|_| item.stream.drawn.is_some())
-            .and_then(|id| subtitles::own(&item, id))
-            .filter(|s| s.fetched.is_some());
+        let fetched = match (primary.flatten()).and_then(|id| subtitles::entry(&item, id)) {
+            Some(Entry::Fetched(stream)) => Some(stream),
+            _ => None,
+        };
         if let Some(id) = primary.filter(|_| fetched.is_none()) {
             let id = subtitles::mpv_id(&item, id);
             logged("select_track", mpv.select_track(TrackKind::Subtitle, id));
@@ -422,7 +411,7 @@ impl PlayerView {
             );
         }
         if let Some(stream) = fetched {
-            self.show_fetched(stream.index, cx);
+            self.show_fetched(stream, cx);
             self.relist();
         }
     }

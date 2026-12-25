@@ -16,7 +16,7 @@ use gpui_kit::component::{Theme, ThemeConfig, ThemeRegistry, oklch};
 use gpui_kit::{App, Rgba};
 use serde_json::{Map, Value};
 
-use crate::config::Config;
+use crate::config::{Config, Settings};
 use crate::design;
 
 /// Theme names as in the JSON's `"name"`, also the Settings labels. First is the default.
@@ -35,10 +35,10 @@ fn resolve(name: &str) -> &'static str {
     NAMES.into_iter().find(|n| *n == name).unwrap_or(NAMES[0])
 }
 
-/// The theme `config` selects: [`CUSTOM`] while its JSON parses, else a bundled one.
-pub fn active(config: &Config) -> &'static str {
-    let name = config.theme.as_deref().unwrap_or_default();
-    shown(name, config.custom_theme.as_deref())
+/// The theme `settings` select: [`CUSTOM`] while its JSON parses, else a bundled one.
+pub fn active(settings: &Settings) -> &'static str {
+    let name = settings.theme.as_deref().unwrap_or_default();
+    shown(name, settings.custom_theme.as_deref())
 }
 
 /// The theme that selecting `name` shows: [`CUSTOM`] while `custom` parses, else a
@@ -373,27 +373,26 @@ pub fn init(config: &Config, cx: &mut App) {
     ThemeRegistry::global_mut(cx)
         .load_themes_from_str(&kit_file())
         .expect("bundled theme file must parse");
-    apply(active(config), config.custom_theme.as_deref(), cx);
+    let settings = &config.settings;
+    apply(active(settings), settings.custom_theme.as_deref(), cx);
 }
 
 /// Activates theme `name`: [`CUSTOM`] from `custom`'s JSON, else a bundled theme
 /// (default when unknown or the custom JSON is invalid). Redraws every window.
-/// Returns the name of the theme now showing.
-pub fn apply(name: &str, custom: Option<&str>, cx: &mut App) -> &'static str {
+pub fn apply(name: &str, custom: Option<&str>, cx: &mut App) {
     let design = design::tokens();
     let custom = custom
         .filter(|_| name == CUSTOM)
         .and_then(|json| custom_config(json, cx));
-    let (mut config, applied) = match custom {
-        Some(config) => (Rc::new(config), CUSTOM),
+    let mut config = match custom {
+        Some(config) => Rc::new(config),
         None => {
             let name = resolve(name);
-            let config = ThemeRegistry::global(cx)
+            ThemeRegistry::global(cx)
                 .themes()
                 .get(name)
                 .cloned()
-                .unwrap_or_else(|| panic!("theme {name:?} not found among registered themes"));
-            (config, name)
+                .unwrap_or_else(|| panic!("theme {name:?} not found among registered themes"))
         }
     };
     // gpui-kit's own sizes follow the design: its controls use text-sm (0.875rem), so
@@ -407,7 +406,6 @@ pub fn apply(name: &str, custom: Option<&str>, cx: &mut App) -> &'static str {
     Theme::global_mut(cx).apply_config(&config);
     Theme::change(mode, None, cx);
     cx.refresh_windows();
-    applied
 }
 
 #[cfg(test)]

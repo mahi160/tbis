@@ -9,8 +9,8 @@ use crate::components::button::icon_button;
 use crate::components::layout::{grow, page_header};
 use crate::components::settings::{SettingField, SettingGroup, SettingItem, SettingPage, settings};
 use crate::config::{
-    AudioStyle, AutoSkip, BITRATE_CAPS, Config, HideSpoilers, HomeLayout, LanguagePref,
-    LibraryGrouping, SeekSteps, ShowBackdrops, SubtitleStyle, VideoQuality,
+    AutoSkip, BITRATE_CAPS, Config, HideSpoilers, HomeLayout, LibraryGrouping, SeekSteps, Settings,
+    ShowBackdrops, SubtitleStyle, VideoQuality,
 };
 use crate::language;
 use crate::mpv;
@@ -24,46 +24,7 @@ const NO_PREFERENCE: &str = "";
 const MPV_CONF_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(500);
 const OFF: &str = "off";
 
-/// Everything the Settings pages edit, as one value.
-#[derive(Clone, PartialEq)]
-pub struct Settings {
-    pub language: LanguagePref,
-    pub subtitles: SubtitleStyle,
-    pub max_bitrate_mbps: Option<u32>,
-    pub shaders: ShaderProfile,
-    pub video_quality: VideoQuality,
-    pub seek: SeekSteps,
-    pub theme: String,
-    /// JSON of the `theme::CUSTOM` theme; kept by Reset, like mpv.conf.
-    pub custom_theme: Option<String>,
-    pub hide_spoilers: HideSpoilers,
-    pub backdrops: ShowBackdrops,
-    pub home_layout: HomeLayout,
-    pub library_grouping: LibraryGrouping,
-    pub audio: AudioStyle,
-    pub auto_skip: AutoSkip,
-}
-
 impl Settings {
-    pub fn from_config(config: &Config) -> Self {
-        Self {
-            language: config.language.clone(),
-            subtitles: config.subtitles.clone(),
-            max_bitrate_mbps: config.max_bitrate_mbps,
-            shaders: config.shaders,
-            video_quality: config.video_quality,
-            seek: config.seek,
-            theme: theme::active(config).to_string(),
-            custom_theme: config.custom_theme.clone(),
-            hide_spoilers: config.hide_spoilers,
-            backdrops: config.backdrops,
-            home_layout: config.home_layout,
-            library_grouping: config.library_grouping,
-            audio: config.audio,
-            auto_skip: config.auto_skip,
-        }
-    }
-
     /// Publishes the preferences running views read as globals; given what was in force
     /// before, only those that changed.
     pub fn set_globals(&self, old: Option<&Self>, cx: &mut App) {
@@ -75,44 +36,6 @@ impl Settings {
         }
         if old.is_none_or(|old| old.auto_skip != self.auto_skip) {
             cx.set_global(self.auto_skip);
-        }
-    }
-
-    pub fn write_to(&self, config: &mut Config) {
-        config.language = self.language.clone();
-        config.subtitles = self.subtitles.clone();
-        config.max_bitrate_mbps = self.max_bitrate_mbps;
-        config.shaders = self.shaders;
-        config.video_quality = self.video_quality;
-        config.seek = self.seek;
-        config.theme = Some(self.theme.clone());
-        config.custom_theme = self.custom_theme.clone();
-        config.hide_spoilers = self.hide_spoilers;
-        config.backdrops = self.backdrops;
-        config.home_layout = self.home_layout;
-        config.library_grouping = self.library_grouping;
-        config.audio = self.audio;
-        config.auto_skip = self.auto_skip;
-    }
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            language: LanguagePref::default(),
-            subtitles: SubtitleStyle::default(),
-            max_bitrate_mbps: None,
-            shaders: ShaderProfile::default(),
-            video_quality: VideoQuality::default(),
-            seek: SeekSteps::default(),
-            theme: theme::NAMES[0].into(),
-            custom_theme: None,
-            hide_spoilers: HideSpoilers::default(),
-            backdrops: ShowBackdrops::default(),
-            home_layout: HomeLayout::default(),
-            library_grouping: LibraryGrouping::default(),
-            audio: AudioStyle::default(),
-            auto_skip: AutoSkip::default(),
         }
     }
 }
@@ -263,17 +186,17 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let settings = cx.new(|_| Settings::from_config(config));
+        let settings = cx.new(|_| config.settings.clone());
         let mpv_conf = draft.update(cx, |draft, cx| draft.editor(window, cx));
         // the app applies what changed; this page only edits
         let _observe = cx.observe(&settings, |_, settings, cx| {
             let mut new = settings.read(cx).clone();
-            let shown = theme::shown(&new.theme, new.custom_theme.as_deref());
-            if shown != new.theme {
+            let shown = theme::active(&new);
+            if new.theme.as_deref().is_some_and(|theme| theme != shown) {
                 // e.g. Custom whose JSON no longer parses: name the theme showing
                 crate::log::write(&format!("theme {:?} shown as {shown:?}", new.theme));
-                new.theme = shown.into();
-                settings.update(cx, |settings, _| settings.theme = shown.into());
+                new.theme = Some(shown.into());
+                settings.update(cx, |settings, _| settings.theme = Some(shown.into()));
             }
             cx.notify();
             cx.emit(SettingsChanged(new));
@@ -309,6 +232,61 @@ impl SettingsView {
                             *field(&mut steps.seek) = seconds;
                             cx.notify();
                         }
+                    })
+                },
+            ),
+        )
+    }
+
+    /// Dropdown over one setting with a fixed set of `choices`, shown and picked by label.
+    fn choice_item<T: Copy + Default + 'static>(
+        &self,
+        title: &'static str,
+        choices: &'static [T],
+        label: fn(T) -> &'static str,
+        get: fn(&Settings) -> T,
+        set: fn(&mut Settings, T),
+    ) -> SettingItem {
+        let (read, write) = (self.settings.clone(), self.settings.clone());
+        SettingItem::new(
+            title,
+            SettingField::dropdown(
+                choices
+                    .iter()
+                    .map(|c| (SharedString::from(label(*c)), SharedString::from(label(*c))))
+                    .collect(),
+                move |cx| label(get(read.read(cx))).into(),
+                move |value, cx| {
+                    write.update(cx, |settings, cx| {
+                        let picked = choices
+                            .iter()
+                            .copied()
+                            .find(|c| label(*c) == value.as_ref())
+                            .unwrap_or_default();
+                        set(settings, picked);
+                        cx.notify();
+                    })
+                },
+            ),
+        )
+    }
+
+    /// Switch over one on/off setting.
+    fn toggle_item(
+        &self,
+        title: &'static str,
+        get: fn(&Settings) -> bool,
+        set: fn(&mut Settings, bool),
+    ) -> SettingItem {
+        let (read, write) = (self.settings.clone(), self.settings.clone());
+        SettingItem::new(
+            title,
+            SettingField::switch(
+                move |cx| get(read.read(cx)),
+                move |on, cx| {
+                    write.update(cx, |settings, cx| {
+                        set(settings, on);
+                        cx.notify();
                     })
                 },
             ),
@@ -368,20 +346,13 @@ impl SettingsView {
     }
 
     fn seek_group(&self) -> SettingGroup {
-        let (read, write) = (self.settings.clone(), self.settings.clone());
-        let auto_skip = SettingItem::new(
-            "Skip intros and credits automatically",
-            SettingField::switch(
-                move |cx| read.read(cx).auto_skip.0,
-                move |on, cx| {
-                    write.update(cx, |value, cx| {
-                        value.auto_skip = AutoSkip(on);
-                        cx.notify();
-                    })
-                },
-            ),
-        )
-        .description("Seeking back into a skipped intro plays it.");
+        let auto_skip = self
+            .toggle_item(
+                "Skip intros and credits automatically",
+                |s| s.auto_skip.0,
+                |s, on| s.auto_skip = AutoSkip(on),
+            )
+            .description("Seeking back into a skipped intro plays it.");
         SettingGroup::new().title("Seeking").items([
             auto_skip,
             self.seek_item("Short seek (\u{2190} \u{2192})", &[5, 10, 15, 30], |s| {
@@ -406,14 +377,15 @@ impl SettingsView {
                     .chain([theme::CUSTOM])
                     .map(|n| (SharedString::from(n), SharedString::from(n)))
                     .collect(),
-                move |cx| read.read(cx).theme.clone().into(),
+                move |cx| theme::active(read.read(cx)).into(),
                 move |value, cx| {
                     write.update(cx, |settings, cx| {
                         // first pick of Custom starts from the theme in use
                         if value == theme::CUSTOM && settings.custom_theme.is_none() {
-                            settings.custom_theme = Some(theme::export(&settings.theme, None));
+                            let in_use = theme::active(settings);
+                            settings.custom_theme = Some(theme::export(in_use, None));
                         }
-                        settings.theme = value.to_string();
+                        settings.theme = Some(value.to_string());
                         cx.notify();
                     })
                 },
@@ -427,129 +399,73 @@ impl SettingsView {
             }),
         )
         .description("Paste or import a theme, or copy it as JSON to share it.");
-        let (read, write) = (self.settings.clone(), self.settings.clone());
-        let spoilers = SettingItem::new(
-            "Hide episode spoilers",
-            SettingField::switch(
-                move |cx| read.read(cx).hide_spoilers.0,
-                move |hide, cx| {
-                    write.update(cx, |value, cx| {
-                        value.hide_spoilers = HideSpoilers(hide);
-                        cx.notify();
-                    })
-                },
-            ),
-        )
-        .description("Blur the images and hide the descriptions of episodes you haven't watched.");
-        let (read, write) = (self.settings.clone(), self.settings.clone());
-        let backdrops = SettingItem::new(
-            "Backdrops",
-            SettingField::switch(
-                move |cx| read.read(cx).backdrops.0,
-                move |show, cx| {
-                    write.update(cx, |value, cx| {
-                        value.backdrops = ShowBackdrops(show);
-                        cx.notify();
-                    })
-                },
-            ),
-        )
-        .description("Show a dimmed backdrop from your library behind Home, Movies and Series.");
-        let (read, write) = (self.settings.clone(), self.settings.clone());
-        let layout = SettingItem::new(
-            "Layout",
-            SettingField::dropdown(
-                HomeLayout::ALL
-                    .iter()
-                    .map(|l| (SharedString::from(l.label()), SharedString::from(l.label())))
-                    .collect(),
-                move |cx| read.read(cx).home_layout.label().into(),
-                move |value, cx| {
-                    write.update(cx, |layout, cx| {
-                        layout.home_layout = HomeLayout::ALL
-                            .into_iter()
-                            .find(|l| l.label() == value.as_ref())
-                            .unwrap_or_default();
-                        cx.notify();
-                    })
-                },
-            ),
-        )
-        .description("Modern puts a featured item on top of Home, then a row for each Library.");
-        let (read, write) = (self.settings.clone(), self.settings.clone());
-        let grouping = SettingItem::new(
-            "Libraries",
-            SettingField::dropdown(
-                LibraryGrouping::ALL
-                    .iter()
-                    .map(|g| (SharedString::from(g.label()), SharedString::from(g.label())))
-                    .collect(),
-                move |cx| read.read(cx).library_grouping.label().into(),
-                move |value, cx| {
-                    write.update(cx, |grouping, cx| {
-                        grouping.library_grouping = LibraryGrouping::ALL
-                            .into_iter()
-                            .find(|g| g.label() == value.as_ref())
-                            .unwrap_or_default();
-                        cx.notify();
-                    })
-                },
-            ),
-        )
-        .description("Separate adds a tab for each Library on Movies and Series.");
+        let spoilers = self
+            .toggle_item(
+                "Hide episode spoilers",
+                |s| s.hide_spoilers.0,
+                |s, hide| s.hide_spoilers = HideSpoilers(hide),
+            )
+            .description(
+                "Blur the images and hide the descriptions of episodes you haven't watched.",
+            );
+        let backdrops = self
+            .toggle_item(
+                "Backdrops",
+                |s| s.backdrops.0,
+                |s, show| s.backdrops = ShowBackdrops(show),
+            )
+            .description(
+                "Show a dimmed backdrop from your library behind Home, Movies and Series.",
+            );
+        let layout = self
+            .choice_item(
+                "Layout",
+                &HomeLayout::ALL,
+                HomeLayout::label,
+                |s| s.home_layout,
+                |s, layout| s.home_layout = layout,
+            )
+            .description(
+                "Modern puts a featured item on top of Home, then a row for each Library.",
+            );
+        let grouping = self
+            .choice_item(
+                "Libraries",
+                &LibraryGrouping::ALL,
+                LibraryGrouping::label,
+                |s| s.library_grouping,
+                |s, grouping| s.library_grouping = grouping,
+            )
+            .description("Separate adds a tab for each Library on Movies and Series.");
         SettingPage::new("Appearance").group(
             SettingGroup::new().items([theme, custom, layout, grouping, backdrops, spoilers]),
         )
     }
 
     fn video_group(&self) -> SettingGroup {
-        let (read, write) = (self.settings.clone(), self.settings.clone());
-        let quality = SettingItem::new(
-            "Quality",
-            SettingField::dropdown(
-                VideoQuality::ALL
-                    .iter()
-                    .map(|q| (SharedString::from(q.label()), SharedString::from(q.label())))
-                    .collect(),
-                move |cx| read.read(cx).video_quality.label().into(),
-                move |value, cx| {
-                    write.update(cx, |quality, cx| {
-                        quality.video_quality = VideoQuality::ALL
-                            .into_iter()
-                            .find(|q| q.label() == value.as_ref())
-                            .unwrap_or_default();
-                        cx.notify();
-                    })
-                },
-            ),
-        )
-        .description(
-            "Fast saves power; High looks best on a capable GPU. Applies to the next video.",
-        );
-        let (read, write) = (self.settings.clone(), self.settings.clone());
-        let upscaling = SettingItem::new(
-            "Upscaling",
-            SettingField::dropdown(
-                ShaderProfile::ALL
-                    .iter()
-                    .map(|p| (SharedString::from(p.label()), SharedString::from(p.label())))
-                    .collect(),
-                move |cx| read.read(cx).shaders.label().into(),
-                move |value, cx| {
-                    write.update(cx, |profile, cx| {
-                        profile.shaders = ShaderProfile::ALL
-                            .into_iter()
-                            .find(|p| p.label() == value.as_ref())
-                            .unwrap_or_default();
-                        cx.notify();
-                    })
-                },
-            ),
-        )
-        .description(
-            "Anime4K sharpens and upscales animation; not meant for live action. \
-             Quality needs a strong GPU. Press U in the Player to cycle.",
-        );
+        let quality = self
+            .choice_item(
+                "Quality",
+                &VideoQuality::ALL,
+                VideoQuality::label,
+                |s| s.video_quality,
+                |s, quality| s.video_quality = quality,
+            )
+            .description(
+                "Fast saves power; High looks best on a capable GPU. Applies to the next video.",
+            );
+        let upscaling = self
+            .choice_item(
+                "Upscaling",
+                &ShaderProfile::ALL,
+                ShaderProfile::label,
+                |s| s.shaders,
+                |s, profile| s.shaders = profile,
+            )
+            .description(
+                "Anime4K sharpens and upscales animation; not meant for live action. \
+                 Quality needs a strong GPU. Press U in the Player to cycle.",
+            );
         SettingGroup::new()
             .title("Video")
             .items([quality, upscaling])
@@ -571,34 +487,22 @@ impl SettingsView {
     }
 
     fn audio_group(&self) -> SettingGroup {
-        let (read, write) = (self.settings.clone(), self.settings.clone());
-        let passthrough = SettingItem::new(
-            "Bitstream passthrough",
-            SettingField::switch(
-                move |cx| read.read(cx).audio.passthrough,
-                move |on, cx| {
-                    write.update(cx, |style, cx| {
-                        style.audio.passthrough = on;
-                        cx.notify();
-                    })
-                },
-            ),
-        )
-        .description("Send AC3/DTS/E-AC3 straight to an AV receiver instead of decoding it here.");
-        let (read, write) = (self.settings.clone(), self.settings.clone());
-        let loudness = SettingItem::new(
-            "Loudness normalization",
-            SettingField::switch(
-                move |cx| read.read(cx).audio.loudness_norm,
-                move |on, cx| {
-                    write.update(cx, |style, cx| {
-                        style.audio.loudness_norm = on;
-                        cx.notify();
-                    })
-                },
-            ),
-        )
-        .description("Evens out quiet dialogue and loud effects (\"night mode\").");
+        let passthrough = self
+            .toggle_item(
+                "Bitstream passthrough",
+                |s| s.audio.passthrough,
+                |s, on| s.audio.passthrough = on,
+            )
+            .description(
+                "Send AC3/DTS/E-AC3 straight to an AV receiver instead of decoding it here.",
+            );
+        let loudness = self
+            .toggle_item(
+                "Loudness normalization",
+                |s| s.audio.loudness_norm,
+                |s, on| s.audio.loudness_norm = on,
+            )
+            .description("Evens out quiet dialogue and loud effects (\"night mode\").");
         SettingGroup::new()
             .title("Audio")
             .description("Applies from the next playback.")
@@ -613,20 +517,21 @@ impl SettingsView {
                 BITRATE_CAPS
                     .iter()
                     .map(|(cap, label)| {
-                        let value = cap.map(|m| m.to_string()).unwrap_or_default();
+                        let value = Option::from(*cap)
+                            .map(|m: u32| m.to_string())
+                            .unwrap_or_default();
                         (SharedString::from(value), SharedString::from(*label))
                     })
                     .collect(),
                 move |cx| {
-                    read.read(cx)
-                        .max_bitrate_mbps
+                    Option::<u32>::from(read.read(cx).max_bitrate_mbps)
                         .map(|m| m.to_string())
                         .unwrap_or_default()
                         .into()
                 },
                 move |value, cx| {
                     write.update(cx, |cap, cx| {
-                        cap.max_bitrate_mbps = value.parse().ok();
+                        cap.max_bitrate_mbps = value.parse::<u32>().ok().into();
                         cx.notify();
                     })
                 },
@@ -711,11 +616,9 @@ impl SettingsView {
         extra
             .iter()
             .map(|(value, label)| (SharedString::from(*value), SharedString::from(*label)))
-            .chain(
-                language::OFFERED.iter().map(|(code, label, _)| {
-                    (SharedString::from(*code), SharedString::from(*label))
-                }),
-            )
+            .chain(language::LANGUAGES.iter().filter_map(|(code, label, _)| {
+                Some((SharedString::from(*code), SharedString::from((*label)?)))
+            }))
             .collect()
     }
 
@@ -807,8 +710,7 @@ impl Render for SettingsView {
 
 #[cfg(test)]
 mod tests {
-    use super::Settings;
-    use crate::config::Config;
+    use crate::config::{Config, Settings};
     use crate::theme;
     use serde_json::{Value, json};
 
@@ -896,10 +798,8 @@ mod tests {
     fn all_thirteen_settings_round_trip_to_another_config() {
         let source = saved_config();
         let config: Config = serde_json::from_value(source.clone()).unwrap();
-        let settings = Settings::from_config(&config);
         let mut target = default_config();
-        settings.write_to(&mut target);
-        assert!(Settings::from_config(&target) == settings);
+        target.settings = config.settings.clone();
         let saved = serde_json::to_value(target).unwrap();
         for key in SETTING_KEYS {
             assert_eq!(saved[key], source[key], "{key}");
@@ -909,8 +809,7 @@ mod tests {
     #[test]
     fn existing_config_keeps_its_serialization_shape() {
         let source = saved_config();
-        let mut config: Config = serde_json::from_value(source.clone()).unwrap();
-        Settings::from_config(&config).write_to(&mut config);
+        let config: Config = serde_json::from_value(source.clone()).unwrap();
         let saved = serde_json::to_value(config).unwrap();
         assert_eq!(saved, source);
         let reloaded: Config = serde_json::from_value(saved).unwrap();
@@ -918,14 +817,29 @@ mod tests {
     }
 
     #[test]
+    fn a_custom_or_unset_theme_is_saved_as_it_was_read() {
+        let custom = theme::export(theme::NAMES[0], None);
+        for (name, custom) in [
+            (json!(theme::CUSTOM), Some(custom)),
+            (json!("from a newer version"), None),
+            (Value::Null, None),
+        ] {
+            let mut source = saved_config();
+            source["theme"] = name;
+            if let Some(custom) = custom {
+                source["custom_theme"] = json!(custom);
+            }
+            let config: Config = serde_json::from_value(source.clone()).unwrap();
+            assert_eq!(serde_json::to_value(config).unwrap(), source);
+        }
+    }
+
+    #[test]
     fn reset_restores_all_defaults_and_preserves_unrelated_config() {
         let source = saved_config();
         let mut config: Config = serde_json::from_value(source.clone()).unwrap();
-        let mut settings = Settings::from_config(&config);
-        assert!(settings != Settings::default());
-        settings = Settings::default();
-        settings.write_to(&mut config);
-        assert!(Settings::from_config(&config) == Settings::default());
+        assert!(config.settings != Settings::default());
+        config.settings = Settings::default();
         let saved = serde_json::to_value(config).unwrap();
         let expected = json!({
             "language": {
@@ -943,7 +857,7 @@ mod tests {
             "shaders": "Off",
             "video_quality": "High",
             "seek": {"short": 10, "long": 60},
-            "theme": theme::NAMES[0],
+            "theme": null,
             "hide_spoilers": true,
             "backdrops": true,
             "home_layout": "Modern",
@@ -968,8 +882,8 @@ mod tests {
     #[test]
     fn absent_or_unknown_theme_uses_the_default() {
         let mut config = default_config();
-        assert_eq!(Settings::from_config(&config).theme, theme::NAMES[0]);
-        config.theme = Some("unknown theme".into());
-        assert_eq!(Settings::from_config(&config).theme, theme::NAMES[0]);
+        assert_eq!(theme::active(&config.settings), theme::NAMES[0]);
+        config.settings.theme = Some("unknown theme".into());
+        assert_eq!(theme::active(&config.settings), theme::NAMES[0]);
     }
 }

@@ -4,6 +4,7 @@
 
 use gpui_kit::*;
 
+use super::art::fallback_tile;
 use crate::design::{color, radius, sp, text};
 
 /// Photo at `size`; initials of `name` while missing or failing to load.
@@ -31,14 +32,9 @@ pub fn avatar(
     }
     .min(size * 0.45);
     let fallback = move || {
-        div()
+        fallback_tile(muted)
             .size(size)
             .flex_shrink_0()
-            .rounded(radius::base())
-            .bg(muted)
-            .flex()
-            .items_center()
-            .justify_center()
             .text_size(font)
             .text_color(muted_fg)
             .child(initials.clone())

@@ -1,89 +1,78 @@
 //! Track language codes. Containers, mpv and the server name one language in different
 //! ways: ISO 639-1 (`cs`), or either form of 639-2 (`cze`, `ces`).
 
-/// Languages offered in Settings: canonical code (ISO 639-2/B, as most containers
-/// tag tracks), label, and the other codes the same language turns up as.
-pub const OFFERED: &[(&str, &str, &[&str])] = &[
-    ("eng", "English", &["en"]),
-    ("jpn", "Japanese", &["ja"]),
-    ("spa", "Spanish", &["es"]),
-    ("fre", "French", &["fra", "fr"]),
-    ("ger", "German", &["deu", "de"]),
-    ("ita", "Italian", &["it"]),
-    ("por", "Portuguese", &["pt"]),
-    ("rus", "Russian", &["ru"]),
-    ("kor", "Korean", &["ko"]),
-    ("chi", "Chinese", &["zho", "zh"]),
-    ("hin", "Hindi", &["hi"]),
-    ("ben", "Bengali", &["bn"]),
-    ("ara", "Arabic", &["ar"]),
-];
-
-/// Codes for languages a track can carry that Settings does not offer; the first of
-/// each is canonical.
-const OTHERS: &[&[&str]] = &[
-    &["alb", "sqi", "sq"],
-    &["arm", "hye", "hy"],
-    &["baq", "eus", "eu"],
-    &["bul", "bg"],
-    &["bur", "mya", "my"],
-    &["cat", "ca"],
-    &["cze", "ces", "cs"],
-    &["dan", "da"],
-    &["dut", "nld", "nl"],
-    &["est", "et"],
-    &["fin", "fi"],
-    &["geo", "kat", "ka"],
-    &["gre", "ell", "el"],
-    &["guj", "gu"],
-    &["heb", "he"],
-    &["hrv", "hr"],
-    &["hun", "hu"],
-    &["ice", "isl", "is"],
-    &["ind", "id"],
-    &["kan", "kn"],
-    &["lav", "lv"],
-    &["lit", "lt"],
-    &["mac", "mkd", "mk"],
-    &["mal", "ml"],
-    &["mao", "mri", "mi"],
-    &["mar", "mr"],
-    &["may", "msa", "ms"],
-    &["nor", "no"],
-    &["pan", "pa"],
-    &["per", "fas", "fa"],
-    &["pol", "pl"],
-    &["rum", "ron", "ro"],
-    &["slo", "slk", "sk"],
-    &["slv", "sl"],
-    &["srp", "sr"],
-    &["swe", "sv"],
-    &["tam", "ta"],
-    &["tel", "te"],
-    &["tha", "th"],
-    &["tib", "bod", "bo"],
-    &["tur", "tr"],
-    &["ukr", "uk"],
-    &["urd", "ur"],
-    &["vie", "vi"],
-    &["wel", "cym", "cy"],
+/// Languages a track can carry: canonical code (ISO 639-2/B, as most containers tag
+/// tracks), the label of those Settings offers, and the other codes the same language
+/// turns up as.
+pub const LANGUAGES: &[(&str, Option<&str>, &[&str])] = &[
+    ("eng", Some("English"), &["en"]),
+    ("jpn", Some("Japanese"), &["ja"]),
+    ("spa", Some("Spanish"), &["es"]),
+    ("fre", Some("French"), &["fra", "fr"]),
+    ("ger", Some("German"), &["deu", "de"]),
+    ("ita", Some("Italian"), &["it"]),
+    ("por", Some("Portuguese"), &["pt"]),
+    ("rus", Some("Russian"), &["ru"]),
+    ("kor", Some("Korean"), &["ko"]),
+    ("chi", Some("Chinese"), &["zho", "zh"]),
+    ("hin", Some("Hindi"), &["hi"]),
+    ("ben", Some("Bengali"), &["bn"]),
+    ("ara", Some("Arabic"), &["ar"]),
+    ("alb", None, &["sqi", "sq"]),
+    ("arm", None, &["hye", "hy"]),
+    ("baq", None, &["eus", "eu"]),
+    ("bul", None, &["bg"]),
+    ("bur", None, &["mya", "my"]),
+    ("cat", None, &["ca"]),
+    ("cze", None, &["ces", "cs"]),
+    ("dan", None, &["da"]),
+    ("dut", None, &["nld", "nl"]),
+    ("est", None, &["et"]),
+    ("fin", None, &["fi"]),
+    ("geo", None, &["kat", "ka"]),
+    ("gre", None, &["ell", "el"]),
+    ("guj", None, &["gu"]),
+    ("heb", None, &["he"]),
+    ("hrv", None, &["hr"]),
+    ("hun", None, &["hu"]),
+    ("ice", None, &["isl", "is"]),
+    ("ind", None, &["id"]),
+    ("kan", None, &["kn"]),
+    ("lav", None, &["lv"]),
+    ("lit", None, &["lt"]),
+    ("mac", None, &["mkd", "mk"]),
+    ("mal", None, &["ml"]),
+    ("mao", None, &["mri", "mi"]),
+    ("mar", None, &["mr"]),
+    ("may", None, &["msa", "ms"]),
+    ("nor", None, &["no"]),
+    ("pan", None, &["pa"]),
+    ("per", None, &["fas", "fa"]),
+    ("pol", None, &["pl"]),
+    ("rum", None, &["ron", "ro"]),
+    ("slo", None, &["slk", "sk"]),
+    ("slv", None, &["sl"]),
+    ("srp", None, &["sr"]),
+    ("swe", None, &["sv"]),
+    ("tam", None, &["ta"]),
+    ("tel", None, &["te"]),
+    ("tha", None, &["th"]),
+    ("tib", None, &["bod", "bo"]),
+    ("tur", None, &["tr"]),
+    ("ukr", None, &["uk"]),
+    ("urd", None, &["ur"]),
+    ("vie", None, &["vi"]),
+    ("wel", None, &["cym", "cy"]),
 ];
 
 /// Whether two track language codes name the same language (`eng` = `en`, `ces` = `cs`).
 pub fn same_language(a: &str, b: &str) -> bool {
     let canonical = |code: &str| {
         let code = code.to_ascii_lowercase();
-        let offered = OFFERED
+        LANGUAGES
             .iter()
             .find(|(c, _, aliases)| *c == code || aliases.contains(&code.as_str()))
-            .map(|(c, _, _)| *c);
-        let other = || {
-            OTHERS
-                .iter()
-                .find(|codes| codes.contains(&code.as_str()))
-                .map(|codes| codes[0])
-        };
-        offered.or_else(other).map_or(code, str::to_owned)
+            .map_or(code, |(c, _, _)| (*c).to_owned())
     };
     canonical(a) == canonical(b)
 }

@@ -294,16 +294,8 @@ impl LibraryView {
     ) -> AnyElement {
         let item = &self.items[ix];
         // a click moves the keyboard here too, so it is here again after Back
-        let item_ = Rc::clone(item);
-        let open: OnClick = Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
-            this.cursor.set(&item_.id, ix);
-            cx.emit(Nav::Open(Item::clone(&item_)))
-        }));
-        let item_ = Rc::clone(item);
-        let play: OnClick = Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
-            this.cursor.set(&item_.id, ix);
-            cx.emit(Nav::Play(Item::clone(&item_)))
-        }));
+        let [open, play] =
+            browse::picks(|this: &mut Self| &mut this.cursor, ix, Rc::clone(item), cx);
         let slot = CardSlot {
             width: self.card_width,
             focused,

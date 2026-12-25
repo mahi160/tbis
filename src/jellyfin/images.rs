@@ -1,5 +1,5 @@
 use anyhow::Result;
-use gpui_kit::http_client::{AsyncBody, Request};
+use gpui_kit::http_client::AsyncBody;
 
 use super::Api;
 use super::types::{Item, Kind, Person, PlaybackItem, TrickplayInfo};
@@ -63,10 +63,7 @@ impl Api {
     /// Raw bytes of a URL from this API (e.g. artwork, a scrub tile, a subtitle file),
     /// fetched with the session header.
     pub async fn bytes(&self, url: &str) -> Result<Vec<u8>> {
-        let request = Request::builder()
-            .uri(url)
-            .header("Authorization", self.auth_header())
-            .body(AsyncBody::empty())?;
+        let request = self.authorized(url).body(AsyncBody::empty())?;
         Ok(read_limited(self.send(request).await?, MAX_ASSET).await?)
     }
 
@@ -122,20 +119,12 @@ pub fn blurred(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::blurred;
-    use crate::jellyfin::{Api, Item, Session};
-    use std::sync::Arc;
+    use crate::jellyfin::Item;
+    use crate::jellyfin::tests::{api_for, scripted_server};
 
     #[test]
     fn logo_url_needs_a_logo_tag() {
-        let (tx, _rx) = futures::channel::mpsc::unbounded();
-        let session = Session {
-            server: "http://s".into(),
-            user_id: "u1".into(),
-            user_name: "mahi".into(),
-            token: "tok".into(),
-        };
-        let http = Arc::new(reqwest_client::ReqwestClient::new());
-        let api = Api::new(http, session, "http://s".into(), "dev".into(), tx);
+        let (api, _expired) = api_for("http://s");
         let item = |tags| -> Item {
             serde_json::from_value(
                 serde_json::json!({"Id": "i", "Name": "Movie", "ImageTags": tags}),
@@ -171,15 +160,7 @@ mod tests {
                 format!("HTTP/1.1 200 OK\r\nContent-Length: {over}\r\nConnection: close\r\n\r\n");
             reader.get_mut().write_all(answer.as_bytes()).unwrap();
         });
-        let (tx, _rx) = futures::channel::mpsc::unbounded();
-        let session = Session {
-            server: server.clone(),
-            user_id: "u1".into(),
-            user_name: "mahi".into(),
-            token: "tok".into(),
-        };
-        let http = Arc::new(reqwest_client::ReqwestClient::new());
-        let api = Api::new(http, session, server.clone(), "dev".into(), tx);
+        let (api, _expired) = api_for(&server);
 
         let err = futures::executor::block_on(api.bytes(&server)).unwrap_err();
 
@@ -189,30 +170,13 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn scrub_tiles_authenticate_by_header_not_url() {
-        use std::io::{BufRead as _, BufReader, Write as _};
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let server = format!("http://{}", listener.local_addr().unwrap());
-        let request = std::thread::spawn(move || {
-            let mut reader = BufReader::new(listener.accept().unwrap().0);
-            let mut head = String::new();
-            while reader.read_line(&mut head).unwrap() > 0 && !head.ends_with("\r\n\r\n") {}
-            reader
-                .get_mut()
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-                .unwrap();
-            head
+        let (heads, request) = std::sync::mpsc::channel();
+        let server = scripted_server(move |request| {
+            heads.send(request.head.clone()).unwrap();
+            (200, "ok".into())
         });
-        let (tx, _rx) = futures::channel::mpsc::unbounded();
-        let session = Session {
-            server: server.clone(),
-            user_id: "u1".into(),
-            user_name: "mahi".into(),
-            token: "fake-token".into(),
-        };
-        let http = Arc::new(crate::http_client());
-        let api = Api::new(http, session, server.clone(), "dev".into(), tx);
+        let (mut api, _expired) = api_for(&server);
+        api.session.token = "fake-token".into();
         let item: crate::jellyfin::PlaybackItem =
             serde_json::from_value(serde_json::json!({"Id": "i"})).unwrap();
         let info = crate::jellyfin::TrickplayInfo {
@@ -230,7 +194,7 @@ mod tests {
             format!("{server}/Videos/i/Trickplay/320/3.jpg?mediaSourceId=i")
         );
         assert_eq!(futures::executor::block_on(api.bytes(&url)).unwrap(), b"ok");
-        let head = request.join().unwrap().to_ascii_lowercase();
+        let head = request.recv().unwrap().to_ascii_lowercase();
         let (line, headers) = head.split_once("\r\n").unwrap();
         assert!(!line.contains("fake-token") && !line.contains("api_key"));
         assert!(headers.contains("authorization: mediabrowser"));
