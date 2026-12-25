@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
-use crate::embed::embedded_by_name;
+use crate::embed::{embedded_by_name, extract};
 
 const FILES: &[(&str, &[u8])] = &embedded_by_name!(
     "shaders/anime4k",
@@ -95,15 +95,7 @@ impl ShaderProfile {
 /// Written once per process; `None` if any write failed.
 fn extract_dir() -> Option<PathBuf> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let dir = crate::support_dir::app_support_dir().join("shaders");
-        std::fs::create_dir_all(&dir).ok()?;
-        for (name, bytes) in FILES {
-            std::fs::write(dir.join(name), bytes).ok()?;
-        }
-        Some(dir)
-    })
-    .clone()
+    DIR.get_or_init(|| extract("shaders", FILES)).clone()
 }
 
 #[cfg(test)]

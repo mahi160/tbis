@@ -5,6 +5,7 @@
 //! usual. `docs/playback-benchmark.md` is the protocol; `scripts/bench-summary.sh` the
 //! summary.
 
+use super::frame_stats::millis;
 use super::{Handle, get_string};
 
 use std::sync::{Arc, Mutex, PoisonError};
@@ -78,7 +79,7 @@ fn log_first_frame(measured: Option<(Action, Duration)>) {
 }
 
 fn ms(d: Duration) -> String {
-    format!("{:.1} ms", d.as_secs_f64() * 1000.)
+    format!("{:.1} ms", millis(d))
 }
 
 /// How the server delivers the file (its route's label), for the run's record.

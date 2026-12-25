@@ -10,8 +10,8 @@ use crate::components::button::{VegaSize as _, outline_button, primary_button};
 use crate::components::dialog::vega_dialog;
 use crate::components::input::code_area;
 use crate::components::typography::{caption, error_text};
+use crate::config::Settings;
 use crate::design::{gap, size};
-use crate::settings::Settings;
 use crate::theme;
 
 /// What stands between the text and Apply: the error, or the contrast warnings.
@@ -48,7 +48,7 @@ impl ThemeEditor {
             let s = settings.read(cx);
             s.custom_theme
                 .clone()
-                .unwrap_or_else(|| theme::export(&s.theme, None))
+                .unwrap_or_else(|| theme::export(theme::active(s), None))
         };
         let text = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -77,7 +77,7 @@ impl ThemeEditor {
         let json = self.text.read(cx).value().to_string();
         self.settings.update(cx, |settings, cx| {
             settings.custom_theme = Some(json);
-            settings.theme = theme::CUSTOM.into();
+            settings.theme = Some(theme::CUSTOM.into());
             cx.notify();
         });
     }

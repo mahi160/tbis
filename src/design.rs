@@ -257,10 +257,10 @@ pub mod text {
         size * (4. / 3.)
     }
 
-    /// Control height: `units` of spacing, but never shorter than one line at `size`
-    /// plus `pad_y` above and below, so big type in tight spacing isn't clipped.
-    pub fn fit(units: f32, size: Pixels, pad_y: Pixels) -> Pixels {
-        super::sp(units).max(line(size) + pad_y * 2.)
+    /// Control height: `units` of spacing, but never shorter than one line at `size`,
+    /// so big type in tight spacing isn't clipped.
+    pub fn fit(units: f32, size: Pixels) -> Pixels {
+        super::sp(units).max(line(size))
     }
 }
 
@@ -409,6 +409,8 @@ pub mod overlay {
     pub const CLEAR: Hsla = black(0.);
     pub const WHITE: Hsla = white(1.);
     pub const CARD: Hsla = black(0.8);
+    /// Backing box for white content over video or art.
+    pub const SCRIM: Hsla = black(0.6);
     pub const TEXT_FAINT: Hsla = white(0.5);
     pub const TEXT_MUTED: Hsla = white(0.75);
 }

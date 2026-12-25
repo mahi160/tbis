@@ -152,7 +152,7 @@ fn pick(releases: Vec<Release>, current: &str, suffix: Option<&str>) -> Result<O
         .find(|asset| asset.name == signature)
         .with_context(|| format!("release {version} is not signed"))?;
     let digest = asset.digest.context("release has no SHA-256 checksum")?;
-    let sha256 = parse_checksum(digest.strip_prefix("sha256:").unwrap_or(&digest))?;
+    let sha256 = parse_hex32(digest.strip_prefix("sha256:").unwrap_or(&digest))?;
     ensure!(
         asset.size <= MAX_DOWNLOAD,
         "the download is implausibly large"
@@ -188,7 +188,7 @@ fn select_asset(assets: Vec<Asset>, suffix: &str) -> Result<Asset> {
     Ok(asset)
 }
 
-fn parse_checksum(checksum: &str) -> Result<[u8; 32]> {
+fn parse_hex32(checksum: &str) -> Result<[u8; 32]> {
     ensure!(
         checksum.len() == 64 && checksum.bytes().all(|byte| byte.is_ascii_hexdigit()),
         "release has an invalid SHA-256 checksum"
@@ -212,7 +212,7 @@ fn verify_checksum(bytes: &[u8], expected: &[u8; 32]) -> Result<()> {
 /// Rejects a zip the release workflow did not sign as `name`. What is signed is the
 /// line `shasum -a 256` prints for it.
 fn verify_signature(zip: &[u8], name: &str, signature: &[u8], public_key: &str) -> Result<()> {
-    let key = parse_checksum(public_key.trim()).context("this build's update key is invalid")?;
+    let key = parse_hex32(public_key.trim()).context("this build's update key is invalid")?;
     let digest: String = Sha256::digest(zip)
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -365,7 +365,7 @@ mod tests {
 
     #[test]
     fn the_embedded_key_is_a_public_key() {
-        assert!(parse_checksum(PUBLIC_KEY.trim()).is_ok());
+        assert!(parse_hex32(PUBLIC_KEY.trim()).is_ok());
     }
 
     #[test]
@@ -461,9 +461,9 @@ mod tests {
     #[test]
     fn requires_exact_sha256_and_checks_download_bytes() {
         let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-        let parsed_digest = parse_checksum(digest).unwrap();
+        let parsed_digest = parse_hex32(digest).unwrap();
         assert!(verify_checksum(b"abc", &parsed_digest).is_ok());
-        assert!(verify_checksum(b"abc", &parse_checksum(&digest.to_uppercase()).unwrap()).is_ok());
+        assert!(verify_checksum(b"abc", &parse_hex32(&digest.to_uppercase()).unwrap()).is_ok());
         assert!(verify_checksum(b"changed", &parsed_digest).is_err());
         for invalid in [
             String::new(),
@@ -473,7 +473,7 @@ mod tests {
             format!("sha256:{digest}"),
             format!("{digest}\n"),
         ] {
-            assert!(parse_checksum(&invalid).is_err());
+            assert!(parse_hex32(&invalid).is_err());
         }
         // GitHub names the hash kind; the release listing is read with it
         let mut listed = release("v1.0.0", &["tbis-mac.zip"]);

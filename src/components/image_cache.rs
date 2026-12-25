@@ -211,7 +211,7 @@ mod tests {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             let list = uniform_list("grid", 1, |range, _, _| {
                 range
-                    .map(|_| img("https://example.com/poster").size_4())
+                    .map(|_| img("https://example.com/poster").size(rems(1.)))
                     .collect::<Vec<_>>()
             });
             cached_images(&self.images, list.size_full()).size_full()
@@ -229,7 +229,7 @@ mod tests {
 
     impl Render for Single {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            cached_images(&self.images, img(self.url.clone()).size_4()).size_full()
+            cached_images(&self.images, img(self.url.clone()).size(rems(1.))).size_full()
         }
     }
 

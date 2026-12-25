@@ -1,10 +1,12 @@
 //! Clickable list rows (shadcn Item): the one radius, body text, `hover:bg-muted`;
 //! item-gap spacing, Xs rows tight vertically.
 
-use gpui_kit::component::h_flex;
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
-use crate::design::{color, gap, overlay, radius, text};
+use super::layout::header_row;
+use super::typography::section_heading;
+use crate::design::{color, gap, overlay, radius, size, text};
 
 pub enum ItemSize {
     Sm,
@@ -28,6 +30,28 @@ pub fn tab_stop(row: Stateful<Div>, cx: &App) -> Stateful<Div> {
     focus_frame(row, false, cx)
         .tab_index(0)
         .focus_visible(move |this| this.border_color(ring))
+}
+
+/// Rows stacked a gap apart.
+pub fn stack(rows: impl IntoIterator<Item = impl IntoElement>) -> Div {
+    v_flex().gap(gap::item()).children(rows)
+}
+
+/// Recent searches under their heading and `clear`; `focus` holds the list's controls.
+pub fn recent_list(
+    focus: &FocusHandle,
+    clear: impl IntoElement,
+    queries: impl IntoIterator<Item = impl IntoElement>,
+) -> AnyElement {
+    v_flex()
+        .track_focus(focus)
+        // a press between the controls leaves focus in the search field
+        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+        .max_w(size::list_max_w())
+        .gap(gap::item())
+        .child(header_row(section_heading("Recent searches"), clear))
+        .children(queries)
+        .into_any_element()
 }
 
 /// Hoverable item row; callers add content and click handling.

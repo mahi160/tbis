@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use futures::channel::mpsc::UnboundedSender;
-use gpui_kit::http_client::{AsyncBody, HttpClient, Method, Request, Response};
+use gpui_kit::http_client::{AsyncBody, HttpClient, Method, Request, Response, http};
 use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::language::same_language;
@@ -12,7 +12,7 @@ use super::types::{
     ExternalSubtitle, Item, Kind, Library, PlaybackItem, Segment, SegmentKind, Session, Sort,
     StreamInfo, file_index, ticks_to_seconds,
 };
-use super::{HttpStatus, SessionExpired, auth_header, read_json, read_json_within, send};
+use super::{HttpStatus, MAX_JSON, SessionExpired, auth_header, read_json_within, send};
 
 /// Tags needed by `Api::wide_image_url`.
 const WIDE_IMAGES: &str = "EnableImageTypes=Primary,Thumb,Backdrop&ImageTypeLimit=1";
@@ -124,22 +124,34 @@ impl Api {
         })
     }
 
-    pub(super) async fn get<T: DeserializeOwned>(&self, path_and_query: &str) -> Result<T> {
-        let request = Request::builder()
-            .uri(format!("{}{path_and_query}", self.server))
+    /// A request for `url` carrying the session token.
+    pub(super) fn authorized(&self, url: &str) -> http::request::Builder {
+        Request::builder()
+            .uri(url)
             .header("Authorization", self.auth_header())
-            .body(AsyncBody::empty())?;
-        read_json(self.send(request).await?).await
     }
 
-    /// `get` for every item of a Library or of the watch history, whose size nothing
-    /// caps: no limit until real ones are measured.
-    async fn get_collection(&self, path_and_query: &str) -> Result<ItemsResult> {
-        let request = Request::builder()
-            .uri(format!("{}{path_and_query}", self.server))
-            .header("Authorization", self.auth_header())
-            .body(AsyncBody::empty())?;
-        read_json_within(self.send(request).await?, u64::MAX).await
+    pub(super) async fn get<T: DeserializeOwned>(&self, path_and_query: &str) -> Result<T> {
+        self.get_within(path_and_query, MAX_JSON).await
+    }
+
+    /// `get` reading at most `limit` bytes of the answer.
+    async fn get_within<T: DeserializeOwned>(&self, path_and_query: &str, limit: u64) -> Result<T> {
+        let url = format!("{}{path_and_query}", self.server);
+        let request = self.authorized(&url).body(AsyncBody::empty())?;
+        read_json_within(self.send(request).await?, limit).await
+    }
+
+    /// The items of an item listing.
+    async fn get_items(&self, path_and_query: &str) -> Result<Vec<Item>> {
+        Ok(self.get::<ItemsResult>(path_and_query).await?.items)
+    }
+
+    /// `get_items` for every item of a Library or of the watch history, whose size
+    /// nothing caps: no limit until real ones are measured.
+    async fn get_collection(&self, path_and_query: &str) -> Result<Vec<Item>> {
+        let result: ItemsResult = self.get_within(path_and_query, u64::MAX).await?;
+        Ok(result.items)
     }
 
     pub(super) async fn request(
@@ -158,11 +170,10 @@ impl Api {
         path: &str,
         body: serde_json::Value,
     ) -> Result<Request<AsyncBody>> {
-        Ok(Request::builder()
+        Ok(self
+            .authorized(&format!("{}{path}", self.server))
             .method(method)
-            .uri(format!("{}{path}", self.server))
             .header("Content-Type", "application/json")
-            .header("Authorization", self.auth_header())
             .body(AsyncBody::from(body.to_string()))?)
     }
 
@@ -174,7 +185,7 @@ impl Api {
     /// `items` asking for the image tags `images` names instead of the poster's.
     async fn items_with(&self, kind: Kind, images: &str, extra: &str) -> Result<Vec<Item>> {
         let query = self.items_path(kind, images, extra);
-        Ok(self.get::<ItemsResult>(&query).await?.items)
+        self.get_items(&query).await
     }
 
     fn items_path(&self, kind: Kind, images: &str, extra: &str) -> String {
@@ -303,7 +314,7 @@ impl Api {
         within: Option<&Library>,
     ) -> Result<Vec<Item>> {
         let query = self.items_path(kind, POSTER_IMAGES, &library_query(kind, sort, within));
-        Ok(self.get_collection(&query).await?.items)
+        self.get_collection(&query).await
     }
 
     /// Random items of `kind` (Movies and Series when `None`) that have a backdrop, for
@@ -314,7 +325,7 @@ impl Api {
             self.session.user_id,
             kind.map_or("Movie,Series", Kind::as_str),
         );
-        Ok(self.get::<ItemsResult>(&path).await?.items)
+        self.get_items(&path).await
     }
 
     /// Every played Movie and Episode (no images), for Watch stats.
@@ -323,7 +334,7 @@ impl Api {
             "/Items?userId={}&Recursive=true&IncludeItemTypes=Movie,Episode&Filters=IsPlayed&EnableImages=false",
             self.session.user_id
         );
-        Ok(self.get_collection(&path).await?.items)
+        self.get_collection(&path).await
     }
 
     /// Any item with its overview.
@@ -335,7 +346,7 @@ impl Api {
     /// Numbered seasons first, Specials (season 0) last.
     pub async fn seasons(&self, series_id: &str) -> Result<Vec<Item>> {
         let path = format!("/Shows/{series_id}/Seasons?userId={}", self.session.user_id);
-        let mut seasons = self.get::<ItemsResult>(&path).await?.items;
+        let mut seasons = self.get_items(&path).await?;
         seasons.sort_by_key(|s| match s.index_number {
             Some(0) | None => i32::MAX,
             Some(n) => n,
@@ -348,7 +359,7 @@ impl Api {
             "/Shows/{series_id}/Episodes?userId={}&seasonId={season_id}&Fields=Overview&EnableImageTypes=Primary&ImageTypeLimit=1",
             self.session.user_id
         );
-        Ok(self.get::<ItemsResult>(&path).await?.items)
+        self.get_items(&path).await
     }
 
     /// Episodes before and after `episode_id` in the server's order, crossing seasons.
@@ -361,7 +372,7 @@ impl Api {
             "/Shows/{series_id}/Episodes?userId={}&{WIDE_IMAGES}",
             self.session.user_id
         );
-        let mut episodes = self.get::<ItemsResult>(&path).await?.items;
+        let mut episodes = self.get_items(&path).await?;
         let Some(at) = episodes.iter().position(|e| e.id == episode_id) else {
             return Ok((None, None));
         };
@@ -376,12 +387,7 @@ impl Api {
             "/Shows/NextUp?seriesId={series_id}&userId={}&Limit=1",
             self.session.user_id
         );
-        Ok(self
-            .get::<ItemsResult>(&path)
-            .await?
-            .items
-            .into_iter()
-            .next())
+        Ok(self.get_items(&path).await?.into_iter().next())
     }
 
     /// Started, unfinished Movies and Episodes, most recent first.
@@ -390,7 +396,7 @@ impl Api {
             "/UserItems/Resume?userId={}&IncludeItemTypes=Movie,Episode&Limit={limit}&{WIDE_IMAGES}",
             self.session.user_id
         );
-        Ok(self.get::<ItemsResult>(&path).await?.items)
+        self.get_items(&path).await
     }
 
     /// Next Episode of every followed Series.
@@ -399,7 +405,7 @@ impl Api {
             "/Shows/NextUp?userId={}&Limit={limit}&{WIDE_IMAGES}",
             self.session.user_id
         );
-        Ok(self.get::<ItemsResult>(&path).await?.items)
+        self.get_items(&path).await
     }
 
     /// Unplayed items of one kind, newest first (Series by newest Episode).
@@ -481,15 +487,14 @@ fn library_query(kind: Kind, sort: Sort, within: Option<&Library>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Api, UserViewsResult, embedded_text_subtitle, library_query, own_url};
-    use crate::jellyfin::tests::fake_server;
+    use super::{UserViewsResult, embedded_text_subtitle, library_query, own_url};
+    use crate::jellyfin::tests::{api_for, fake_server};
     use crate::jellyfin::types::StreamInfo;
     use crate::jellyfin::{
-        Item, Kind, Library, Person, PlaybackItem, Segment, SegmentKind, Session, SessionExpired,
-        Sort, TrickplayInfo,
+        Item, Kind, Library, Person, PlaybackItem, Segment, SegmentKind, SessionExpired, Sort,
+        TrickplayInfo,
     };
     use gpui_kit::http_client::Method;
-    use std::sync::Arc;
 
     #[test]
     fn subtitle_lines_come_only_from_this_server() {
@@ -581,16 +586,8 @@ mod tests {
 
     #[test]
     fn unauthorized_signals_session_expired() {
-        let (tx, mut rx) = futures::channel::mpsc::unbounded();
-        let session = Session {
-            server: format!("http://{}", fake_server().trim_end_matches('/')),
-            user_id: "u1".into(),
-            user_name: "mahi".into(),
-            token: "tok".into(),
-        };
-        let http = Arc::new(reqwest_client::ReqwestClient::new());
-        let server = session.server.clone();
-        let api = Api::new(http, session, server, "dev".into(), tx);
+        let server = format!("http://{}", fake_server().trim_end_matches('/'));
+        let (api, mut rx) = api_for(&server);
         let get = |path| futures::executor::block_on(api.get::<serde_json::Value>(path));
 
         assert!(get("/Expired").unwrap_err().is::<SessionExpired>());
@@ -620,17 +617,10 @@ mod tests {
 
     #[test]
     fn urls_follow_server_in_use() {
-        let (tx, _rx) = futures::channel::mpsc::unbounded();
-        let session = Session {
-            // nothing listens here: a request built from the saved address fails
-            server: "http://127.0.0.1:1".into(),
-            user_id: "u1".into(),
-            user_name: "mahi".into(),
-            token: "tok".into(),
-        };
         let in_use = format!("http://{}", fake_server().trim_end_matches('/'));
-        let http = Arc::new(reqwest_client::ReqwestClient::new());
-        let api = Api::new(http, session, in_use.clone(), "dev".into(), tx);
+        let (mut api, _expired) = api_for(&in_use);
+        // nothing listens here: a request built from the saved address fails
+        api.session.server = "http://127.0.0.1:1".into();
 
         let segments = futures::executor::block_on(api.segments("ep1"));
         assert_eq!(

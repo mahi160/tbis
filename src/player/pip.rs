@@ -22,10 +22,7 @@ const PIP_SUB_SCALE: f64 = 2.;
 
 /// Multiplies mpv's current `sub-scale` by `factor`; reading it back keeps the user's style.
 fn scale_subs(mpv: &Mpv, factor: f64) {
-    if let Some(scale) = mpv
-        .property("sub-scale")
-        .and_then(|s| s.parse::<f64>().ok())
-    {
+    if let Some(scale) = mpv.number("sub-scale") {
         logged(
             "set_property",
             mpv.set_property("sub-scale", &(scale * factor).to_string()),
@@ -45,8 +42,8 @@ impl Mirror {
     fn of(player: &PlayerView) -> Self {
         Self {
             paused: player.paused,
-            previous: player.playback.previous.is_some(),
-            next: player.playback.next.is_some(),
+            previous: player.playback.about.previous.is_some(),
+            next: player.playback.about.next.is_some(),
         }
     }
 }
@@ -92,9 +89,7 @@ impl PipView {
 
     fn toggle_pause(&mut self, _: &TogglePause, _: &mut Window, cx: &mut Context<Self>) {
         let _ = self.player.update(cx, |player, _| {
-            if let Some(mpv) = &player.mpv {
-                logged("set_pause", mpv.set_pause(!player.paused));
-            }
+            player.with_mpv("set_pause", |mpv| mpv.set_pause(!player.paused));
         });
     }
 
@@ -201,7 +196,7 @@ impl PlayerView {
             return;
         }
         let video = mpv.video_size();
-        let dimension = |name| mpv.property(name)?.parse::<f32>().ok().filter(|v| *v > 0.);
+        let dimension = |name| mpv.number(name).map(|v| v as f32).filter(|v| *v > 0.);
         // 16:9 until the first frame reports its size
         let (width, height) = dimension("dwidth")
             .zip(dimension("dheight"))

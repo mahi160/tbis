@@ -1,15 +1,18 @@
 //! Video Player. Split by concern: this file is lifecycle (open/load/close/quit) and
 //! the `PlayerView` type itself; [`playback`] is the current item's state and its
-//! server reports; [`controls`] is the actions, overlays and `Render` impl, with the
+//! server reports, which [`reports`] sends; [`stalls`] counts for Auto quality; [`controls`] is the actions, overlays and `Render` impl, with the
 //! top and bottom bars and their menus in `controls::chrome`;
 //! [`clock`] is the small pure time-formatting helpers; [`pip`] is Picture-in-Picture;
 //! [`sync`] is the subtitle sync strip; [`tracks`] is track selection and memory.
 
 mod clock;
 mod controls;
+mod fetched;
 mod pip;
 mod playback;
+mod reports;
 mod scrub;
+mod stalls;
 mod subtitles;
 mod sync;
 #[cfg(test)]
@@ -28,7 +31,7 @@ pub use crate::components::subtitle_sync::{
     SubDelayEarlier, SubDelayLater, SubSyncAlign, SubSyncNext, SubSyncPrevious, ToggleSubSync,
 };
 use crate::components::video::InfoGroup;
-use crate::config::{Config, LanguagePref, TrackPrefs};
+use crate::config::{Cap, Config, LanguagePref, TrackPrefs};
 use crate::jellyfin::{Api, Item, Picks, PlaybackItem, Report};
 use crate::mpv::{BenchAction, Mpv, VideoSize};
 use crate::now_playing::{NowPlaying, RemoteCommand};
@@ -36,8 +39,8 @@ use crate::platform::cursor::hide as hide_cursor;
 use crate::platform::power::Awake;
 use crate::platform::video::SUPPORTS_PIP;
 use crate::shaders::ShaderProfile;
-pub use playback::Reporter;
-use playback::{LOAD_FAILED, Playback, PlayerError, START_FAILED, STOPPED};
+use playback::{About, LOAD_FAILED, Playback, PlayerError, START_FAILED, STOPPED};
+pub use reports::Reporter;
 
 actions!(
     player,
@@ -181,8 +184,8 @@ pub struct PlayerView {
     /// Settings' preferred languages (read-only here).
     language: LanguagePref,
     /// Settings' streaming cap; over it the server may transcode.
-    max_bitrate_mbps: Option<u32>,
-    default_bitrate_mbps: Option<u32>,
+    max_bitrate_mbps: Cap,
+    default_bitrate_mbps: Cap,
     /// Upscaling shaders active in mpv.
     shaders: ShaderProfile,
     /// Held while video actually plays; synced in `render`.
@@ -231,24 +234,24 @@ impl PlayerView {
             }),
             cx.subscribe_in(&volume_slider, window, |this, _, event, window, cx| {
                 let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
-                if let Some(mpv) = this.mpv.as_ref() {
-                    logged("set_volume", mpv.set_volume(value.end() as f64));
-                }
+                this.with_mpv("set_volume", |mpv| mpv.set_volume(value.end() as f64));
                 this.show_controls(window, cx);
             }),
         ];
 
-        let mut playback = Playback::new(item, &api, reports.sender(), cx);
+        let mut playback = Playback::new(About::new(item, &api), reports.sender(), cx);
 
         let (events_tx, mut events_rx) = mpsc::unbounded();
         let defaults: Vec<(&str, String)> = config
+            .settings
             .subtitles
             .mpv_options()
             .into_iter()
-            .chain(config.audio.mpv_options())
+            .chain(config.settings.audio.mpv_options())
             // as an option, not `apply-profile`, so the user's mpv.conf still overrides it
             .chain(
                 config
+                    .settings
                     .video_quality
                     .mpv_profile()
                     .map(|profile| ("profile", profile.to_string())),
@@ -346,9 +349,9 @@ impl PlayerView {
             hud: None,
             menu_open: false,
             track_prefs: config.track_prefs(),
-            language: config.language.clone(),
-            max_bitrate_mbps: config.max_bitrate_mbps,
-            default_bitrate_mbps: config.max_bitrate_mbps,
+            language: config.settings.language.clone(),
+            max_bitrate_mbps: config.settings.max_bitrate_mbps,
+            default_bitrate_mbps: config.settings.max_bitrate_mbps,
             shaders: ShaderProfile::Off,
             awake: None,
             now_playing: None,
@@ -361,8 +364,8 @@ impl PlayerView {
             _tasks: tasks,
             _subscriptions,
         };
-        if config.shaders != ShaderProfile::Off {
-            this.apply_shaders(config.shaders, false, window, cx);
+        if config.settings.shaders != ShaderProfile::Off {
+            this.apply_shaders(config.settings.shaders, false, window, cx);
         }
         this.restore_item_preferences();
         this.load(item.id.clone(), None, cx);
@@ -379,15 +382,15 @@ impl PlayerView {
         }
         self.playback.start_at = start_at;
         let api = self.api.clone();
-        let artwork_url = self.playback.artwork_url.clone();
-        let max_mbps = self.max_bitrate_mbps;
+        let artwork_url = self.playback.about.artwork_url.clone();
+        let cap = self.max_bitrate_mbps;
         let (prefs, preferred) = (self.track_prefs.clone(), self.language.clone());
         self.playback._load = cx.spawn(async move |this, cx| {
             let picks = |item: &PlaybackItem| Picks {
                 audio: tracks::converted_audio(item, &prefs, &preferred),
                 subtitle: subtitles::burn_in(item, &prefs, &preferred),
             };
-            let result = api.playback_item(&item_id, max_mbps, picks).await;
+            let result = api.playback_item(&item_id, cap, picks).await;
             let Ok(item) = &result else {
                 this.update(cx, |this, cx| this.start(result, start_at, cx))
                     .ok();
@@ -407,14 +410,14 @@ impl PlayerView {
             let (segments, episodes) = futures::join!(api.segments(&item_id), episodes);
             let Ok(()) = this.update(cx, |this, cx| {
                 match segments {
-                    Ok(segments) => this.playback.segments = segments,
+                    Ok(segments) => this.playback.about.segments = segments,
                     // pre-10.10 servers 404 here: just no skip button
                     Err(err) => crate::log::write(&format!("media segments lookup failed: {err}")),
                 }
                 match episodes {
                     Some(Ok((previous, next))) => {
-                        this.playback.previous = previous;
-                        this.playback.next = next;
+                        this.playback.about.previous = previous;
+                        this.playback.about.next = next;
                     }
                     Some(Err(err)) => {
                         crate::log::write(&format!("next episode lookup failed: {err}"))
@@ -434,7 +437,7 @@ impl PlayerView {
                         if let Some(now_playing) = &this.now_playing {
                             now_playing.set_artwork(&bytes);
                         }
-                        this.playback.artwork = Some(bytes);
+                        this.playback.about.artwork = Some(bytes);
                     })
                     .ok();
                 }
@@ -475,7 +478,7 @@ impl PlayerView {
             }
             Err(err) => {
                 logged("stop", mpv.stop());
-                self.queue_teardown(playback::Teardown::unopened(item.clone()));
+                self.queue_teardown(reports::Teardown::unopened(item.clone()));
                 self.fail(STOPPED, err);
                 None
             }
@@ -491,14 +494,24 @@ impl PlayerView {
         }
     }
 
-    /// Volume/mute to persist on quit, mirroring what `Closed` carries on a normal close.
-    pub fn volume_state(&self) -> (f64, bool) {
-        (self.volume, self.muted)
+    /// What to remember: carried by `Closed` on a normal close, read on quit.
+    pub fn remembered(&self) -> Closed {
+        Closed {
+            volume: self.volume,
+            muted: self.muted,
+            track_prefs: self.track_prefs.clone(),
+        }
     }
 
-    /// Track memory to persist on quit, mirroring what `Closed` carries on a normal close.
-    pub fn track_prefs(&self) -> TrackPrefs {
-        self.track_prefs.clone()
+    /// Runs an mpv call, logging its failure as `what`; nothing without mpv.
+    fn with_mpv<T, E: std::fmt::Display>(
+        &self,
+        what: &str,
+        call: impl FnOnce(&Mpv) -> Result<T, E>,
+    ) {
+        if let Some(mpv) = self.mpv.as_ref() {
+            logged(what, call(mpv));
+        }
     }
 }
 
@@ -525,7 +538,7 @@ impl PlayerView {
     /// then drops the Player.
     pub fn tear_down(&mut self, cx: &mut App) {
         self.playback._load = Task::ready(());
-        subtitles::remove_copies(&crate::support_dir::app_support_dir());
+        fetched::remove_copies(&crate::support_dir::app_support_dir());
         self.end_current();
         self.drop_pip(cx);
     }
@@ -536,10 +549,6 @@ impl PlayerView {
             window.toggle_fullscreen();
         }
         self.tear_down(cx);
-        cx.emit(Closed {
-            volume: self.volume,
-            muted: self.muted,
-            track_prefs: self.track_prefs.clone(),
-        });
+        cx.emit(self.remembered());
     }
 }

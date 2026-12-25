@@ -126,13 +126,16 @@ pub(super) fn parse(text: &str) -> Option<Incoming> {
 /// `http(s)://host[/base]` → `ws(s)://host[/base]/socket`; None for any other scheme.
 fn socket_url(server: &str) -> Option<String> {
     let server = server.trim_end_matches('/');
-    if let Some(rest) = server.strip_prefix("https://") {
-        Some(format!("wss://{rest}/socket"))
+    let (scheme, rest) = server.split_once("://")?;
+    // the address keeps the case it was typed in at sign-in
+    let socket = if scheme.eq_ignore_ascii_case("https") {
+        "wss"
+    } else if scheme.eq_ignore_ascii_case("http") {
+        "ws"
     } else {
-        server
-            .strip_prefix("http://")
-            .map(|rest| format!("ws://{rest}/socket"))
-    }
+        return None;
+    };
+    Some(format!("{socket}://{rest}/socket"))
 }
 
 /// Keeps the socket task running; dropping it (sign-out, session expiry) stops it.
@@ -330,6 +333,16 @@ mod tests {
             ("ftp://a", None),
         ] {
             assert_eq!(socket_url(server).as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn socket_url_ignores_the_case_of_the_scheme() {
+        for (server, expected) in [
+            ("HTTPS://Host.example", "wss://Host.example/socket"),
+            ("Http://a.b:8096/Base", "ws://a.b:8096/Base/socket"),
+        ] {
+            assert_eq!(socket_url(server).as_deref(), Some(expected));
         }
     }
 }
