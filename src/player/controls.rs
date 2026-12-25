@@ -156,7 +156,7 @@ impl PlayerView {
         let steps = *cx.global::<SeekSteps>();
         let seconds = if long { steps.long } else { steps.short };
         let sign = if forward { "+" } else { "\u{2212}" };
-        self.flash(format!("{sign}{seconds} s"), window, cx);
+        self.flash(format!("{sign}{seconds} s"), cx);
         self.show_controls(window, cx);
     }
 
@@ -210,7 +210,7 @@ impl PlayerView {
             logged("set_mute", mpv.set_mute(!self.muted));
         }
         let message = if self.muted { "Unmuted" } else { "Muted" };
-        self.flash(message.into(), window, cx);
+        self.flash(message.into(), cx);
         self.refocus(window, cx);
     }
 
@@ -291,7 +291,7 @@ impl PlayerView {
             .or_default()
             .subtitle_delay = Some(delay);
         if self.playback.sync.is_none() {
-            self.flash(format!("Subtitle sync: {delay:+.1} s"), window, cx);
+            self.flash(format!("Subtitle sync: {delay:+.1} s"), cx);
         }
         self.show_controls(window, cx);
         true
@@ -313,14 +313,14 @@ impl PlayerView {
             return;
         };
         self.audio_delay = delay;
-        self.flash(format!("Audio sync: {delay:+.1} s"), window, cx);
+        self.flash(format!("Audio sync: {delay:+.1} s"), cx);
         self.show_controls(window, cx);
     }
 
     /// Shows `message` in the banner for a moment; a newer message replaces it.
-    fn flash(&mut self, message: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn flash(&mut self, message: String, cx: &mut Context<Self>) {
         self.hud = Some(message.into());
-        self._hud = cx.spawn_in(window, async move |this, cx| {
+        self._hud = cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(super::VOLUME_HUD_AFTER)
                 .await;
@@ -335,7 +335,7 @@ impl PlayerView {
 
     fn speed_reset(&mut self, _: &SpeedReset, window: &mut Window, cx: &mut Context<Self>) {
         self.set_speed(1.);
-        self.flash(format!("{}\u{d7}", self.speed), window, cx);
+        self.flash(format!("{}\u{d7}", self.speed), cx);
         self.show_controls(window, cx);
     }
 
@@ -344,7 +344,7 @@ impl PlayerView {
         let current = SPEEDS.iter().position(|&s| s == self.speed).unwrap_or(2);
         let next = (current as i32 + direction).clamp(0, SPEEDS.len() as i32 - 1) as usize;
         self.set_speed(SPEEDS[next]);
-        self.flash(format!("{}\u{d7}", self.speed), window, cx);
+        self.flash(format!("{}\u{d7}", self.speed), cx);
         self.show_controls(window, cx);
     }
 

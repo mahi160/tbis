@@ -10,7 +10,7 @@ mod playback;
 mod socket;
 mod types;
 
-pub use api::{Api, loaded_apart_path};
+pub use api::Api;
 pub use auth::{
     login, public_users, quick_connect_initiate, quick_connect_login, quick_connect_poll,
 };

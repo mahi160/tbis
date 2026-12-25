@@ -9,9 +9,10 @@
 use gpui_kit::*;
 
 use crate::components::subtitle_sync::{StripLine, SubtitleStrip, subtitle_strip};
+use crate::jellyfin::Fetched;
 use crate::mpv::TrackKind;
 
-use super::{PlayerView, SubSyncAlign, SubSyncNext, SubSyncPrevious, ToggleSubSync};
+use super::{PlayerView, SubSyncAlign, SubSyncNext, SubSyncPrevious, ToggleSubSync, subtitles};
 
 /// Seconds the strip shows each side of the playhead.
 const HALF_WINDOW: f64 = 20.;
@@ -202,6 +203,13 @@ impl PlayerView {
             return;
         };
         let url = self.playback.item.as_ref().and_then(|item| {
+            // a text track the player loaded over a conversion, listed as the file's own
+            if let Some(stream) = subtitles::own(item, track.id)
+                && item.stream.drawn.is_some()
+                && matches!(stream.fetched, Some(Fetched::Srt | Fetched::Ass))
+            {
+                return Some(self.api.subtitle_url(item, stream.index, "srt"));
+            }
             self.api.subtitle_lines_url(
                 item,
                 track.external.as_deref(),
