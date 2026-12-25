@@ -25,18 +25,46 @@ pub fn init() -> Runtime {
         });
     }
     if std::env::args_os().any(|argument| argument == "--self-test") {
-        match crate::mpv::self_test() {
-            Ok(()) => std::process::exit(0),
-            Err(error) => {
-                crate::log::write(&error);
-                std::process::exit(1);
-            }
+        if let Err(error) = crate::mpv::self_test() {
+            exit_self_test(Err(error));
         }
+        check_video_target();
     }
     Runtime::new().unwrap_or_else(|error| {
         crate::log::write(&format!("Windows runtime initialization failed: {error}"));
         std::process::exit(1);
     })
+}
+
+/// Self-test: opens a gpui window and asks for the video's composition target beside
+/// gpui's own. Exits with the result.
+fn check_video_target() -> ! {
+    use gpui_kit::{Empty, WindowOptions};
+
+    gpui_kit::application().run(|cx| {
+        let opened = cx.open_window::<Empty>(WindowOptions::default(), |window, _| {
+            let checked = video::check_target(window);
+            if checked.is_ok() {
+                crate::log::write("self-test: the video's composition target is free");
+            }
+            exit_self_test(checked)
+        });
+        if let Err(error) = opened {
+            exit_self_test(Err(format!("self-test: no window: {error}")));
+        }
+    });
+    exit_self_test(Err("self-test: the app ended early".into()))
+}
+
+fn exit_self_test(result: Result<(), String>) -> ! {
+    let code = match result {
+        Ok(()) => 0,
+        Err(error) => {
+            crate::log::write(&error);
+            1
+        }
+    };
+    std::process::exit(code)
 }
 
 pub struct Runtime;
