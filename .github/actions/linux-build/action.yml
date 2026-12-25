@@ -1,0 +1,24 @@
+name: Linux build
+description: Install the native dependencies and pinned Rust, then build, test and lint
+
+runs:
+  using: composite
+  steps:
+    - name: Install native dependencies
+      shell: bash
+      run: sudo sh scripts/setup-linux-deps.sh
+    - name: Install Rust
+      shell: bash
+      run: |
+        rustup toolchain install 1.100.1 --profile minimal --component clippy
+        rustup default 1.100.1
+        rustc -Vv
+    - name: Build
+      shell: bash
+      run: cargo build --release --locked
+    - name: Test
+      shell: bash
+      run: cargo test --release --locked
+    - name: Clippy
+      shell: bash
+      run: cargo clippy --release --all-targets --locked -- -D warnings
