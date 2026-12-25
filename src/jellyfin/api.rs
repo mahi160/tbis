@@ -328,6 +328,13 @@ impl Api {
         self.get_items(&path).await
     }
 
+    /// Ends this token on the server, so a copy of it stops working.
+    pub async fn log_out(&self) -> Result<()> {
+        let path = "/Sessions/Logout";
+        self.request(Method::POST, path, serde_json::Value::Null)
+            .await
+    }
+
     /// Every played Movie and Episode (no images), for Watch stats.
     pub async fn played_items(&self) -> Result<Vec<Item>> {
         let path = format!(

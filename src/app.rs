@@ -227,6 +227,15 @@ impl AppView {
         }
     }
 
+    /// Log out from the menu: also ends the token on the server. An expired session
+    /// goes straight to `log_out`, its token already rejected.
+    fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Screen::Main(main) = &self.screen {
+            revoke(main.api.clone(), main.reports.flush(), cx);
+        }
+        self.log_out(window, cx);
+    }
+
     fn log_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.invalidate_navigation();
         let persistence = self.writer.forget_session(&mut self.config);
@@ -241,11 +250,68 @@ impl AppView {
     }
 }
 
+/// Ends `api`'s token on the server once `reports` are sent: the last one, which saves
+/// the position, still needs it. Best effort; the local log out never waits for it.
+fn revoke(api: Api, reports: impl Future<Output = ()> + 'static, cx: &mut App) {
+    cx.spawn(async move |_| {
+        reports.await;
+        if let Err(err) = api.log_out().await {
+            crate::log::write(&format!("server log out failed: {err}"));
+        }
+    })
+    .detach();
+}
+
 #[cfg(test)]
 mod tests {
-    use super::AppView;
+    use std::sync::{Arc, Mutex};
+
+    use futures::channel::oneshot;
     use gpui_kit::component::{Root, WindowExt as _};
+    use gpui_kit::http_client::{AsyncBody, FakeHttpClient, Response};
     use gpui_kit::{AppContext as _, TestAppContext};
+
+    use super::{Api, AppView, Session, revoke};
+
+    #[gpui_kit::test]
+    fn log_out_ends_the_token_only_after_the_queued_reports(cx: &mut TestAppContext) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let http = FakeHttpClient::create(move |request| {
+            let token_sent = request.headers()["Authorization"]
+                .to_str()
+                .is_ok_and(|auth| auth.contains("tok"));
+            seen.lock().unwrap().push(format!(
+                "{} {} {token_sent}",
+                request.method(),
+                request.uri().path()
+            ));
+            async { Ok(Response::builder().status(204).body(AsyncBody::empty())?) }
+        });
+        let session = Session {
+            server: "http://jellyfin.test".into(),
+            user_id: "u".into(),
+            user_name: "test".into(),
+            token: "tok".into(),
+        };
+        let (expired, _) = futures::channel::mpsc::unbounded();
+        let server = session.server.clone();
+        let api = Api::new(http, session, server, "device".into(), expired);
+
+        let (sent, reports) = oneshot::channel::<()>();
+        cx.update(|cx| {
+            let reports = async move {
+                let _ = reports.await;
+            };
+            revoke(api, reports, cx);
+        });
+        cx.run_until_parked();
+        assert!(asked.lock().unwrap().is_empty(), "a report still needs it");
+
+        sent.send(()).unwrap();
+        cx.run_until_parked();
+        assert_eq!(*asked.lock().unwrap(), ["POST /Sessions/Logout true"]);
+    }
 
     #[gpui_kit::test]
     fn a_config_that_will_not_load_opens_the_app_and_says_so(cx: &mut TestAppContext) {
