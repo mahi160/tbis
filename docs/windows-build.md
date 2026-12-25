@@ -45,7 +45,7 @@ The checks CI runs are:
 
 ```powershell
 cargo test --release --locked
-cargo clippy --all-targets --locked -- -D warnings
+cargo clippy --all-targets --locked --no-deps -- -D warnings
 ```
 
 `cargo test` includes the unit tests of the in-process updater (`src/update/bundle.rs`). Release cross-compilation from macOS is not possible: gpui's Windows-host-only HLSL generation does not produce `shaders_bytes.rs` there.

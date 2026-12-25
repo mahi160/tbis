@@ -38,7 +38,8 @@ jobs:
           if ($LASTEXITCODE) { throw 'cargo test failed' }
       - name: Clippy
         run: |
-          cargo clippy --all-targets --locked -- -D warnings
+          # --no-deps: not the patched crate under vendor/, which cargo counts as ours
+          cargo clippy --all-targets --locked --no-deps -- -D warnings
           if ($LASTEXITCODE) { throw 'clippy failed' }
       - name: Bundle, import gate and self-test
         run: ./scripts/bundle-windows.ps1
