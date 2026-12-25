@@ -134,7 +134,15 @@ impl PlayerView {
         let url = self.api.subtitle_url(item, index, format.extension());
         let api = self.api.clone();
         let task = cx.spawn(async move |this, cx| {
-            let fetched = api.bytes(&url).await;
+            let mut fetched = api.bytes(&url).await;
+            // a server's first extraction of a track can outlast the network timeout; it
+            // finishes anyway, and answers at once the next time
+            for _ in 0..2 {
+                if fetched.is_ok() {
+                    break;
+                }
+                fetched = api.bytes(&url).await;
+            }
             let _ = this.update(cx, |this, cx| {
                 let Some(mpv) = &this.mpv else {
                     return;
@@ -158,6 +166,7 @@ impl PlayerView {
                         mpv.add_subtitle(&file, &stream.title, lang, true, load)
                     });
                 if let Err(err) = added {
+                    this.flash("Couldn't load that subtitle".into(), cx);
                     this.subtitle_added(Err(err), cx);
                 }
             });
