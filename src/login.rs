@@ -1,16 +1,14 @@
 use gpui_kit::component::input::{InputEvent, InputState};
+use std::rc::Rc;
 use std::time::Duration;
 
-use gpui_kit::component::{Disableable as _, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::component::v_flex;
 use gpui_kit::*;
 
-use crate::components::button::{VegaSize as _, outline_button, primary_button};
-use crate::components::input::text_field;
+use crate::components::OnClick;
 use crate::components::layout::centered_scroll;
+use crate::components::login::{SignInForm, approval_panel, sign_in_form};
 use crate::components::logo::brand_hero;
-use crate::components::panel::panel;
-use crate::components::typography::{caption, error_text, title};
 use crate::design::{gap, size};
 use crate::jellyfin::{self, PublicUser, Session};
 
@@ -244,13 +242,51 @@ impl LoginView {
 
 impl Render for LoginView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let busy = !matches!(self.pending, Pending::Nothing);
-        let signing_in = matches!(self.pending, Pending::Password);
-        let asking = matches!(self.pending, Pending::Code);
-        let field = |label, input, cx: &App| text_field(label, input, busy, cx);
         let server = self.server.read(cx).value();
         let unencrypted = !server.trim().is_empty()
             && jellyfin::is_unencrypted_remote(&jellyfin::normalize_server(&server));
+        let cancel = |cx: &mut Context<Self>| -> OnClick {
+            Box::new(cx.listener(|this, _, _, cx| this.quick_connect_cancel(cx)))
+        };
+
+        let card = match &self.pending {
+            Pending::Approval(code) => {
+                approval_panel(code.clone().into(), self.error.clone(), cancel(cx), cx)
+            }
+            _ => {
+                let pick = cx.entity().downgrade();
+                let users = self.users.clone();
+                let form = SignInForm {
+                    server: &self.server,
+                    username: &self.username,
+                    password: &self.password,
+                    unencrypted,
+                    users: self
+                        .users
+                        .iter()
+                        .map(|user| user.name.clone().into())
+                        .collect(),
+                    signing_in: matches!(self.pending, Pending::Password),
+                    asking: matches!(self.pending, Pending::Code),
+                    error: self.error.clone(),
+                    on_user: Rc::new(move |i, window, cx| {
+                        let Some(user) = users.get(i) else {
+                            return;
+                        };
+                        pick.update(cx, |this, cx| this.pick_user(user, window, cx))
+                            .ok();
+                    }),
+                    on_sign_in: Box::new(
+                        cx.listener(|this, _, window, cx| this.submit(window, cx)),
+                    ),
+                    on_quick_connect: Box::new(
+                        cx.listener(|this, _, _, cx| this.quick_connect_start(cx)),
+                    ),
+                    on_cancel: cancel(cx),
+                };
+                sign_in_form(form, cx)
+            }
+        };
 
         centered_scroll(
             "login",
@@ -258,78 +294,7 @@ impl Render for LoginView {
                 .w(size::form_w())
                 .gap(gap::group())
                 .child(brand_hero("Sign in to your Jellyfin server", cx))
-                .child(panel(cx).map(|this| {
-                    match &self.pending {
-                        Pending::Approval(code) => this
-                            .items_center()
-                            .gap(gap::item())
-                            .child(caption(
-                                "Enter this code on a device you're signed in on",
-                                cx,
-                            ))
-                            .child(title(code.clone()))
-                            .child(caption("Waiting for approval\u{2026}", cx))
-                            .children(self.error.clone().map(|error| error_text(error, cx)))
-                            .child(
-                                outline_button("quick-connect-cancel", "Cancel", cx)
-                                    .mt(gap::item())
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.quick_connect_cancel(cx)),
-                                    ),
-                            ),
-                        _ => this
-                            .child(field("Server address", &self.server, cx))
-                            .when(unencrypted, |this| {
-                                this.child(caption(
-                                    "This address is not encrypted. Use https:// if your server supports it.",
-                                    cx,
-                                ))
-                            })
-                            .when(!self.users.is_empty(), |this| {
-                                this.child(h_flex().flex_wrap().gap(gap::item()).children(
-                                    self.users.iter().enumerate().map(|(i, user)| {
-                                        let picked = user.clone();
-                                        outline_button(("user", i), user.name.clone(), cx)
-                                            .sm()
-                                            .disabled(busy)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.pick_user(&picked, window, cx)
-                                            }))
-                                    }),
-                                ))
-                            })
-                            .child(field("Username", &self.username, cx))
-                            .child(field("Password", &self.password, cx))
-                            .children(self.error.clone().map(|error| error_text(error, cx)))
-                            .child(
-                                primary_button("sign-in", "Sign in")
-                                    .lg()
-                                    .mt(gap::item())
-                                    .loading(signing_in)
-                                    .disabled(busy)
-                                    .on_click(
-                                        cx.listener(|this, _, window, cx| this.submit(window, cx)),
-                                    ),
-                            )
-                            .child(
-                                outline_button("quick-connect", "Sign in with Quick Connect", cx)
-                                    .lg()
-                                    .loading(asking)
-                                    .disabled(busy)
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.quick_connect_start(cx)),
-                                    ),
-                            )
-                            // a slow server can be given up on before there is a code
-                            .when(asking, |this| {
-                                this.child(
-                                    outline_button("quick-connect-stop", "Cancel", cx).on_click(
-                                        cx.listener(|this, _, _, cx| this.quick_connect_cancel(cx)),
-                                    ),
-                                )
-                            }),
-                    }
-                })),
+                .child(card),
         )
     }
 }
