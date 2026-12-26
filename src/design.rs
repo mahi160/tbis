@@ -310,6 +310,10 @@ pub mod size {
         header_still_w = 80.,
         header_still_h = 45.,
         chart_h = 45.,
+        // the Player's chrome: fixed space, not a gap, above the top bar's content to
+        // clear the traffic lights and above the bottom bar's for its gradient to fade
+        video_top_clearance = 9.,
+        video_bottom_fade = 14.,
         // the hero never gets shorter than this, however narrow the window
         hero_min_h = 100.,
         // past this the hero stops growing and centers, so big windows don't crop the art

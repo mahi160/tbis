@@ -41,8 +41,7 @@ pub fn video_surface(id: &'static str) -> Stateful<Div> {
 pub fn top_bar() -> Div {
     h_flex()
         .block_mouse_except_scroll()
-        // fixed: clears the traffic lights
-        .pt(sp(9.))
+        .pt(size::video_top_clearance())
         .px(gap::group())
         .pb(gap::group())
         .gap(gap::item())
@@ -57,8 +56,7 @@ pub fn top_bar() -> Div {
 pub fn bottom_bar(content: impl IntoElement) -> Div {
     div()
         .block_mouse_except_scroll()
-        // fixed: room for the gradient to fade
-        .pt(sp(14.))
+        .pt(size::video_bottom_fade())
         .px(gap::group())
         .pb(gap::group())
         .bg(linear_gradient(
