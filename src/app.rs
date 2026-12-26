@@ -74,6 +74,7 @@ struct Main {
     _socket: jellyfin::Listener,
     _server_events: Task<()>,
     _library_reload: Task<()>,
+    _user_data_reload: Option<Task<()>>,
     player: Option<(Entity<PlayerView>, Subscription)>,
     /// What had the keyboard when the Player opened; it gets it back.
     player_return: Option<FocusHandle>,
@@ -329,10 +330,13 @@ mod tests {
     use gpui_kit::http_client::{AsyncBody, FakeHttpClient, Response};
     use gpui_kit::{AppContext as _, TestAppContext};
 
+    use std::time::Duration;
+
     use super::updates::Install;
     use super::{Api, AppView, Item, LoggedIn, Screen, Session, after_toggles, revoke};
     use crate::components::toggle_button::Toggle;
     use crate::config::{self, Config};
+    use crate::jellyfin::ServerEvent;
     use crate::series::SeriesView;
     use crate::user_data::toggle;
 
@@ -529,6 +533,62 @@ mod tests {
         // the configuration that would not load, then the sign-in
         let shown = cx.update(|window, cx| window.notifications(cx).len());
         assert_eq!(shown, 2);
+    }
+
+    #[gpui_kit::test]
+    fn a_burst_of_pushes_reloads_home_once(cx: &mut TestAppContext) {
+        let resumes = Arc::new(Mutex::new(0));
+        let seen = resumes.clone();
+        let http = FakeHttpClient::create(move |request| {
+            if request.uri().path().ends_with("/UserItems/Resume") {
+                *seen.lock().unwrap() += 1;
+            }
+            async {
+                Ok(Response::builder()
+                    .status(200)
+                    .body(AsyncBody::from(r#"{"Items":[]}"#.to_string()))?)
+            }
+        });
+        let config = crate::config::unloadable();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_http_client(http);
+            crate::theme::init(&config, cx);
+        });
+        let mut app = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| AppView::new(config, window, cx));
+            app = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let app = app.expect("the window builds its view");
+        cx.run_until_parked();
+        let login = app.read_with(cx, |app, _| match &app.screen {
+            Screen::Login { view, .. } => view.clone(),
+            Screen::Main(_) => panic!("no session was saved"),
+        });
+        let session = Session {
+            server: "http://127.0.0.1:1".into(),
+            user_id: "u".into(),
+            user_name: "test".into(),
+            token: "tok".into(),
+        };
+        login.update(cx, |_, cx| cx.emit(LoggedIn(session)));
+        app.read_with(cx, |app, _| drop(app.writer.save_now(&app.config, "test")));
+        cx.run_until_parked();
+
+        let before = *resumes.lock().unwrap();
+        for _ in 0..10 {
+            app.update(cx, |app, cx| {
+                app.on_server_event(ServerEvent::UserDataChanged(Vec::new()), cx);
+            });
+            cx.run_until_parked();
+        }
+        assert_eq!(*resumes.lock().unwrap(), before, "not once per push");
+
+        cx.executor().advance_clock(Duration::from_millis(600));
+        cx.run_until_parked();
+        assert_eq!(*resumes.lock().unwrap(), before + 1);
     }
 
     #[gpui_kit::test]
