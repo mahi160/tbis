@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Duration;
 
 use futures::future::BoxFuture;
 use gpui_kit::http_client::{
@@ -17,8 +18,10 @@ use crate::body::read_limited;
 
 /// Above any real artwork.
 const MAX_IMAGE: u64 = 32 << 20;
-/// The folder's size at launch before its oldest files go.
+/// The folder's size before its oldest files go.
 pub const MAX_STORED: u64 = 200 << 20;
+/// A part-written file older than this was left by a run that died.
+const ABANDONED: Duration = Duration::from_secs(60);
 
 /// How often each folder was cleared. An answer asked for before a clear belongs to the
 /// account that has since signed out, and is not written after it: writers hold the lock
@@ -34,11 +37,19 @@ fn clears(dir: &Path) -> u64 {
 pub struct ArtworkCache {
     inner: Arc<dyn HttpClient>,
     dir: PathBuf,
+    max: u64,
+    /// Bytes stored since the folder was last trimmed.
+    stored: Arc<AtomicU64>,
 }
 
 impl ArtworkCache {
     pub fn new(inner: Arc<dyn HttpClient>, dir: PathBuf) -> Self {
-        Self { inner, dir }
+        Self {
+            inner,
+            dir,
+            max: MAX_STORED,
+            stored: Arc::default(),
+        }
     }
 
     /// Where the answer to `request` is kept, when it is one that never changes.
@@ -81,6 +92,7 @@ impl HttpClient for ArtworkCache {
             return Box::pin(async move { Ok(Response::new(bytes.into())) });
         }
         let (dir, asked_at) = (self.dir.clone(), clears(&self.dir));
+        let (max, stored) = (self.max, self.stored.clone());
         let response = self.inner.send(request);
         Box::pin(async move {
             let response = response.await?;
@@ -95,6 +107,12 @@ impl HttpClient for ArtworkCache {
             let cleared = CLEARS.read().unwrap_or_else(PoisonError::into_inner);
             if cleared.get(&dir).copied().unwrap_or_default() == asked_at {
                 store(&file, &bytes);
+                // a long session fills the folder too; walking it is not this task's job
+                let written = bytes.len() as u64;
+                if stored.fetch_add(written, Ordering::Relaxed) + written > max / 4 {
+                    stored.store(0, Ordering::Relaxed);
+                    std::thread::spawn(move || trim(&dir, max));
+                }
             }
             drop(cleared);
             Ok(Response::from_parts(parts, bytes.into()))
@@ -128,7 +146,11 @@ pub fn trim(dir: &Path, max: u64) {
         .filter_map(|entry| {
             let entry = entry.ok()?;
             let data = entry.metadata().ok()?;
-            Some((data.modified().ok()?, data.len(), entry.path()))
+            let (modified, path) = (data.modified().ok()?, entry.path());
+            // only a part-written file has an extension: leave one being written
+            let writing =
+                path.extension().is_some() && modified.elapsed().is_ok_and(|age| age < ABANDONED);
+            (!writing).then_some((modified, data.len(), path))
         })
         .collect();
     let mut total: u64 = files.iter().map(|(_, len, _)| len).sum();
@@ -162,7 +184,7 @@ mod tests {
     // both globs below bring gpui's `test` attribute, which would shadow the built-in one
     use core::prelude::v1::test;
     use std::sync::atomic::AtomicUsize;
-    use std::time::{Duration, SystemTime};
+    use std::time::SystemTime;
 
     use futures::{AsyncReadExt as _, executor::block_on};
     use gpui_kit::http_client::FakeHttpClient;
@@ -280,6 +302,51 @@ mod tests {
         // what the next sign-in fetches is kept as ever
         get(&cache, poster);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        clear(&dir);
+    }
+
+    #[test]
+    fn a_long_session_is_trimmed_without_a_restart() {
+        let dir = folder("artwork-budget");
+        let server = FakeHttpClient::create(|_| async {
+            Ok(Response::builder()
+                .header("Content-Type", "image/jpeg")
+                .body("x".repeat(40).into())?)
+        });
+        let cache = ArtworkCache {
+            max: 200,
+            ..ArtworkCache::new(server, dir.clone())
+        };
+        // one being written now, and one a run that died left behind
+        fs::create_dir_all(&dir).unwrap();
+        let writing = dir.join("writing.0");
+        fs::write(&writing, [0; 40]).unwrap();
+        let dead = fs::File::create(dir.join("dead.0")).unwrap();
+        dead.set_len(40).unwrap();
+        dead.set_modified(SystemTime::now() - ABANDONED * 2)
+            .unwrap();
+
+        for n in 0..30 {
+            get(
+                &cache,
+                &format!("https://jf/Items/a/Images/Primary?tag={n}"),
+            );
+        }
+        let kept = || {
+            fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|entry| entry.ok()?.metadata().ok())
+                .map(|data| data.len())
+                .sum::<u64>()
+        };
+        // the trim is a thread's: 1200 bytes went in, with at most the budget and what
+        // arrived since the last one staying
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while kept() > 320 {
+            assert!(std::time::Instant::now() < deadline, "{} kept", kept());
+            std::thread::yield_now();
+        }
+        assert!(writing.exists() && !dir.join("dead.0").exists());
         clear(&dir);
     }
 }
