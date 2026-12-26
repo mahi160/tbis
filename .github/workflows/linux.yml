@@ -19,6 +19,10 @@ jobs:
           components: rustfmt
       - name: Check formatting
         run: cargo fmt --all -- --check
+      - name: Check release versioning
+        run: sh scripts/test-versioning.sh
+      - name: Check release publishing
+        run: sh scripts/test-publish.sh
 
   build:
     name: Build and test (x86-64)

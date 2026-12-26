@@ -26,7 +26,10 @@ jobs:
           fetch-depth: 0 # tags and history for scripts/next-version.sh
       - name: Next version
         id: version
-        run: echo "version=$(sh scripts/next-version.sh)" >> "$GITHUB_OUTPUT"
+        # assigned first, so a failing script fails the step instead of writing nothing
+        run: |
+          version=$(sh scripts/next-version.sh)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Prepare shared release revision
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -102,14 +105,19 @@ jobs:
       - uses: ./.github/actions/flatpak-setup
       - name: Build Flatpak
         run: sh scripts/build-flatpak-candidate.sh HEAD "$RUNNER_TEMP/flatpak"
-      - name: Stage Flatpak
+      - name: Stage Flatpak and its provenance
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
-        run: cp "$RUNNER_TEMP/flatpak/tbis-linux-x86_64.flatpak" "tbis-$VERSION-linux-x86_64.flatpak"
+        run: |
+          bundle="tbis-$VERSION-linux-x86_64.flatpak"
+          cp "$RUNNER_TEMP/flatpak/tbis-linux-x86_64.flatpak" "$bundle"
+          # the digest names the published file, so `sha256sum -c` works on the download
+          sha256sum "$bundle" > "$bundle.sha256"
+          cp "$RUNNER_TEMP/flatpak/provenance.txt" "tbis-$VERSION-linux-x86_64.provenance.txt"
       - uses: actions/upload-artifact@v4
         with:
           name: linux-release
-          path: tbis-*-linux-x86_64.flatpak
+          path: tbis-*-linux-x86_64.*
           if-no-files-found: error
 
   publish:
@@ -144,17 +152,15 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          git tag "v$VERSION"
-          git push --atomic origin HEAD:prod "v$VERSION"
-          gh release create "v$VERSION" --verify-tag \
+          sh scripts/publish-release.sh "$VERSION" prepared/notes.md \
             "tbis-$VERSION-macos-arm64.zip" \
             "tbis-$VERSION-macos-arm64.zip.sig" \
             "tbis-$VERSION-sources.tar" \
             "tbis-$VERSION-windows-x86_64.zip" \
             "tbis-$VERSION-windows-x86_64.zip.sig" \
             "tbis-$VERSION-linux-x86_64.flatpak" \
-            --title "tbis $VERSION" \
-            --notes-file prepared/notes.md
+            "tbis-$VERSION-linux-x86_64.flatpak.sha256" \
+            "tbis-$VERSION-linux-x86_64.provenance.txt"
 
   # its own job, so "Re-run failed jobs" retries it without releasing again
   cask:
