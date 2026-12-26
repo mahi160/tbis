@@ -207,7 +207,7 @@ For each measurement record revision, profile, OS, hardware, fixture sizes and c
   - `src/components/image_cache.rs:131–192`. Each miss scans entries and sorts idle candidates even under budget, before the new image is decoded. A batch completing after the last miss can remain over budget without another miss. Avoid sorting while under budget and schedule a bounded post-completion/pass reconciliation.
   - **Prove:** finish many held images together, navigate to a cached view, then issue no new misses. Idle bytes drop toward budget, visible images remain, no per-frame reload loop. Measure scan/sort cost.
 
-- [ ] **E08 · P2 · measure — Disk art is trimmed only at process start.**
+- [x] **E08 · P2 · measure — Disk art is trimmed only at process start.**
   - `src/artwork.rs:17–20,69–83,107–131`, `src/main.rs:104–106`. A long session can exceed 200 MiB until restart. Reads/writes are synchronous on the caller's executor; logout deletes the directory inline. Measure bytes and latency, then schedule off-thread maintenance after a bounded volume of writes rather than walking the directory on every hit.
   - **Prove:** exceed the budget without restarting, trim toward 75%, tolerate concurrent readers/clear and leave active writes intact. Coordinate with A04.
 
@@ -390,7 +390,7 @@ These are **not** defects unless the owner accepts the behavior. Record the deci
 
 For each closed ID append a short line here: `ID | revision | test/trace and outcome | platform | remaining limitation`. A skipped native check is a blocker, not a pass. Keep the baseline findings intact so a later reader can distinguish a fixed problem from an untested assumption.
 
-All rows: uncommitted on top of `a202685`, Arch Linux, `cargo test --release --locked`; no display, no live server.
+All rows: committed on top of `a202685`, Arch Linux, `cargo test --release --locked`; no display, no live server.
 
 Most tests from P03 onward were written with their fix and never run without it: they show the behavior now, not that they would have caught the bug. A04's was seen failing first.
 
@@ -438,6 +438,7 @@ Most tests from P03 onward were written with their fix and never run without it:
 | P02 | Owner: show the card. `auto_skipped_credits_offer_the_next_episode_rather_than_jumping`. | Countdown card not seen on screen, in the Player or PiP. |
 | F01 | Owner: keep the code (up to eight Movies and Series, alternating). CONTEXT.md now says so. | No new test; `interleave`'s existing ones cover the order. |
 | B11 | Owner: label estimates, use local dates. `a_play_near_midnight_belongs_to_the_viewers_day`, `estimates_count_a_marked_item_once_and_an_unknown_runtime_not_at_all`. | New caption not seen on screen. |
+| E08 | `a_long_session_is_trimmed_without_a_restart`. | Bytes and latency not measured. |
 
 ### Implemented, box left open
 
@@ -454,3 +455,11 @@ Code and tests are in; the rest of each Prove needs something this machine lacks
 | U03 | PiP controls show while it has keyboard focus. | Not seen on screen; Tab order and minimum width not tried. No test. |
 | P06 | A resume waits (up to 3 s) for that item's queued stop (`a_read_waits_for_that_items_stop_and_no_other`). | An actual close and reopen against a server, with the stale 110 s answer. |
 | R05 | `scripts/publish-release.sh` resumes from tag, release or upload failures and refuses a different tag or bytes (`scripts/test-publish.sh`, in CI); README says how. | Tested with a fake `gh` only: draft lookup and asset `digest` output not checked against the real one. |
+| P07 | A shortcut, window close or update restart waits up to 3 s for the reports, then quits; asking again quits at once. | Nothing tests it: the test platform's quit does nothing. Try all three against a slow server. |
+| E03 | No walk through the list when nothing is selected, and none for the focus style when it isn't shown. | Scroll and arrow latency not compared. |
+| E04 | A burst of user-data pushes reloads once (`a_burst_of_pushes_reloads_home_once`). | Series rows after a real completion not checked against a server; detail pages still reload per push. |
+| U07 | Error text must now reach 4.5:1; bundled themes pass. | Field edges, focus, hover and overlays over video not measured on screen. |
+| D01 | Login form and Quick Connect panel moved to `src/components/login.rs`. | Screenshots not compared; Stats and theme editor not moved. |
+| D02 | The two clearances are named in `design::size`; same pixels. | Traffic lights and timeline not checked on screen. |
+
+Looked at and left: E09 (an idle 10 s and 30 s timer whose notify repaints nothing hidden), D04 (change the toggle queue only if the delay is measured against a real server).
