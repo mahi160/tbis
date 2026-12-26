@@ -1,7 +1,8 @@
 //! The watch stats themselves, and the date and duration helpers behind them.
 
 use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
+
+use chrono::{DateTime, Days, NaiveDate, TimeZone};
 
 use crate::jellyfin::{Item, Kind};
 
@@ -24,10 +25,10 @@ pub struct WatchStats {
 }
 
 impl WatchStats {
-    /// `today` in days since 1970-01-01 (UTC).
-    pub(super) fn compute(items: &[Item], today: i64) -> Self {
+    /// Days are those of `zone`, in which `today` is the current one.
+    pub(super) fn compute<Tz: TimeZone>(items: &[Item], today: NaiveDate, zone: &Tz) -> Self {
         let mut stats = Self::default();
-        let first_week = today - WEEKS * 7 + 1;
+        let first_week = today - Days::new(WEEKS as u64 * 7 - 1);
         let mut weekly = vec![0.; WEEKS as usize];
         // by id, else by name for a server that sends none: titles are not unique
         let mut series: HashMap<(bool, &str), (Option<&str>, usize)> = HashMap::new();
@@ -53,11 +54,11 @@ impl WatchStats {
                 .user_data
                 .last_played_date
                 .as_deref()
-                .and_then(days_from_iso)
+                .and_then(|at| day_of(at, zone))
             else {
                 continue;
             };
-            let ago = today - day;
+            let ago = (today - day).num_days();
             if (0..7).contains(&ago) {
                 stats.last_7_days += hours;
             }
@@ -65,7 +66,7 @@ impl WatchStats {
                 stats.last_30_days += hours;
             }
             if (first_week..=today).contains(&day) {
-                weekly[((day - first_week) / 7) as usize] += hours;
+                weekly[((day - first_week).num_days() / 7) as usize] += hours;
             }
         }
         let mut top: Vec<_> = series
@@ -84,47 +85,20 @@ impl WatchStats {
             .into_iter()
             .enumerate()
             .map(|(week, hours)| {
-                let (_, month, day) = civil_from_days(first_week + week as i64 * 7);
-                (format!("{month:02}-{day:02}"), hours)
+                let start = first_week + Days::new(week as u64 * 7);
+                (start.format("%m-%d").to_string(), hours)
             })
             .collect();
         stats
     }
 }
 
-/// Days since 1970-01-01 for the `YYYY-MM-DD` start of an ISO 8601 timestamp.
-fn days_from_iso(iso: &str) -> Option<i64> {
-    let year: i64 = iso.get(0..4)?.parse().ok()?;
-    let month: i64 = iso.get(5..7)?.parse().ok()?;
-    let day: i64 = iso.get(8..10)?.parse().ok()?;
-    // Howard Hinnant's days_from_civil
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some(era * 146_097 + doe - 719_468)
-}
-
-/// (year, month, day) for days since 1970-01-01; inverse of [`days_from_iso`].
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    (year, month, day)
-}
-
-pub(super) fn today() -> i64 {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    (secs / 86_400) as i64
+/// The calendar day, in `zone`, of an ISO 8601 timestamp; of a bare date, that date.
+fn day_of<Tz: TimeZone>(iso: &str, zone: &Tz) -> Option<NaiveDate> {
+    match DateTime::parse_from_rfc3339(iso) {
+        Ok(at) => Some(at.with_timezone(zone).date_naive()),
+        Err(_) => iso.get(..10)?.parse().ok(),
+    }
 }
 
 pub(super) fn hours_label(hours: f64) -> String {
@@ -148,18 +122,53 @@ pub(super) fn hours_label(hours: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Item, Kind, WatchStats, civil_from_days, days_from_iso, hours_label};
+    use chrono::{FixedOffset, NaiveDate, Utc};
+
+    use super::{Item, Kind, WatchStats, day_of, hours_label};
+
+    fn date(iso: &str) -> NaiveDate {
+        iso.parse().unwrap()
+    }
 
     #[test]
-    fn dates_round_trip() {
-        let day = days_from_iso("2024-03-01T12:00:00.0000000Z").unwrap();
-        assert_eq!(civil_from_days(day), (2024, 3, 1));
-        assert_eq!(days_from_iso("1970-01-01"), Some(0));
+    fn a_play_near_midnight_belongs_to_the_viewers_day() {
+        let at = "2024-03-01T23:30:00.0000000Z";
+        let east = FixedOffset::east_opt(3600).unwrap();
+        let west = FixedOffset::west_opt(3600).unwrap();
+        assert_eq!(day_of(at, &Utc), Some(date("2024-03-01")));
+        assert_eq!(day_of(at, &east), Some(date("2024-03-02")));
+        assert_eq!(day_of(at, &west), Some(date("2024-03-01")));
+        assert_eq!(day_of("2024-03-01", &east), Some(date("2024-03-01")));
+        assert_eq!(day_of("soon", &Utc), None);
+
+        // the totals follow: seven days ago in one zone is six in another
+        let mut item = Item::default();
+        item.run_time_ticks = Some(36_000_000_000);
+        item.user_data.last_played_date = Some(at.into());
+        let today = date("2024-03-08");
+        let last_week = |zone: &FixedOffset| {
+            WatchStats::compute(std::slice::from_ref(&item), today, zone).last_7_days
+        };
+        assert_eq!((last_week(&west), last_week(&east)), (0., 1.));
+    }
+
+    #[test]
+    fn estimates_count_a_marked_item_once_and_an_unknown_runtime_not_at_all() {
+        // marked watched: no plays, no date
+        let mut marked = Item::default();
+        marked.kind = Kind::Movie;
+        marked.run_time_ticks = Some(2 * 36_000_000_000);
+        let mut unknown = Item::default();
+        unknown.kind = Kind::Movie;
+        unknown.user_data.play_count = 3;
+        let stats = WatchStats::compute(&[marked, unknown], date("2024-03-31"), &Utc);
+        assert_eq!((stats.all_time, stats.movies), (2., 2));
+        assert_eq!(stats.last_30_days, 0.);
     }
 
     #[test]
     fn totals_counts_and_weeks() {
-        let today = days_from_iso("2024-03-31").unwrap();
+        let today = date("2024-03-31");
         let played = |kind, series: Option<&str>, hours: i64, count, date: &str| {
             let mut item = Item::default();
             item.kind = kind;
@@ -175,7 +184,7 @@ mod tests {
             played(Kind::Episode, Some("A"), 1, 1, "2023-01-01"),
             played(Kind::Episode, Some("B"), 1, 1, "2023-01-01"),
         ];
-        let stats = WatchStats::compute(&items, today);
+        let stats = WatchStats::compute(&items, today, &Utc);
         assert_eq!(stats.all_time, 7.);
         assert_eq!(stats.last_7_days, 2.);
         assert_eq!(stats.last_30_days, 3.);
@@ -208,7 +217,7 @@ mod tests {
             episode(None, Some("Old server")),
             episode(None, None),
         ];
-        let stats = WatchStats::compute(&items, 0);
+        let stats = WatchStats::compute(&items, date("1970-01-01"), &Utc);
         let top: Vec<_> = (stats.top_series.iter())
             .map(|(name, n)| (name.as_str(), *n))
             .collect();

@@ -133,7 +133,7 @@ The highest-value work is preserving what the viewer chose and what the server b
   - `src/stats/compute.rs:32–42,65–71`, `src/jellyfin/types.rs:55,73`. Aggregate by `series_id` when present; use a documented fallback when missing. Keep names as display labels, with deterministic tie-breaking.
   - **Prove:** two series named “Pilot” with different IDs stay separate; one ID with changed labels stays together; missing names/IDs don't panic.
 
-- [ ] **B11 · P2 · policy — Make Watch stats honest about what is estimated.**
+- [x] **B11 · P2 · policy — Make Watch stats honest about what is estimated.**
   - `src/stats/compute.rs:28–62,85–116`, `src/stats.rs:74–101,139–142`. All time multiplies runtime by at least one play, recent totals count one full runtime at last play, “per week” is rolling seven-day bins, and dates are UTC. Marked-watched items need not represent viewing time. Label estimates, units and day boundaries; agree whether local dates are desired before changing math.
   - **Prove:** rewatch, manual mark, absent runtime/date and midnight boundary fixtures match the displayed explanation.
 
@@ -437,6 +437,7 @@ Most tests from P03 onward were written with their fix and never run without it:
 | E05 | 50k items × 500 changes: patching 50 → 2 ms, `names_unknown` 195 → 2.5 ms; one change 0.8 → 0.6 ms patching, its `names_unknown` unchanged. Last-wins added to `apply_user_data_updates_only_matching_items`. | Timed with a throwaway benchmark, not kept. |
 | P02 | Owner: show the card. `auto_skipped_credits_offer_the_next_episode_rather_than_jumping`. | Countdown card not seen on screen, in the Player or PiP. |
 | F01 | Owner: keep the code (up to eight Movies and Series, alternating). CONTEXT.md now says so. | No new test; `interleave`'s existing ones cover the order. |
+| B11 | Owner: label estimates, use local dates. `a_play_near_midnight_belongs_to_the_viewers_day`, `estimates_count_a_marked_item_once_and_an_unknown_runtime_not_at_all`. | New caption not seen on screen. |
 
 ### Implemented, box left open
 

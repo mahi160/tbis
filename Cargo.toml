@@ -6,6 +6,8 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 
 [dependencies]
+# calendar days in the viewer's time zone (watch stats)
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 anyhow = "1.0.104"
 # checks update signatures; already built for TLS
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }

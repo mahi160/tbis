@@ -1,9 +1,11 @@
 //! Watch stats page (user menu > Watch stats), computed from the server's played items.
 //! The server keeps only each item's last play date and play count, so the
-//! 7/30-day totals and the weekly chart count each item once, at its last play.
+//! 7/30-day totals and the weekly chart count each item once, at its last play, on the
+//! date it was in this device's time zone.
 
 mod compute;
 
+use chrono::Local;
 use gpui_kit::component::{IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -18,7 +20,7 @@ use crate::components::typography::{caption, key_value, subheading};
 use crate::design::{gap, size};
 use crate::jellyfin::Api;
 use crate::nav::Nav;
-use compute::{WatchStats, hours_label, today};
+use compute::{WatchStats, hours_label};
 
 pub struct StatsView {
     api: Api,
@@ -48,7 +50,8 @@ impl StatsView {
             let result = cx
                 .background_spawn(async move {
                     let items = api.played_items().await?;
-                    anyhow::Ok(WatchStats::compute(&items, today()))
+                    let today = Local::now().date_naive();
+                    anyhow::Ok(WatchStats::compute(&items, today, &Local))
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -99,7 +102,7 @@ impl Render for StatsView {
             .child(
                 v_flex()
                     .gap(gap::item())
-                    .child(subheading("Hours per week"))
+                    .child(subheading("Estimated hours per 7 days"))
                     .child(bar_chart(
                         "weekly-hours",
                         "Hours",
@@ -152,7 +155,10 @@ impl Render for StatsPage {
                         .pt(gap::item())
                         .gap(gap::group())
                         .child(caption(
-                            "From the server's play history. Recent totals count each item at its last play.",
+                            "Estimates from the server's play history. All time is each runtime \
+                             times its plays, once for an item only marked watched. Recent \
+                             totals count each item once, at its last play, by this device's \
+                             dates; each bar is 7 days from the date under it.",
                             cx,
                         ))
                         .child(self.stats.clone()),
