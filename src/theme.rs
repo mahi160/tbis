@@ -303,9 +303,9 @@ pub fn export(name: &str, custom: Option<&str>) -> String {
 }
 
 /// Role pairs and the contrast each needs: body text AAA (7), meta and label text AA
-/// (4.5), primary as hover-title text (4.5), focus as UI component (3, WCAG 1.4.11),
+/// (4.5), primary as hover-title text and danger as error text (4.5), focus as UI component (3, WCAG 1.4.11),
 /// and fill/border steps that stay visible.
-const CONTRAST: [(&str, &str, f64); 14] = [
+const CONTRAST: [(&str, &str, f64); 15] = [
     ("foreground", "background", 7.),
     ("foreground", "surface.background", 7.),
     ("muted.foreground", "background", 4.5),
@@ -314,7 +314,9 @@ const CONTRAST: [(&str, &str, f64); 14] = [
     ("danger.foreground", "danger.background", 4.5),
     ("primary.background", "background", 4.5),
     ("focus", "background", 3.),
-    ("danger.background", "background", 3.),
+    // error text is drawn in the danger fill, on the page and on cards
+    ("danger.background", "background", 4.5),
+    ("danger.background", "surface.background", 4.5),
     ("surface.background", "background", 1.08),
     ("border", "background", 1.3),
     ("border.subtle", "background", 1.15),
