@@ -21,6 +21,9 @@ use super::tracks::SubtitleReadiness;
 
 /// Seconds left in an Episode when the next one is offered.
 const UP_NEXT_AT: f64 = 30.;
+/// Seconds either side of the credits' offer that playback can be found in and still
+/// be on it: past them it was sought away from.
+const OFFER_LAPSE: f64 = 2.;
 /// Seconds before a segment's end at which its skip button hides.
 const SEGMENT_END_MARGIN: f64 = 0.5;
 /// How far short of the duration an end of file may stop and still count as complete
@@ -63,6 +66,9 @@ pub(super) struct About {
     /// Episode before this one, for the previous button.
     pub(super) previous: Option<Item>,
     pub(super) next_cancelled: bool,
+    /// Position at which Auto Skip reached the credits and put Up next on offer early,
+    /// and at which it takes the offer.
+    pub(super) credits_offer: Option<(f64, f64)>,
     /// Intro/credits ranges; empty until fetched or on servers without media segments.
     pub(super) segments: Vec<Segment>,
     /// `start` of the last segment skipped automatically, so seeking back into it plays it.
@@ -82,6 +88,7 @@ impl About {
             next: None,
             previous: None,
             next_cancelled: false,
+            credits_offer: None,
             segments: Vec::new(),
             auto_skipped: None,
             artwork_url: api.wide_image_url(item).or_else(|| api.poster_url(item)),
@@ -223,7 +230,25 @@ impl PlayerView {
                     && self.playback.about.auto_skipped != Some(segment.start)
                 {
                     self.playback.about.auto_skipped = Some(segment.start);
-                    self.skip(segment, window, cx);
+                    // credits with an Episode to follow offer it, to be cancelled in
+                    // time, rather than jumping to it
+                    if segment.kind == SegmentKind::Outro
+                        && !self.playback.about.next_cancelled
+                        && self.playback.about.next.is_some()
+                    {
+                        let mut until = time + UP_NEXT_AT;
+                        if self.playback.duration > 0. {
+                            until = until.min(self.playback.duration);
+                        }
+                        self.playback.about.credits_offer = Some((time, until));
+                    } else {
+                        self.skip(segment, window, cx);
+                        return;
+                    }
+                }
+                if let Some(next) = self.credits_run_out() {
+                    self.playback.finished = true;
+                    self.play_next(next, window, cx);
                     return;
                 }
                 let ahead = self
@@ -418,6 +443,25 @@ impl PlayerView {
         }
     }
 
+    /// The next Episode once the credits' offer has run its course. A seek past its end
+    /// is not that, and one that lasts to the end of the file is left to the EOF.
+    fn credits_run_out(&self) -> Option<Item> {
+        let (_, until) = self.playback.about.credits_offer?;
+        let time = self.playback.time;
+        let ran_out = (until..until + OFFER_LAPSE).contains(&time)
+            && (self.playback.duration <= 0. || until < self.playback.duration - OFFER_LAPSE);
+        self.up_next().filter(|_| ran_out).cloned()
+    }
+
+    /// When the credits' offer is taken, while the position is within it.
+    fn offered_until(&self) -> Option<f64> {
+        let (from, until) = self.playback.about.credits_offer?;
+        let time = self.playback.time;
+        (from - OFFER_LAPSE..until + OFFER_LAPSE)
+            .contains(&time)
+            .then_some(until)
+    }
+
     /// Seeks past `segment`. Skipping credits with Autoplay pending plays the next
     /// Episode instead, counting this one watched like Play now.
     fn skip(&mut self, segment: Segment, window: &mut Window, cx: &mut Context<Self>) {
@@ -441,26 +485,32 @@ impl PlayerView {
     pub(super) fn time_overlays(&self) -> TimeOverlays {
         TimeOverlays {
             segment: self.active_segment().map(|s| s.kind),
-            up_next_left: self
-                .up_next()
-                .map(|_| (self.playback.duration - self.playback.time).max(0.).ceil() as u64),
+            up_next_left: self.up_next().map(|_| {
+                let ends = self.offered_until().unwrap_or(self.playback.duration);
+                (ends - self.playback.time).max(0.).ceil() as u64
+            }),
         }
     }
 
-    /// Next Episode while it is on offer: last 30s and not cancelled. Whichever window
-    /// has the video shows the card.
+    /// Next Episode while it is on offer and not cancelled: the last 30s, or the 30s
+    /// from where Auto Skip reached the credits. Whichever window has the video shows
+    /// the card.
     pub(super) fn up_next(&self) -> Option<&Item> {
         let near_end = self.playback.duration > 0.
             && self.playback.duration - self.playback.time <= UP_NEXT_AT;
-        if near_end && !self.playback.about.next_cancelled && self.playback.error.is_none() {
+        if (near_end || self.offered_until().is_some())
+            && !self.playback.about.next_cancelled
+            && self.playback.error.is_none()
+        {
             self.playback.about.next.as_ref()
         } else {
             None
         }
     }
 
-    /// Loads the next Episode. Caller sets `finished` beforehand: the EOF path and
-    /// Play now/Enter count the current Episode watched, the skip button does not.
+    /// Loads the next Episode. Caller sets `finished` beforehand: the EOF path, Play
+    /// now/Enter and skipped credits count the current Episode watched, the Next and
+    /// Previous buttons and keys do not.
     pub(super) fn play_next(&mut self, next: Item, window: &mut Window, cx: &mut Context<Self>) {
         // no mpv: keep its error rather than a blank Player that never loads
         if self.mpv.is_none() {

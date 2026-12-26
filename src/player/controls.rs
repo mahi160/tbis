@@ -317,7 +317,7 @@ impl PlayerView {
         }
     }
 
-    /// Like the skip button: switches without counting this Episode watched.
+    /// Switches without counting this Episode watched.
     pub(super) fn next_episode(
         &mut self,
         _: &NextEpisode,

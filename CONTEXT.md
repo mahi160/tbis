@@ -21,7 +21,7 @@ A single playable part of a Series.
 ## Home
 
 **Hero**:
-The carousel at the top of the Modern Home layout: the five newest Movies the user hasn't started, from all Libraries. Each slide shows the Movie's logo or title, meta, overview, and Play and More info buttons. The previous and next films peek in at the edges. It advances on its own and pauses while the pointer is on it; dots below or a peek pick a slide.
+The carousel at the top of the Modern Home layout: up to eight slides from all Libraries, alternating the newest Movies the user hasn't started with the Series of the Series row, starting with a Movie; when one list runs out the other fills the rest. Each slide shows the logo or title, meta, overview, and Play and More info buttons. The previous and next slides peek in at the edges. It advances on its own and pauses while the pointer is on it; dots below or a peek pick a slide.
 _Avoid_: Banner, spotlight
 
 **Continue Watching**:
@@ -54,7 +54,7 @@ The screen for one Series, where the user picks a season and plays an Episode.
 The in-window screen that plays one Movie or Episode, starting from its saved position when there is one.
 
 **Autoplay**:
-In the last 30 seconds of an Episode, the Player offers the next Episode of the same Series and plays it when the Episode ends. The user can play it right away or cancel. There is no Autoplay after a Movie or after the last Episode.
+In the last 30 seconds of an Episode, the Player offers the next Episode of the same Series and plays it when the Episode ends. The user can play it right away or cancel. With Auto Skip on, credits that start earlier bring the offer up then, and take it 30 seconds later. There is no Autoplay after a Movie or after the last Episode.
 _Avoid_: Binge, continuous play
 
 **PiP**:

@@ -13,7 +13,8 @@ use gpui_kit::*;
 use super::*;
 use crate::config::{AutoSkip, SeekSteps};
 use crate::jellyfin::Session;
-use crate::mpv::SubAdd;
+use crate::jellyfin::{Segment, SegmentKind};
+use crate::mpv::{FileEvent, MpvEvent, SubAdd};
 
 fn config() -> Config {
     serde_json::from_value(serde_json::json!({ "device_id": "test", "session": null }))
@@ -215,6 +216,75 @@ fn a_reload_keeps_what_the_viewer_decided_about_the_item(cx: &mut TestAppContext
         assert!(this.playback.about.next_cancelled);
         assert_eq!(this.playback.about.auto_skipped, Some(12.));
     });
+}
+
+#[gpui_kit::test]
+fn auto_skipped_credits_offer_the_next_episode_rather_than_jumping(cx: &mut TestAppContext) {
+    let (player, cx) = open(cx);
+    // position reports, as mpv sends them, for a file of 100 s
+    let at = |seconds: f64, cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            player.update(cx, |this, cx| {
+                let event = MpvEvent::File {
+                    load: 1,
+                    event: FileEvent::TimePos(seconds),
+                };
+                this.on_mpv(event, window, cx);
+            });
+        });
+    };
+    let credits = |start| Segment {
+        kind: SegmentKind::Outro,
+        start,
+        end: 100.,
+    };
+    let arrive = |start: f64, cx: &mut VisualTestContext| {
+        player.update(cx, |this, _| {
+            let item = serde_json::from_value(serde_json::json!({"Id": "e1"})).unwrap();
+            this.playback.item = Some(Arc::new(item));
+            this.playback.load = Some(1);
+            this.playback.finished = false;
+            this.playback.about.segments = vec![credits(start)];
+            this.playback.about.next = Some(Item::default());
+            this.playback.about.next_cancelled = false;
+            this.playback.about.credits_offer = None;
+            this.playback.about.auto_skipped = None;
+        });
+        at(start, cx);
+    };
+    let state = |cx: &mut VisualTestContext| {
+        player.read_with(cx, |this, _| {
+            (this.time_overlays().up_next_left, this.playback.finished)
+        })
+    };
+
+    // 45 s before the end: 30 s to decide, then on
+    arrive(55., cx);
+    assert_eq!(state(cx), (Some(30), false));
+    at(70., cx);
+    assert_eq!(state(cx), (Some(15), false));
+    at(85., cx);
+    assert!(state(cx).1, "the offer ran out");
+
+    // cancelled: the credits play, and nothing follows
+    arrive(55., cx);
+    player.update(cx, |this, _| this.playback.about.next_cancelled = true);
+    at(85., cx);
+    assert_eq!(state(cx), (None, false));
+
+    // sought past the offer, or back before it
+    arrive(55., cx);
+    for seconds in [95., 20.] {
+        at(seconds, cx);
+        assert!(!state(cx).1, "{seconds}");
+    }
+    assert_eq!(state(cx), (None, false));
+
+    // late credits run into the end of the file, which takes it from there
+    arrive(90., cx);
+    assert_eq!(state(cx), (Some(10), false));
+    at(100., cx);
+    assert!(!state(cx).1);
 }
 
 /// A window that never draws its Player, as a minimized one doesn't.
