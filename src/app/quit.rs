@@ -5,6 +5,10 @@ use super::updates::Install;
 use super::*;
 use crate::components::dialog::unsaved_mpv_dialog;
 
+/// How long a quit that was asked for waits for playback reports: past GPUI's own 200 ms,
+/// and under the five seconds an updated app waits for this one to go.
+const QUIT_DRAIN: Duration = Duration::from_secs(3);
+
 impl AppView {
     /// Registers the quit and close handlers for `window`.
     pub(super) fn register_quit(window: &mut Window, cx: &mut Context<Self>) {
@@ -16,12 +20,12 @@ impl AppView {
             cx.defer(move |cx| {
                 main_window
                     .update(cx, |_, window, cx| {
-                        if weak
-                            .update(cx, |this, cx| this.allow_quit(window, cx))
-                            .unwrap_or(false)
-                        {
-                            cx.quit();
-                        }
+                        weak.update(cx, |this, cx| {
+                            if this.allow_quit(window, cx) {
+                                this.quit_after_reports(cx);
+                            }
+                        })
+                        .ok();
                     })
                     .ok();
             });
@@ -32,10 +36,9 @@ impl AppView {
         // PiP consumes CloseWindow itself before it reaches the global handler.
         App::on_action(cx, move |_: &crate::CloseWindow, cx| request_close(cx));
 
-        // cmd-Q: entity's still alive when this runs (shutdown() awaits quit_observers
-        // before dropping windows), so the weak-entity update below succeeds directly.
+        // Best effort, within GPUI's short shutdown allowance, for OS shutdown paths that
+        // cannot be interrupted here. A quit that was asked for has drained by now.
         cx.on_app_quit(|this, cx| {
-            // Best effort for OS shutdown paths that cannot be interrupted here.
             this.mpv_conf.update(cx, MpvConfigDraft::flush);
             let report = this.prepare_quit(cx);
             async move {
@@ -45,36 +48,37 @@ impl AppView {
             }
         })
         .detach();
-        // Window close (red button): the window (and this view) is torn down *before*
-        // `on_app_quit` runs, so the callback above silently no-ops there. Snapshot the
-        // report now, while still alive, and hand it to a plain, entity-free `on_app_quit`
-        // so it still gets the shutdown budget regardless of teardown order.
+        // Window close (red button): kept open until the reports are away, as the window
+        // and this view are gone before `on_app_quit` runs.
         let weak = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
-            if !weak
-                .update(cx, |this, cx| this.allow_quit(window, cx))
-                .unwrap_or(true)
-            {
-                return false;
-            }
-            if let Some(report) = weak
-                .update(cx, |this, cx| this.prepare_quit(cx))
-                .ok()
-                .flatten()
-            {
-                let mut report = Some(report);
-                cx.on_app_quit(move |_cx| {
-                    let report = report.take();
-                    async move {
-                        if let Some(report) = report {
-                            report.await;
-                        }
-                    }
-                })
-                .detach();
-            }
-            true
+            weak.update(cx, |this, cx| {
+                if this.allow_quit(window, cx) {
+                    this.quit_after_reports(cx);
+                }
+                false
+            })
+            .unwrap_or(true)
         });
+    }
+
+    /// Quits once the server has the last playback report, or after [`QUIT_DRAIN`]. Asked
+    /// again meanwhile, quits at once.
+    pub(super) fn quit_after_reports(&mut self, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.quitting, true) {
+            cx.quit();
+            return;
+        }
+        let Some(reports) = self.prepare_quit(cx) else {
+            cx.quit();
+            return;
+        };
+        let deadline = cx.background_executor().timer(QUIT_DRAIN);
+        cx.spawn(async move |_, cx| {
+            futures::future::select(std::pin::pin!(reports), deadline).await;
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
     }
 
     pub(super) fn allow_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -102,7 +106,7 @@ impl AppView {
                     discard
                         .update(cx, |this, cx| {
                             this.mpv_conf.update(cx, MpvConfigDraft::clear_pending);
-                            cx.quit();
+                            this.quit_after_reports(cx);
                         })
                         .ok();
                 }),
@@ -118,10 +122,8 @@ impl AppView {
     }
 
     /// Saves volume/track prefs, finalizes an open Player's load and returns the wait
-    /// for every queued playback report, including ones from an earlier close. Called
-    /// from both quit paths (see the two `on_app_quit`/`on_window_should_close`
-    /// registrations in `register_quit`) since either one may run while the other
-    /// silently no-ops.
+    /// for every queued playback report, including ones from an earlier close. Safe to
+    /// call again, as `on_app_quit` does after a drain.
     fn prepare_quit(&mut self, cx: &mut Context<Self>) -> Option<impl Future<Output = ()> + use<>> {
         let mut reports = None;
         if let Screen::Main(main) = &self.screen {

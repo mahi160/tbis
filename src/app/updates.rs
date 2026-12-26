@@ -151,7 +151,7 @@ impl AppView {
                     return;
                 }
                 match update::relaunch() {
-                    Ok(()) => cx.quit(),
+                    Ok(()) => this.quit_after_reports(cx),
                     Err(err) => {
                         crate::log::write(&format!("relaunch after update failed: {err}"));
                         let note = Notification::info(

@@ -117,6 +117,8 @@ pub struct AppView {
     mpv_conf: Entity<MpvConfigDraft>,
     _mpv_conf_observer: Subscription,
     confirming_quit: bool,
+    /// Waiting for the last playback reports before quitting.
+    quitting: bool,
     /// Keeps app-wide shortcuts (⌘F) reachable when nothing else has focus.
     focus: FocusHandle,
     /// Tracks size/position into `config.window`; saved with the rest on quit.
@@ -200,6 +202,7 @@ impl AppView {
             mpv_conf,
             _mpv_conf_observer,
             confirming_quit: false,
+            quitting: false,
             focus,
             _window_bounds,
             _window_activation,
