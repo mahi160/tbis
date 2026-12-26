@@ -288,7 +288,9 @@ impl LibraryView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let focused = self.cursor_index().filter(|_| self.cursor.shown(window));
+        let focused = (self.cursor.shown(window))
+            .then(|| self.cursor_index())
+            .flatten();
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let start = row * self.columns;
