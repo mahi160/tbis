@@ -153,6 +153,8 @@ const HIDE_CONTROLS_AFTER: Duration = Duration::from_secs(3);
 const VOLUME_HUD_AFTER: Duration = Duration::from_millis(1200);
 const PROGRESS_EVERY: Duration = Duration::from_secs(10);
 const CLOCK_EVERY: Duration = Duration::from_secs(30);
+/// How long a resume waits for the last close of the same item to reach the server.
+const RESUME_WAIT: Duration = Duration::from_secs(3);
 
 pub struct PlayerView {
     api: Api,
@@ -385,7 +387,16 @@ impl PlayerView {
         let artwork_url = self.playback.about.artwork_url.clone();
         let cap = self.max_bitrate_mbps;
         let (prefs, preferred) = (self.track_prefs.clone(), self.language.clone());
+        // only a resume asks the server where to start, which it learns from the last
+        // close's report; a bounded wait, as a stuck server must not stop playback
+        let stopped = start_at
+            .is_none()
+            .then(|| reports::after_stop(&self.playback.reports, &item_id));
         self.playback._load = cx.spawn(async move |this, cx| {
+            if let Some(stopped) = stopped {
+                let deadline = cx.background_executor().timer(RESUME_WAIT);
+                futures::future::select(std::pin::pin!(stopped), deadline).await;
+            }
             let picks = |item: &PlaybackItem| Picks {
                 audio: tracks::converted_audio(item, &prefs, &preferred),
                 subtitle: subtitles::burn_in(item, &prefs, &preferred),
@@ -400,40 +411,54 @@ impl PlayerView {
             let Ok(()) = this.update(cx, |this, cx| this.start(result, start_at, cx)) else {
                 return;
             };
-            // Skip and Autoplay metadata must not wait for artwork.
-            let episodes = async {
-                match &series_id {
-                    Some(series_id) => Some(api.adjacent_episodes(series_id, &item_id).await),
-                    None => None,
+            Self::look_up_extras(this, api, item_id, series_id, artwork_url, cx).await;
+        });
+    }
+
+    /// Segments, neighbouring Episodes and Now Playing artwork, each applied as it
+    /// answers: a slow one holds back neither Skip nor Autoplay.
+    async fn look_up_extras(
+        this: WeakEntity<Self>,
+        api: Api,
+        item_id: String,
+        series_id: Option<String>,
+        artwork_url: Option<String>,
+        cx: &AsyncApp,
+    ) {
+        let segments = async {
+            let result = api.segments(&item_id).await;
+            this.update(&mut cx.clone(), |this, cx| match result {
+                Ok(segments) => {
+                    this.playback.about.segments = segments;
+                    cx.notify();
                 }
-            };
-            let (segments, episodes) = futures::join!(api.segments(&item_id), episodes);
-            let Ok(()) = this.update(cx, |this, cx| {
-                match segments {
-                    Ok(segments) => this.playback.about.segments = segments,
-                    // pre-10.10 servers 404 here: just no skip button
-                    Err(err) => crate::log::write(&format!("media segments lookup failed: {err}")),
-                }
-                match episodes {
-                    Some(Ok((previous, next))) => {
-                        this.playback.about.previous = previous;
-                        this.playback.about.next = next;
-                    }
-                    Some(Err(err)) => {
-                        crate::log::write(&format!("next episode lookup failed: {err}"))
-                    }
-                    None => {}
-                }
-                cx.notify();
-            }) else {
+                // pre-10.10 servers 404 here: just no skip button
+                Err(err) => crate::log::write(&format!("media segments lookup failed: {err}")),
+            })
+            .ok();
+        };
+        let episodes = async {
+            let Some(series_id) = &series_id else {
                 return;
             };
-            let Some(url) = artwork_url else {
+            let result = api.adjacent_episodes(series_id, &item_id).await;
+            this.update(&mut cx.clone(), |this, cx| match result {
+                Ok((previous, next)) => {
+                    this.playback.about.previous = previous;
+                    this.playback.about.next = next;
+                    cx.notify();
+                }
+                Err(err) => crate::log::write(&format!("next episode lookup failed: {err}")),
+            })
+            .ok();
+        };
+        let artwork = async {
+            let Some(url) = &artwork_url else {
                 return;
             };
-            match api.bytes(&url).await {
+            match api.bytes(url).await {
                 Ok(bytes) => {
-                    this.update(cx, |this, _| {
+                    this.update(&mut cx.clone(), |this, _| {
                         if let Some(now_playing) = &this.now_playing {
                             now_playing.set_artwork(&bytes);
                         }
@@ -443,7 +468,8 @@ impl PlayerView {
                 }
                 Err(err) => crate::log::write(&format!("artwork fetch failed: {err}")),
             }
-        });
+        };
+        futures::join!(segments, episodes, artwork);
     }
 
     fn start(
@@ -489,6 +515,7 @@ impl PlayerView {
     /// app then waits for the report queue.
     pub fn end_for_quit(&mut self) {
         self.playback._load = Task::ready(());
+        remove_fetched_copies();
         if let Some(teardown) = self.release_stream() {
             self.queue_teardown_for_quit(teardown);
         }
@@ -522,6 +549,12 @@ pub(super) fn logged<T, E: std::fmt::Display>(what: &str, result: Result<T, E>) 
     }
 }
 
+/// Removes the subtitle copies Players fetched. Also run at startup, for any a crash
+/// (or, on Windows, mpv still holding one at quit) left behind.
+pub fn remove_fetched_copies() {
+    fetched::remove_copies(&crate::support_dir::app_support_dir());
+}
+
 /// Sizes mpv's video to `window`'s viewport in device pixels.
 fn fit_video(video: &VideoSize, window: &Window) {
     let size = window.viewport_size();
@@ -538,7 +571,7 @@ impl PlayerView {
     /// then drops the Player.
     pub fn tear_down(&mut self, cx: &mut App) {
         self.playback._load = Task::ready(());
-        fetched::remove_copies(&crate::support_dir::app_support_dir());
+        remove_fetched_copies();
         self.end_current();
         self.drop_pip(cx);
     }

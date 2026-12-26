@@ -162,14 +162,25 @@ impl UserDataMutations {
     }
 }
 
+/// The wait for every toggle asked for so far, taken off the queue: what is asked next,
+/// by the next account, doesn't wait behind them.
+pub fn take_pending(cx: &mut App) -> impl Future<Output = ()> + use<> {
+    let tail = cx.default_global::<ToggleOrder>().0.take();
+    async move {
+        if let Some(tail) = tail {
+            // nothing is sent on it: it ends when the last one drops its end
+            let _ = tail.await;
+        }
+    }
+}
+
 pub trait UserDataView: Sized + 'static {
     fn api(&self) -> &Api;
     fn user_data(&mut self, id: &str) -> Option<&mut UserData>;
     fn mutations(&mut self) -> &mut UserDataMutations;
-    /// Server accepted the change; e.g. Series detail reloads its Episodes.
-    fn saved(&mut self, _id: &str, _toggle: Toggle, _cx: &mut Context<Self>) {}
-    /// Server rejected the change; reconcile related views where needed.
-    fn failed(&mut self, _id: &str, _toggle: Toggle, _cx: &mut Context<Self>) {}
+    /// The server accepted or rejected the change; e.g. Series detail reloads its
+    /// Episodes either way. The value and error are already dealt with.
+    fn settled(&mut self, _id: &str, _toggle: Toggle, _cx: &mut Context<Self>) {}
 
     /// The button that flips `toggle` on `item`.
     fn toggle_button(
@@ -254,7 +265,6 @@ pub fn toggle<V: UserDataView>(
                 Ok(()) => {
                     view.mutations().confirm(&id, toggle, &after);
                     view.mutations().clear_error(&id, toggle);
-                    view.saved(&id, toggle, cx);
                 }
                 Err(err) => {
                     if let Some(remote) = &recovered {
@@ -279,9 +289,9 @@ pub fn toggle<V: UserDataView>(
                         toggle,
                         format!("Could not update {what}: {err}").into(),
                     ));
-                    view.failed(&id, toggle, cx);
                 }
             }
+            view.settled(&id, toggle, cx);
             cx.notify();
         })
         .ok();

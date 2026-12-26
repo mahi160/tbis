@@ -104,13 +104,23 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
+/// Whether the dialog on screen is this one, the only one its key may close.
+#[derive(Default)]
+struct Showing(bool);
+
+impl Global for Showing {}
+
 pub fn open(window: &mut Window, cx: &mut App) {
     if window.has_active_dialog(cx) {
-        window.close_dialog(cx);
+        if std::mem::take(&mut cx.default_global::<Showing>().0) {
+            window.close_dialog(cx);
+        }
         return;
     }
+    cx.default_global::<Showing>().0 = true;
     window.open_dialog(cx, |dialog, _, cx| {
         crate::components::dialog::vega_dialog(dialog)
+            .on_close(|_, _, cx| cx.default_global::<Showing>().0 = false)
             .title("Keyboard shortcuts")
             .w(crate::design::size::dialog_w())
             .child(content(cx))
@@ -146,4 +156,36 @@ fn content(cx: &App) -> impl IntoElement {
         })
         .collect();
     shortcut_list(groups, cx)
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::component::{Root, WindowExt as _};
+    use gpui_kit::{Empty, TestAppContext};
+
+    use crate::config::SeekSteps;
+
+    #[gpui_kit::test]
+    fn the_shortcuts_key_closes_only_its_own_dialog(cx: &mut TestAppContext) {
+        let config = crate::config::unloadable();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(&config, cx);
+            cx.set_global(SeekSteps::default());
+        });
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = gpui_kit::AppContext::new(cx, |_| Empty);
+            Root::new(view, window, cx)
+        });
+        cx.update(|window, cx| {
+            super::open(window, cx);
+            assert!(window.has_active_dialog(cx));
+            super::open(window, cx);
+            assert!(!window.has_active_dialog(cx));
+
+            window.open_dialog(cx, |dialog, _, _| dialog.title("Unsaved"));
+            super::open(window, cx);
+            assert!(window.has_active_dialog(cx), "someone else's stays");
+        });
+    }
 }

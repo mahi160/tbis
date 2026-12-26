@@ -26,6 +26,13 @@ use crate::jellyfin::{Api, Item, UserData, blurred, episode_code};
 use crate::nav::Nav;
 use crate::user_data::{UserDataMutations, UserDataView};
 
+/// The list a failed load was asking for.
+#[derive(Clone, Copy)]
+enum Load {
+    Seasons,
+    Episodes,
+}
+
 /// Series detail: header, season tabs, and the Episodes of the selected season.
 pub struct SeriesView {
     api: Api,
@@ -36,7 +43,11 @@ pub struct SeriesView {
     /// Episode the Play button targets; None when the Series is fully watched.
     next_up: Option<Item>,
     loading: bool,
-    error: Option<SharedString>,
+    /// What the error banner says, and what its Retry asks for again.
+    error: Option<(Load, SharedString)>,
+    /// The page works without these, so they fail apart from the lists.
+    details_failed: bool,
+    next_up_failed: bool,
     /// Kept by the view so Back from an Episode page lands where the user was.
     scroll: ScrollHandle,
     /// The keyboard's place in the Episode list, and where that list is on the page.
@@ -69,16 +80,7 @@ impl UserDataView for SeriesView {
     }
 
     /// Whole-Series watched flips every Episode server-side; reload them.
-    fn saved(&mut self, id: &str, toggle: Toggle, cx: &mut Context<Self>) {
-        if matches!(toggle, Toggle::Played) {
-            if id == self.series.id {
-                self.load_episodes(cx);
-            }
-            self.load_next_up(cx);
-        }
-    }
-
-    fn failed(&mut self, id: &str, toggle: Toggle, cx: &mut Context<Self>) {
+    fn settled(&mut self, id: &str, toggle: Toggle, cx: &mut Context<Self>) {
         if matches!(toggle, Toggle::Played) {
             if id == self.series.id {
                 self.load_episodes(cx);
@@ -99,6 +101,8 @@ impl SeriesView {
             next_up: None,
             loading: true,
             error: None,
+            details_failed: false,
+            next_up_failed: false,
             scroll: ScrollHandle::new(),
             cursor: Cursor::new(cx),
             rows: RowsHandle::default(),
@@ -115,6 +119,19 @@ impl SeriesView {
         &self.series.id
     }
 
+    pub fn failed(&self) -> bool {
+        self.error.is_some() || self.partial_failure().is_some()
+    }
+
+    fn partial_failure(&self) -> Option<&'static str> {
+        match (self.details_failed, self.next_up_failed) {
+            (true, true) => Some("Could not load series details or the next Episode"),
+            (true, false) => Some("Could not load series details"),
+            (false, true) => Some("Could not load the next Episode"),
+            (false, false) => None,
+        }
+    }
+
     /// Whether a pushed change concerns this page, including unloaded Episodes' seasons.
     pub fn mentions(&self, ids: &[String]) -> bool {
         ids.contains(&self.series.id)
@@ -122,6 +139,8 @@ impl SeriesView {
                 .seasons
                 .iter()
                 .chain(&self.episodes)
+                // the Play button's Episode can be in a season not on screen
+                .chain(&self.next_up)
                 .any(|item| ids.contains(&item.id))
     }
 
@@ -139,6 +158,8 @@ impl SeriesView {
                 futures::join!(api.item(&id), api.seasons(&id), api.next_up(&id));
             this.update(cx, |this, cx| match seasons {
                 Ok(seasons) => {
+                    this.details_failed = details.is_err();
+                    this.next_up_failed = next_up.is_err();
                     if let Ok(mut details) = details {
                         this.mutations.preserve_refresh(
                             &id,
@@ -148,15 +169,27 @@ impl SeriesView {
                         );
                         this.series = details;
                     }
-                    let next_up = next_up.ok().flatten();
-                    let next_season = next_up.as_ref().and_then(|e| e.season_id.clone());
-                    if this.mutations.watched_revision() == watched_revision
+                    let next_season = (next_up.as_ref().ok().and_then(Option::as_ref))
+                        .and_then(|e| e.season_id.clone());
+                    // a failed lookup keeps what was known; only an answer says "none"
+                    if let Ok(next_up) = next_up
+                        && this.mutations.watched_revision() == watched_revision
                         && !this.mutations.has_watched_pending()
                     {
                         this.next_up = next_up;
                     }
-                    let selected = this.seasons.get(this.selected).map(|s| &s.id);
+                    let listed = |id: &String| seasons.iter().any(|s| &s.id == id);
+                    // a Play button must not outlive its season
+                    let removed: Vec<&String> = (this.seasons.iter())
+                        .map(|s| &s.id)
+                        .filter(|id| !listed(id))
+                        .collect();
+                    this.next_up.take_if(|episode| {
+                        (episode.season_id.as_ref()).is_some_and(|id| removed.contains(&id))
+                    });
+                    let selected = this.seasons.get(this.selected).map(|s| s.id.clone());
                     this.selected = selected
+                        .as_ref()
                         .and_then(|id| seasons.iter().position(|s| &s.id == id))
                         .or_else(|| {
                             seasons
@@ -164,13 +197,19 @@ impl SeriesView {
                                 .position(|s| Some(&s.id) == next_season.as_ref())
                         })
                         .unwrap_or(0);
+                    // another season's Episodes must not stand in while its own load
+                    if seasons.get(this.selected).map(|s| &s.id) != selected.as_ref() {
+                        this.episodes.clear();
+                        this.cursor.clear();
+                    }
                     this.seasons = seasons;
                     this.error = None;
                     this.load_episodes(cx);
                 }
                 Err(err) => {
                     this.loading = false;
-                    this.error = Some(format!("Could not load series: {err}").into());
+                    let message = format!("Could not load series: {err}");
+                    this.error = Some((Load::Seasons, message.into()));
                     cx.notify();
                 }
             })
@@ -188,17 +227,18 @@ impl SeriesView {
         let (api, id) = (self.api.clone(), self.series.id.clone());
         let mutation_revision = self.mutations.watched_revision();
         self._next_up = cx.spawn(async move |this, cx| {
-            if let Ok(next_up) = api.next_up(&id).await {
-                this.update(cx, |this, cx| {
-                    if this.mutations.watched_revision() == mutation_revision
-                        && !this.mutations.has_watched_pending()
-                    {
-                        this.next_up = next_up;
-                    }
-                    cx.notify();
-                })
-                .ok();
-            }
+            let result = api.next_up(&id).await;
+            this.update(cx, |this, cx| {
+                this.next_up_failed = result.is_err();
+                if let Ok(next_up) = result
+                    && this.mutations.watched_revision() == mutation_revision
+                    && !this.mutations.has_watched_pending()
+                {
+                    this.next_up = next_up;
+                }
+                cx.notify();
+            })
+            .ok();
         });
     }
 
@@ -207,10 +247,11 @@ impl SeriesView {
         if self.loading {
             return;
         }
-        if self.seasons.is_empty() {
-            self.load_series(cx);
-        } else {
-            self.load_episodes(cx);
+        match self.error {
+            Some((Load::Episodes, _)) => self.load_episodes(cx),
+            Some((Load::Seasons, _)) => self.load_series(cx),
+            None if self.partial_failure().is_some() => self.load_series(cx),
+            None => {}
         }
     }
 
@@ -276,7 +317,10 @@ impl SeriesView {
                         this.episodes = episodes;
                         this.error = None;
                     }
-                    Err(err) => this.error = Some(format!("Could not load episodes: {err}").into()),
+                    Err(err) => {
+                        let message = format!("Could not load episodes: {err}");
+                        this.error = Some((Load::Episodes, message.into()));
+                    }
                 }
                 cx.notify();
             })
@@ -411,7 +455,7 @@ impl SeriesView {
         let runtime = episode
             .run_time_ticks
             .map(|t| format!("{} min", detail::minutes(t)));
-        let spoiler = cx.global::<HideSpoilers>().0 && !episode.user_data.played;
+        let spoiler = cx.global::<HideSpoilers>().hides(episode);
         let still = self
             .api
             .poster_url(episode)
@@ -467,7 +511,9 @@ impl Render for SeriesView {
         let retry: OnClick = Box::new(cx.listener(|this, _, _, cx| this.retry(cx)));
         let failure = self
             .error
-            .clone()
+            .as_ref()
+            .map(|(_, error)| error.clone())
+            .or_else(|| self.partial_failure().map(SharedString::from))
             .map(|error| error_banner(error, retry, self.loading, cx));
 
         // only the Episodes in view are built, however long the season
@@ -514,3 +560,6 @@ impl Render for SeriesView {
             .children(cast_row(&self.api, &self.series, cx))
     }
 }
+
+#[cfg(test)]
+mod tests;

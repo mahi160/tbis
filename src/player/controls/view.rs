@@ -99,7 +99,7 @@ impl Render for PlayerView {
             }));
             info_panel(groups, close)
         });
-        let up_next = self.up_next().map(|next| {
+        let up_next = self.up_next().filter(|_| self.pip.is_none()).map(|next| {
             let left = (self.playback.duration - self.playback.time).max(0.).ceil() as u64;
             let play = Box::new(
                 cx.listener(|this, _, window, cx| this.play_next_now(&PlayNext, window, cx)),

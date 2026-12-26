@@ -14,7 +14,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::components::OnClick;
-use crate::components::button::{button, ghost_button, primary_button};
+use crate::components::button::{VegaSize as _, button, ghost_button, primary_button};
 use crate::components::status::{Tone, error_panel};
 use crate::components::typography::{caption, strong};
 use crate::design::overlay::{self, black, white};
@@ -153,11 +153,15 @@ pub fn overlay_spinner() -> AnyElement {
 }
 
 /// Picture-in-Picture window chrome: `buttons` centered in a scrim and `seek_bar`
-/// along the bottom, shown on hover. Dragging anywhere else moves the window.
+/// along the bottom, shown on hover, or while `revealed` for the keyboard. Dragging
+/// anywhere else moves the window.
 pub fn pip_frame(
     buttons: impl IntoIterator<Item = impl IntoElement>,
     seek_bar: impl IntoElement,
+    offer: Option<Div>,
+    revealed: bool,
 ) -> Stateful<Div> {
+    let hidden = if revealed { 1. } else { 0. };
     div()
         .id("pip")
         .group("pip")
@@ -173,7 +177,7 @@ pub fn pip_frame(
                 .p(gap::tight())
                 .rounded(radius::base())
                 .bg(overlay::SCRIM)
-                .opacity(0.)
+                .opacity(hidden)
                 .group_hover("pip", |s| s.opacity(1.))
                 // clicks on the buttons must not start a window drag
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -191,11 +195,38 @@ pub fn pip_frame(
                     linear_color_stop(black(0.6), 0.),
                     linear_color_stop(overlay::CLEAR, 1.),
                 ))
-                .opacity(0.)
+                .opacity(hidden)
                 .group_hover("pip", |s| s.opacity(1.))
                 // scrubbing must not start a window drag
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(seek_bar),
+        )
+        .children(offer)
+}
+
+/// PiP's next-Episode offer along the top, shown without hovering: it runs out.
+pub fn pip_up_next(seconds_left: u64, on_play: OnClick, on_cancel: OnClick, cx: &App) -> Div {
+    h_flex()
+        .absolute()
+        .top(gap::item())
+        .gap(gap::tight())
+        .p(gap::tight())
+        .rounded(radius::base())
+        .bg(overlay::CARD)
+        .text_color(overlay::WHITE)
+        // its buttons must not start a window drag
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(caption(format!("Next in {seconds_left}s"), cx).text_color(overlay::TEXT_MUTED))
+        .child(
+            primary_button("pip-up-next-play", "Play now")
+                .xs()
+                .on_click(on_play),
+        )
+        .child(
+            ghost_button("pip-up-next-cancel", "Cancel", cx)
+                .xs()
+                .text_color(overlay::WHITE)
+                .on_click(on_cancel),
         )
 }
 

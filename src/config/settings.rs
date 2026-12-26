@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::LanguagePref;
+use crate::jellyfin::{Item, Kind};
 use crate::shaders::ShaderProfile;
 
 /// Everything the Settings pages edit, as one value.
@@ -92,6 +93,14 @@ pub const BITRATE_CAPS: [(Cap, &str); 7] = [
 pub struct HideSpoilers(pub bool);
 
 impl gpui_kit::Global for HideSpoilers {}
+
+impl HideSpoilers {
+    /// Whether `item`'s still and description are withheld. Every page showing an
+    /// Episode asks here, so none gives away what another hides.
+    pub fn hides(self, item: &Item) -> bool {
+        self.0 && item.kind == Kind::Episode && !item.user_data.played
+    }
+}
 
 impl Default for HideSpoilers {
     fn default() -> Self {
@@ -301,7 +310,24 @@ impl gpui_kit::Global for SeekSteps {}
 
 #[cfg(test)]
 mod tests {
-    use super::{AudioStyle, Cap};
+    use super::{AudioStyle, Cap, HideSpoilers};
+
+    #[test]
+    fn only_unwatched_episodes_are_spoilers_and_only_while_hidden() {
+        for (kind, played, hide, withheld) in [
+            ("Episode", false, true, true),
+            ("Episode", true, true, false),
+            ("Episode", false, false, false),
+            ("Movie", false, true, false),
+            ("Series", false, true, false),
+        ] {
+            let item = serde_json::from_value(serde_json::json!({
+                "Id": "i", "Name": "n", "Type": kind, "UserData": {"Played": played},
+            }))
+            .unwrap();
+            assert_eq!(HideSpoilers(hide).hides(&item), withheld, "{kind} {played}");
+        }
+    }
 
     #[test]
     fn cap_keeps_its_saved_form() {

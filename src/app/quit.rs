@@ -1,6 +1,7 @@
 //! Quit and window close for `AppView`: unsaved mpv.conf edits and playback reports
 //! are dealt with first.
 
+use super::updates::Install;
 use super::*;
 use crate::components::dialog::unsaved_mpv_dialog;
 
@@ -76,8 +77,14 @@ impl AppView {
         });
     }
 
-    fn allow_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn allow_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.confirming_quit {
+            return false;
+        }
+        // quitting now could leave half an app; the restart follows by itself
+        if self.install == Install::Swapping {
+            let note = Notification::info("Finishing the update. tbis restarts in a moment.");
+            window.push_notification(note, cx);
             return false;
         }
         if self.mpv_conf.update(cx, MpvConfigDraft::flush) {

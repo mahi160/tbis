@@ -361,6 +361,8 @@ pub mod window {
 
     pub const DEFAULT: Size<Pixels> = size(px(1200.), px(800.));
     pub const MIN: Size<Pixels> = size(px(800.), px(560.));
+    /// How much title bar a restored window must show on a display to be moved or closed.
+    pub const GRIP: Size<Pixels> = size(px(120.), px(32.));
     /// macOS unified-toolbar height (Finder/Safari): roomy, not themed.
     pub const TITLE_BAR_H: Pixels = px(52.);
     /// Traffic lights (14px tall) centered in the bar, same inset from top and left; macOS only.

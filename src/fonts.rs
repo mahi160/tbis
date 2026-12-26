@@ -41,6 +41,6 @@ pub fn embed(cx: &gpui_kit::App) -> gpui_kit::Result<()> {
 /// mpv's own default font. Written once per process and cached, not on every Player
 /// open.
 pub fn extract_dir() -> Option<PathBuf> {
-    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
-    DIR.get_or_init(|| extract("fonts", FILES)).clone()
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    extract(&DIR, "fonts", FILES)
 }

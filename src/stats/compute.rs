@@ -29,7 +29,8 @@ impl WatchStats {
         let mut stats = Self::default();
         let first_week = today - WEEKS * 7 + 1;
         let mut weekly = vec![0.; WEEKS as usize];
-        let mut series: HashMap<&str, usize> = HashMap::new();
+        // by id, else by name for a server that sends none: titles are not unique
+        let mut series: HashMap<(bool, &str), (Option<&str>, usize)> = HashMap::new();
         for item in items {
             let hours = item.run_time_ticks.unwrap_or(0) as f64 / TICKS_PER_HOUR;
             stats.all_time += hours * f64::from(item.user_data.play_count.max(1));
@@ -37,8 +38,13 @@ impl WatchStats {
                 Kind::Movie => stats.movies += 1,
                 Kind::Episode => {
                     stats.episodes += 1;
-                    if let Some(name) = &item.series_name {
-                        *series.entry(name).or_default() += 1;
+                    let name = item.series_name.as_deref();
+                    let key = (item.series_id.as_deref().map(|id| (true, id)))
+                        .or_else(|| name.map(|name| (false, name)));
+                    if let Some(key) = key {
+                        let (label, count) = series.entry(key).or_default();
+                        *label = label.or(name);
+                        *count += 1;
                     }
                 }
                 Kind::Series | Kind::Other => {}
@@ -62,12 +68,17 @@ impl WatchStats {
                 weekly[((day - first_week) / 7) as usize] += hours;
             }
         }
-        let mut top: Vec<(String, usize)> = series
+        let mut top: Vec<_> = series
             .into_iter()
-            .map(|(name, n)| (name.to_string(), n))
+            .filter_map(|(key, (name, n))| Some((name?, key, n)))
             .collect();
-        top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        // the key last, so two of one title keep their order
+        top.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| (a.0, a.1).cmp(&(b.0, b.1))));
         top.truncate(TOP_SERIES);
+        let top: Vec<_> = top
+            .into_iter()
+            .map(|(name, _, n)| (name.to_string(), n))
+            .collect();
         stats.top_series = top;
         stats.weekly = weekly
             .into_iter()
@@ -176,6 +187,40 @@ mod tests {
         assert_eq!(stats.weekly.len(), 12);
         assert_eq!(stats.weekly[11].1, 2.);
         assert_eq!(stats.weekly[10].1, 1.);
+    }
+
+    #[test]
+    fn series_are_told_apart_by_id_not_title() {
+        let episode = |id: Option<&str>, name: Option<&str>| {
+            let mut item = Item::default();
+            item.kind = Kind::Episode;
+            item.series_id = id.map(Into::into);
+            item.series_name = name.map(Into::into);
+            item
+        };
+        let items = [
+            episode(Some("1"), Some("Pilot")),
+            episode(Some("2"), Some("Pilot")),
+            episode(Some("2"), Some("Pilot")),
+            episode(Some("3"), None),
+            episode(Some("3"), Some("Renamed")),
+            episode(Some("3"), Some("Again")),
+            episode(None, Some("Old server")),
+            episode(None, None),
+        ];
+        let stats = WatchStats::compute(&items, 0);
+        let top: Vec<_> = (stats.top_series.iter())
+            .map(|(name, n)| (name.as_str(), *n))
+            .collect();
+        assert_eq!(
+            top,
+            [
+                ("Renamed", 3),
+                ("Pilot", 2),
+                ("Old server", 1),
+                ("Pilot", 1)
+            ]
+        );
     }
 
     #[test]

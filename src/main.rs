@@ -94,12 +94,21 @@ fn main() {
     }
     let _platform = platform::init();
     // a filesystem without locks must not stop the app from ever launching
-    if let Some(Err(err)) = &instance {
-        crate::log::write(&format!("could not lock the data folder: {err}"));
-    }
+    let lock_failure = match &instance {
+        Some(Err(err)) => {
+            crate::log::write(&format!("could not lock the data folder: {err}"));
+            Some(err.kind())
+        }
+        _ => None,
+    };
 
     #[cfg(unix)]
     raise_open_file_limit();
+
+    // only as the folder's owner: another instance may be showing one
+    if matches!(instance, Some(Ok(Some(_)))) {
+        player::remove_fetched_copies();
+    }
 
     let artwork = support_dir::artwork_dir();
     let stored = artwork.clone();
@@ -111,10 +120,13 @@ fn main() {
             artwork,
         )))
         .with_assets(assets::Assets)
-        .run(|cx| {
+        .run(move |cx| {
             gpui_kit::init(cx);
             fonts::embed(cx).expect("failed to embed fonts");
-            let config = config::load();
+            let mut config = config::load();
+            if let Some(err) = lock_failure {
+                config = config::without_ownership(config, &err.into());
+            }
             theme::init(&config, cx);
 
             cx.bind_keys([
@@ -137,7 +149,8 @@ fn main() {
                 let min = design::window::MIN;
                 let saved = config.window;
                 let window_bounds = cx.update(|cx| {
-                    let displays: Vec<_> = cx.displays().iter().map(|d| d.bounds()).collect();
+                    let displays: Vec<_> =
+                        cx.displays().iter().map(|d| d.visible_bounds()).collect();
                     saved
                         .and_then(|w| w.restore(&displays, min))
                         .unwrap_or_else(|| {

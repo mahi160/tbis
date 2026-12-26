@@ -1,4 +1,5 @@
 use std::borrow::Borrow;
+use std::collections::HashSet;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -40,6 +41,9 @@ pub struct LibraryView {
     picked: Option<Library>,
     /// The Library `items` came from; a failed load puts `picked` back to it.
     shown: Option<Library>,
+    /// The tab that failed to load, which Retry asks for though the one shown is picked
+    /// again.
+    failed_pick: Option<Option<Library>>,
     /// Shared with their cards, which would otherwise copy each one per frame.
     items: Vec<Rc<Item>>,
     /// `items` names lowercased once per load, for Search's per-keystroke matching.
@@ -76,6 +80,7 @@ impl LibraryView {
             libraries: Vec::new(),
             picked: None,
             shown: None,
+            failed_pick: None,
             items: Vec::new(),
             names: Vec::new(),
             loading: false,
@@ -155,7 +160,22 @@ impl LibraryView {
             return;
         }
         self.picked = library;
+        self.failed_pick = None;
+        self.error = None;
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.refresh(cx);
+    }
+
+    /// Whether `items` belong to another tab than the one picked.
+    fn switching(&self) -> bool {
+        let id = |library: &Option<Library>| library.as_ref().map(|l| l.id.clone());
+        id(&self.picked) != id(&self.shown)
+    }
+
+    fn retry(&mut self, cx: &mut Context<Self>) {
+        if let Some(library) = self.failed_pick.take() {
+            self.picked = library;
+        }
         self.refresh(cx);
     }
 
@@ -194,12 +214,14 @@ impl LibraryView {
                 match result {
                     Ok((libraries, picked, mut items, names, lookup_error)) => {
                         apply_user_data(&mut items, &pending);
-                        if picked != this.picked || sort != this.sort {
+                        let id = |library: &Option<Library>| library.as_ref().map(|l| l.id.clone());
+                        if id(&picked) != id(&this.picked) || sort != this.sort {
                             this.scroll.scroll_to_item(0, ScrollStrategy::Top);
                         }
                         this.libraries = libraries;
                         this.picked = picked.clone();
                         this.shown = picked;
+                        this.failed_pick = None;
                         this.items = items.into_iter().map(Rc::new).collect();
                         this.names = names;
                         this.requested = None;
@@ -217,6 +239,9 @@ impl LibraryView {
                             .map(|err| format!("Could not load Libraries: {err}").into());
                     }
                     Err(err) => {
+                        if this.switching() {
+                            this.failed_pick = Some(this.picked.clone());
+                        }
                         this.picked = this.shown.clone();
                         this.error = Some(format!("Could not load {}: {err}", this.title()).into())
                     }
@@ -362,7 +387,10 @@ fn after_lookup(
     match lookup {
         Ok(libraries) => {
             // a picked Library that's gone (or the only one left) falls back to All
-            let picked = picked.filter(|p| libraries.len() > 1 && libraries.contains(p));
+            // matched by id, so a rename keeps the pick and takes the new name
+            let picked = picked
+                .filter(|_| libraries.len() > 1)
+                .and_then(|p| libraries.iter().find(|l| l.id == p.id).cloned());
             (libraries, picked, None)
         }
         Err(err) => (known, picked, Some(err)),
@@ -370,9 +398,16 @@ fn after_lookup(
 }
 
 fn names_unknown(items: &[impl Borrow<Item>], changes: &[UserDataChange]) -> bool {
-    changes
-        .iter()
-        .any(|change| !items.iter().any(|item| item.borrow().id == change.item_id))
+    if let [only] = changes {
+        return !items.iter().any(|item| item.borrow().id == only.item_id);
+    }
+    let mut unknown: HashSet<&str> = changes.iter().map(|c| c.item_id.as_str()).collect();
+    // one pass over the list, ending once every id is accounted for
+    items.iter().any(|item| {
+        unknown.remove(item.borrow().id.as_str());
+        unknown.is_empty()
+    });
+    !unknown.is_empty()
 }
 
 impl Render for LibraryView {
@@ -389,7 +424,10 @@ impl Render for LibraryView {
                 .scroll_to_item(ix / self.columns, ScrollStrategy::Nearest);
         }
 
-        let count = (!self.items.is_empty()).then_some(self.items.len());
+        // another tab's items are never shown under this one's name
+        let switching = self.switching();
+        let listed = !self.items.is_empty() && !switching;
+        let count = listed.then_some(self.items.len());
         let header = header_row(
             counted_title(self.title(), count, cx),
             self.render_sort_menu(cx),
@@ -397,13 +435,13 @@ impl Render for LibraryView {
         .px(page())
         .py(gap::group());
 
-        let body = if self.items.is_empty()
+        let body = if !listed
             && let Some(status) = Status::pick(
                 self.error.clone(),
-                self.loading,
+                self.loading || switching,
                 Some(format!("No {}", self.title().to_lowercase()).into()),
             ) {
-            let retry: OnClick = Box::new(cx.listener(|this, _, _, cx| this.refresh(cx)));
+            let retry: OnClick = Box::new(cx.listener(|this, _, _, cx| this.retry(cx)));
             grow()
                 .child(full_status(
                     status,
@@ -436,16 +474,12 @@ impl Render for LibraryView {
             .into_any_element()
         };
 
-        let retry: OnClick = Box::new(cx.listener(|this, _, _, cx| this.refresh(cx)));
-        let banner = self
-            .error
-            .clone()
-            .filter(|_| !self.items.is_empty())
-            .map(|error| {
-                error_banner(error, retry, self.loading, cx)
-                    .px(page())
-                    .pb(gap::item())
-            });
+        let retry: OnClick = Box::new(cx.listener(|this, _, _, cx| this.retry(cx)));
+        let banner = self.error.clone().filter(|_| listed).map(|error| {
+            error_banner(error, retry, self.loading, cx)
+                .px(page())
+                .pb(gap::item())
+        });
 
         v_flex()
             .size_full()
@@ -458,8 +492,79 @@ impl Render for LibraryView {
 
 #[cfg(test)]
 mod tests {
-    use super::after_lookup;
-    use crate::jellyfin::{Kind, Library};
+    use std::sync::{Arc, Mutex};
+
+    use gpui_kit::http_client::{AsyncBody, FakeHttpClient, Response};
+    use gpui_kit::{AppContext as _, TestAppContext};
+
+    use super::{LibraryView, after_lookup};
+    use crate::config::LibraryGrouping;
+    use crate::jellyfin::{Api, Kind, Library, Session, Sort};
+
+    #[gpui_kit::test]
+    fn a_tab_that_fails_to_load_is_what_retry_asks_for(cx: &mut TestAppContext) {
+        let down = Arc::new(Mutex::new(false));
+        let failing = down.clone();
+        let http = FakeHttpClient::create(move |request| {
+            let url = request.uri().to_string();
+            let failed = *failing.lock().unwrap() && url.contains("ParentId=b");
+            let body = if url.contains("/UserViews") {
+                r#"{"Items":[{"Id":"a","Name":"A","CollectionType":"movies"},
+                    {"Id":"b","Name":"B","CollectionType":"movies"}]}"#
+                    .to_string()
+            } else {
+                let id = if url.contains("ParentId=b") {
+                    "from-b"
+                } else {
+                    "from-a"
+                };
+                format!(r#"{{"Items":[{{"Id":"{id}","Name":"x"}}]}}"#)
+            };
+            async move {
+                Ok(Response::builder()
+                    .status(if failed { 500 } else { 200 })
+                    .body(AsyncBody::from(body))?)
+            }
+        });
+        let session = Session {
+            server: "http://jellyfin.test".into(),
+            user_id: "u".into(),
+            user_name: "test".into(),
+            token: "tok".into(),
+        };
+        let (expired, _) = futures::channel::mpsc::unbounded();
+        let server = session.server.clone();
+        let api = Api::new(http, session, server, "device".into(), expired);
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(&crate::config::unloadable(), cx);
+        });
+        let view = cx.new(|cx| {
+            let grouping = LibraryGrouping::Separate;
+            LibraryView::new(Kind::Movie, api, Sort::Name, grouping, cx)
+        });
+        let settle = |cx: &mut TestAppContext| cx.run_until_parked();
+        view.update(cx, |view, cx| view.refresh(cx));
+        settle(cx);
+        let b = view.read_with(cx, |view, _| view.libraries[1].clone());
+
+        *down.lock().unwrap() = true;
+        view.update(cx, |view, cx| view.pick(Some(b.clone()), cx));
+        assert!(view.read_with(cx, |view, _| view.switching()));
+        settle(cx);
+        view.read_with(cx, |view, _| {
+            assert!(view.picked.is_none() && !view.switching());
+            assert!(view.error.is_some());
+        });
+
+        *down.lock().unwrap() = false;
+        view.update(cx, |view, cx| view.retry(cx));
+        settle(cx);
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.shown.as_ref().map(|l| l.id.as_str()), Some("b"));
+            assert_eq!(view.items[0].id, "from-b");
+        });
+    }
 
     fn library(id: &str) -> Library {
         Library {
@@ -483,6 +588,17 @@ mod tests {
 
         let (_, kept, error) = after_lookup(Ok(both.clone()), Vec::new(), picked.clone());
         assert!(kept == picked && error.is_none());
+
+        // renamed on the server: still the same Library, under its new name
+        let renamed = Library {
+            name: "Renamed".into(),
+            ..library("b")
+        };
+        let lookup = Ok(vec![library("a"), renamed.clone()]);
+        assert_eq!(
+            after_lookup(lookup, both.clone(), picked.clone()).1,
+            Some(renamed)
+        );
 
         // gone, or the only one left: back to All
         let others = vec![library("a"), library("c")];

@@ -65,6 +65,8 @@ pub(super) fn declare_canvas(mks: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::declare_canvas;
+    use super::{copy_name, remove_copies};
+    use crate::jellyfin::Fetched;
 
     #[test]
     fn a_canvas_is_declared_without_moving_the_rest_of_the_file() {
@@ -83,5 +85,19 @@ mod tests {
         let mut short = b"palette: 000000, 0000ff\n".to_vec();
         declare_canvas(&mut short);
         assert_eq!(short, b"palette: 000000, 0000ff\n");
+    }
+
+    #[test]
+    fn removing_copies_leaves_every_other_file() {
+        let dir = std::env::temp_dir().join(format!("tbis-copies-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let copy = dir.join(copy_name(3, Fetched::Srt));
+        let other = dir.join("config.json");
+        for file in [&copy, &other] {
+            std::fs::write(file, b"x").unwrap();
+        }
+        remove_copies(&dir);
+        assert!(!copy.exists() && other.exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

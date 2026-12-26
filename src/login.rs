@@ -18,13 +18,21 @@ use crate::jellyfin::{self, PublicUser, Session};
 const USERS_DEBOUNCE: Duration = Duration::from_millis(400);
 /// How often to ask the server whether the Quick Connect code was approved.
 const QUICK_CONNECT_POLL_EVERY: Duration = Duration::from_secs(2);
+/// Polls before a code is given up on (ten minutes), should the server never expire it.
+const QUICK_CONNECT_POLLS: u32 = 300;
 
 pub struct LoggedIn(pub Session);
 
-/// A Quick Connect code shown to the user while `LoginView::_quick_connect` polls
-/// for approval.
-struct QuickConnect {
-    code: String,
+/// What sign-in is waiting on.
+#[derive(Default)]
+enum Pending {
+    #[default]
+    Nothing,
+    Password,
+    /// Asking for a Quick Connect code.
+    Code,
+    /// Showing the code while `LoginView::_quick_connect` polls for approval.
+    Approval(String),
 }
 
 pub struct LoginView {
@@ -33,9 +41,8 @@ pub struct LoginView {
     password: Entity<InputState>,
     device_id: String,
     error: Option<SharedString>,
-    busy: bool,
+    pending: Pending,
     users: Vec<PublicUser>,
-    quick_connect: Option<QuickConnect>,
     _users: Task<()>,
     _quick_connect: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -75,9 +82,8 @@ impl LoginView {
             password,
             device_id,
             error: None,
-            busy: false,
+            pending: Pending::Nothing,
             users: Vec::new(),
-            quick_connect: None,
             _users: Task::ready(()),
             _quick_connect: Task::ready(()),
             _subscriptions,
@@ -133,14 +139,14 @@ impl LoginView {
 
     /// Requests a code, shows it, then polls until approved or the server rejects it.
     fn quick_connect_start(&mut self, cx: &mut Context<Self>) {
-        if self.busy || self.quick_connect.is_some() {
+        if !matches!(self.pending, Pending::Nothing) {
             return;
         }
         let server_input = self.server.read(cx).value().to_string();
         let device_id = self.device_id.clone();
         let http = cx.http_client();
 
-        self.busy = true;
+        self.pending = Pending::Code;
         self.error = None;
         cx.notify();
 
@@ -150,63 +156,64 @@ impl LoginView {
             let (server, secret, code) = match initiated {
                 Ok(v) => v,
                 Err(message) => {
-                    this.update(cx, |this, cx| {
-                        this.busy = false;
-                        this.error = Some(message.into());
-                        cx.notify();
-                    })
-                    .ok();
+                    this.update(cx, |this, cx| this.quick_connect_failed(message, cx))
+                        .ok();
                     return;
                 }
             };
             let shown = this.update(cx, |this, cx| {
-                this.busy = false;
-                this.quick_connect = Some(QuickConnect { code });
+                this.pending = Pending::Approval(code);
                 cx.notify();
             });
             if shown.is_err() {
                 return;
             }
-            loop {
+            let mut polls = 0;
+            let refused = loop {
                 cx.background_executor()
                     .timer(QUICK_CONNECT_POLL_EVERY)
                     .await;
+                polls += 1;
                 match jellyfin::quick_connect_poll(http.clone(), &server, &secret).await {
-                    Ok(true) => break,
-                    Ok(false) => continue,
-                    Err(message) => {
-                        this.update(cx, |this, cx| {
-                            this.quick_connect = None;
-                            this.error = Some(message.into());
-                            cx.notify();
-                        })
-                        .ok();
-                        return;
-                    }
+                    Ok(true) => break None,
+                    Ok(false) if polls < QUICK_CONNECT_POLLS => continue,
+                    Ok(false) => break Some("Quick Connect code expired.".to_string()),
+                    Err(message) => break Some(message),
                 }
+            };
+            if let Some(message) = refused {
+                this.update(cx, |this, cx| this.quick_connect_failed(message, cx))
+                    .ok();
+                return;
             }
             let result = jellyfin::quick_connect_login(http, &server, &secret, &device_id).await;
-            this.update(cx, |this, cx| {
-                this.quick_connect = None;
-                match result {
-                    Ok(session) => cx.emit(LoggedIn(session)),
-                    Err(message) => this.error = Some(message.into()),
+            this.update(cx, |this, cx| match result {
+                Ok(session) => {
+                    this.pending = Pending::Nothing;
+                    cx.emit(LoggedIn(session));
+                    cx.notify();
                 }
-                cx.notify();
+                Err(message) => this.quick_connect_failed(message, cx),
             })
             .ok();
         });
     }
 
+    fn quick_connect_failed(&mut self, message: String, cx: &mut Context<Self>) {
+        self.pending = Pending::Nothing;
+        self.error = Some(message.into());
+        cx.notify();
+    }
+
     /// Replacing the task cancels the in-flight request/poll, same as `load_users`.
     fn quick_connect_cancel(&mut self, cx: &mut Context<Self>) {
         self._quick_connect = Task::ready(());
-        self.quick_connect = None;
+        self.pending = Pending::Nothing;
         cx.notify();
     }
 
     fn submit(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if !matches!(self.pending, Pending::Nothing) {
             return;
         }
         let server = self.server.read(cx).value().to_string();
@@ -215,14 +222,14 @@ impl LoginView {
         let device_id = self.device_id.clone();
         let http = cx.http_client();
 
-        self.busy = true;
+        self.pending = Pending::Password;
         self.error = None;
         cx.notify();
 
         cx.spawn(async move |this, cx| {
             let result = jellyfin::login(http, &server, &username, &password, &device_id).await;
             this.update(cx, |this, cx| {
-                this.busy = false;
+                this.pending = Pending::Nothing;
                 match result {
                     Ok(session) => cx.emit(LoggedIn(session)),
                     Err(message) => this.error = Some(message.into()),
@@ -237,7 +244,9 @@ impl LoginView {
 
 impl Render for LoginView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let busy = self.busy;
+        let busy = !matches!(self.pending, Pending::Nothing);
+        let signing_in = matches!(self.pending, Pending::Password);
+        let asking = matches!(self.pending, Pending::Code);
         let field = |label, input, cx: &App| text_field(label, input, busy, cx);
         let server = self.server.read(cx).value();
         let unencrypted = !server.trim().is_empty()
@@ -250,15 +259,15 @@ impl Render for LoginView {
                 .gap(gap::group())
                 .child(brand_hero("Sign in to your Jellyfin server", cx))
                 .child(panel(cx).map(|this| {
-                    match &self.quick_connect {
-                        Some(quick_connect) => this
+                    match &self.pending {
+                        Pending::Approval(code) => this
                             .items_center()
                             .gap(gap::item())
                             .child(caption(
                                 "Enter this code on a device you're signed in on",
                                 cx,
                             ))
-                            .child(title(quick_connect.code.clone()))
+                            .child(title(code.clone()))
                             .child(caption("Waiting for approval\u{2026}", cx))
                             .children(self.error.clone().map(|error| error_text(error, cx)))
                             .child(
@@ -268,7 +277,7 @@ impl Render for LoginView {
                                         cx.listener(|this, _, _, cx| this.quick_connect_cancel(cx)),
                                     ),
                             ),
-                        None => this
+                        _ => this
                             .child(field("Server address", &self.server, cx))
                             .when(unencrypted, |this| {
                                 this.child(caption(
@@ -282,7 +291,7 @@ impl Render for LoginView {
                                         let picked = user.clone();
                                         outline_button(("user", i), user.name.clone(), cx)
                                             .sm()
-                                            .disabled(self.busy)
+                                            .disabled(busy)
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.pick_user(&picked, window, cx)
                                             }))
@@ -296,8 +305,8 @@ impl Render for LoginView {
                                 primary_button("sign-in", "Sign in")
                                     .lg()
                                     .mt(gap::item())
-                                    .loading(self.busy)
-                                    .disabled(self.busy)
+                                    .loading(signing_in)
+                                    .disabled(busy)
                                     .on_click(
                                         cx.listener(|this, _, window, cx| this.submit(window, cx)),
                                     ),
@@ -305,13 +314,79 @@ impl Render for LoginView {
                             .child(
                                 outline_button("quick-connect", "Sign in with Quick Connect", cx)
                                     .lg()
-                                    .disabled(self.busy)
+                                    .loading(asking)
+                                    .disabled(busy)
                                     .on_click(
                                         cx.listener(|this, _, _, cx| this.quick_connect_start(cx)),
                                     ),
-                            ),
+                            )
+                            // a slow server can be given up on before there is a code
+                            .when(asking, |this| {
+                                this.child(
+                                    outline_button("quick-connect-stop", "Cancel", cx).on_click(
+                                        cx.listener(|this, _, _, cx| this.quick_connect_cancel(cx)),
+                                    ),
+                                )
+                            }),
                     }
                 })),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::component::Root;
+    use gpui_kit::http_client::{AsyncBody, FakeHttpClient, Response};
+    use gpui_kit::{AppContext as _, TestAppContext};
+
+    use super::{LoginView, Pending, QUICK_CONNECT_POLL_EVERY, QUICK_CONNECT_POLLS};
+
+    #[gpui_kit::test]
+    fn quick_connect_can_be_dropped_and_gives_up_on_an_old_code(cx: &mut TestAppContext) {
+        let http = FakeHttpClient::create(|_| {
+            let body = r#"{"Authenticated":false,"Secret":"s","Code":"123456"}"#;
+            async move { Ok(Response::builder().body(AsyncBody::from(body.to_string()))?) }
+        });
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(&crate::config::unloadable(), cx);
+            cx.set_http_client(http);
+        });
+        let mut login = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| LoginView::new("device".into(), window, cx));
+            login = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let login = login.expect("the window builds its view");
+        cx.update(|window, cx| {
+            let server = login.read(cx).server.clone();
+            server.update(cx, |input, cx| input.set_value("jf.test", window, cx));
+        });
+
+        // dropped before the code arrives, which then changes nothing
+        login.update(cx, |login, cx| {
+            login.quick_connect_start(cx);
+            login.quick_connect_cancel(cx);
+        });
+        cx.run_until_parked();
+        login.read_with(cx, |login, _| {
+            assert!(matches!(login.pending, Pending::Nothing));
+        });
+
+        login.update(cx, |login, cx| login.quick_connect_start(cx));
+        cx.run_until_parked();
+        login.read_with(cx, |login, _| {
+            assert!(matches!(login.pending, Pending::Approval(_)));
+        });
+        for _ in 0..QUICK_CONNECT_POLLS {
+            cx.executor().advance_clock(QUICK_CONNECT_POLL_EVERY);
+            cx.run_until_parked();
+        }
+        login.read_with(cx, |login, _| {
+            assert!(matches!(login.pending, Pending::Nothing));
+            assert!(login.error.is_some());
+        });
     }
 }

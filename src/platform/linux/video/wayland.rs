@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 use khronos_egl as egl;
 use libmpv_sys::{mpv_render_context, mpv_render_param_type_MPV_RENDER_PARAM_WL_DISPLAY};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
-use wayland_backend::client::{Backend, ObjectId};
+use wayland_backend::client::{Backend, ObjectId, WaylandError};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_region::WlRegion;
@@ -128,7 +128,17 @@ impl Surface {
             &parent,
             &self._queue.handle(),
         );
-        self.conn.flush().map_err(|e| e.to_string())
+        // the surface has moved; an `Err` here would tell the caller it had not
+        match self.conn.flush() {
+            // the socket is full: queued, and sent by a later flush
+            Err(WaylandError::Io(err)) if err.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
+            // the connection is gone, and every window with it
+            Err(err) => {
+                crate::log::write(&format!("video surface flush failed: {err}"));
+                Ok(())
+            }
+            Ok(()) => Ok(()),
+        }
     }
 }
 

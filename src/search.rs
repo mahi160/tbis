@@ -14,9 +14,10 @@ use crate::components::layout::{card_grid, centered, poster_columns, scroll_page
 use crate::components::list::{recent_list, stack};
 use crate::components::section::section;
 use crate::components::status::{Status, empty_panel, error_banner, inline_status};
+use crate::config::HideSpoilers;
 use crate::design::{gap, page};
 use crate::freshness::Freshness;
-use crate::jellyfin::{Api, Item, Kind, UserDataChange, apply_user_data_shared};
+use crate::jellyfin::{Api, Item, Kind, UserDataChange, apply_user_data_shared, blurred};
 use crate::library::LibraryView;
 use crate::nav::Nav;
 
@@ -54,6 +55,9 @@ enum Fetch {
 struct Category {
     items: Vec<Rc<Item>>,
     fetch: Fetch,
+    /// The items predate a change: the next answer, a retry's too, replaces them
+    /// instead of adding to local matches.
+    stale: bool,
     /// Kept with the category so a new query, which replaces it, cancels the retry.
     retry: Option<Task<()>>,
 }
@@ -68,11 +72,11 @@ struct Browse {
 
 impl Category {
     /// A failure keeps the items already shown.
-    fn accept(&mut self, response: anyhow::Result<Vec<Item>>, replace: bool) {
+    fn accept(&mut self, response: anyhow::Result<Vec<Item>>) {
         match response {
             Ok(server) => {
                 let server = server.into_iter().map(Rc::new).collect();
-                self.items = if replace {
+                self.items = if std::mem::take(&mut self.stale) {
                     server
                 } else {
                     merge(std::mem::take(&mut self.items), server)
@@ -165,9 +169,9 @@ impl SearchView {
         self.categories = [movies, series, Vec::new()].map(|items| Category {
             items,
             fetch: Fetch::Pending,
-            retry: None,
+            ..Default::default()
         });
-        self.load(query, false, cx);
+        self.load(query, cx);
     }
 
     pub fn mark_stale(&mut self) {
@@ -182,15 +186,15 @@ impl SearchView {
                 for category in &mut self.categories {
                     category.fetch = Fetch::Pending;
                     category.retry = None;
+                    category.stale = true;
                 }
-                self.load(self.query.clone(), true, cx);
+                self.load(self.query.clone(), cx);
             }
         }
     }
 
-    /// Asks for all three categories. `replace`: the answers drop what they no longer
-    /// list, instead of adding to the local matches.
-    fn load(&mut self, query: String, replace: bool, cx: &mut Context<Self>) {
+    /// Asks for all three categories.
+    fn load(&mut self, query: String, cx: &mut Context<Self>) {
         self.pending_user_data.clear();
         let api = self.api.clone();
         self._search = cx.spawn(async move |this, cx| {
@@ -198,7 +202,7 @@ impl SearchView {
             // one task, so a newer query drops all three; each lands as it answers
             let fetch = |ix| {
                 let (this, api, query) = (this.clone(), api.clone(), query.clone());
-                Self::request(this, api, query, ix, replace, cx.clone())
+                Self::request(this, api, query, ix, cx.clone())
             };
             futures::join!(fetch(0), fetch(1), fetch(2));
         });
@@ -206,17 +210,10 @@ impl SearchView {
     }
 
     /// Asks the server for category `ix` and applies the answer.
-    async fn request(
-        this: WeakEntity<Self>,
-        api: Api,
-        query: String,
-        ix: usize,
-        replace: bool,
-        mut cx: AsyncApp,
-    ) {
+    async fn request(this: WeakEntity<Self>, api: Api, query: String, ix: usize, mut cx: AsyncApp) {
         let response = api.search(&query, KINDS[ix], PER_KIND).await;
         this.update(&mut cx, |this, cx| {
-            this.categories[ix].accept(response, replace);
+            this.categories[ix].accept(response);
             this.categories[ix].apply_user_data(&this.pending_user_data);
             cx.notify();
         })
@@ -235,7 +232,7 @@ impl SearchView {
         category.fetch = Fetch::Retrying(error.clone());
         let (api, query) = (self.api.clone(), self.query.clone());
         category.retry = Some(cx.spawn(async move |this, cx| {
-            Self::request(this, api, query, ix, false, cx.clone()).await;
+            Self::request(this, api, query, ix, cx.clone()).await;
         }));
         cx.notify();
     }
@@ -281,9 +278,7 @@ impl SearchView {
                 cx.notify();
             }
             Key::Open => cx.emit(Nav::Open(Item::clone(&items[at]))),
-            // Episode results only open
-            Key::Play if KINDS[ix] != Kind::Episode => cx.emit(Nav::Play(Item::clone(&items[at]))),
-            Key::Play => {}
+            Key::Play => cx.emit(Nav::Play(Item::clone(&items[at]))),
         }
     }
 
@@ -421,8 +416,14 @@ impl SearchView {
         let focused = self
             .cursor_index(ix)
             .filter(|_| self.browse[ix].cursor.shown(window));
+        let spoilers = *cx.global::<HideSpoilers>();
         let mut rows = Vec::with_capacity(items.len());
         for (at, item) in items.iter().enumerate() {
+            let spoiler = spoilers.hides(item);
+            let still = self
+                .api
+                .poster_url(item)
+                .map(|url| if spoiler { blurred(&url) } else { url });
             // an Episode result has no play button
             let [open, _] = browse::picks(
                 move |this: &mut Self| &mut this.browse[ix].cursor,
@@ -432,7 +433,7 @@ impl SearchView {
             );
             rows.push(episode_result(
                 item.id.clone(),
-                self.api.poster_url(item),
+                still,
                 item.series_name.clone().unwrap_or_default(),
                 item.episode_label(),
                 focused == Some(at),
@@ -557,13 +558,150 @@ impl Render for SearchView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Category, Fetch, Item, merge};
+    use super::{Category, DEBOUNCE, Fetch, Item, Key, SearchView, merge};
+    use crate::config::{HideSpoilers, LibraryGrouping};
+    use crate::jellyfin::{Api, Kind, Session, Sort};
+    use crate::library::LibraryView;
+    use crate::nav::Nav;
+    use gpui_kit::component::Root;
+    use gpui_kit::http_client::{AsyncBody, FakeHttpClient, Response};
+    use gpui_kit::{AppContext as _, Entity, TestAppContext};
     use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
 
     fn item(id: &str) -> Rc<Item> {
         let mut item = Item::default();
         item.id = id.into();
         Rc::new(item)
+    }
+
+    /// A Search page over a server matching the Movies named in `found`; `None` fails it.
+    fn open(found: &Found, cx: &mut TestAppContext) -> Entity<SearchView> {
+        let answers = found.clone();
+        let http = FakeHttpClient::create(move |request| {
+            let movies = request.uri().query().unwrap().contains("=Movie");
+            let ids = answers.lock().unwrap().clone();
+            async move {
+                let (status, items) = match ids {
+                    Some(ids) if movies => (200, ids),
+                    Some(_) => (200, Vec::new()),
+                    None => (500, Vec::new()),
+                };
+                let items: Vec<_> = (items.iter())
+                    .map(|id| serde_json::json!({"Id": id, "Name": id}))
+                    .collect();
+                let body = serde_json::json!({ "Items": items }).to_string();
+                let body = AsyncBody::from(body);
+                Ok(Response::builder().status(status).body(body)?)
+            }
+        });
+        let session = Session {
+            server: "http://jellyfin.test".into(),
+            user_id: "u".into(),
+            user_name: "test".into(),
+            token: "tok".into(),
+        };
+        let (expired, _) = futures::channel::mpsc::unbounded();
+        let server = session.server.clone();
+        let api = Api::new(http, session, server, "device".into(), expired);
+        cx.new(|cx| {
+            let local = [Kind::Movie, Kind::Series].map(|kind| {
+                let grouping = LibraryGrouping::default();
+                cx.new(|cx| LibraryView::new(kind, api.clone(), Sort::default(), grouping, cx))
+            });
+            SearchView::new(api.clone(), local, Vec::new(), cx)
+        })
+    }
+
+    type Found = Arc<Mutex<Option<Vec<&'static str>>>>;
+
+    #[gpui_kit::test]
+    fn an_unwatched_episode_result_asks_only_for_a_blurred_still(cx: &mut TestAppContext) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let http = FakeHttpClient::create(move |request| {
+            seen.lock().unwrap().push(request.uri().to_string());
+            async { Ok(Response::builder().body(AsyncBody::empty())?) }
+        });
+        let config = crate::config::unloadable();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(&config, cx);
+            cx.set_http_client(http);
+            cx.set_global(HideSpoilers(true));
+        });
+        let view = open(&Found::default(), cx);
+        let episode: Item = serde_json::from_value(serde_json::json!({
+            "Id": "e", "Name": "Twist", "Type": "Episode", "ImageTags": {"Primary": "still"},
+        }))
+        .unwrap();
+        view.update(cx, |view, _| {
+            view.categories[2].items = vec![Rc::new(episode)];
+        });
+        let (_, cx) = cx.add_window_view(|window, cx| Root::new(view, window, cx));
+        cx.run_until_parked();
+        let asked = asked.lock().unwrap();
+        assert!(!asked.is_empty());
+        assert!(asked.iter().all(|url| url.contains("&blur=")), "{asked:?}");
+    }
+
+    #[gpui_kit::test]
+    fn space_plays_an_episode_result_and_enter_opens_it(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let view = open(&Found::default(), cx);
+        view.update(cx, |view, _| view.categories[2].items = vec![item("e")]);
+        let navs = Arc::new(Mutex::new(Vec::new()));
+        let seen = navs.clone();
+        cx.update(|cx| {
+            cx.subscribe(&view, move |_, nav: &Nav, _| {
+                seen.lock().unwrap().push(match nav {
+                    Nav::Open(item) => format!("open:{}", item.id),
+                    Nav::Play(item) => format!("play:{}", item.id),
+                    _ => "other".into(),
+                });
+            })
+            .detach();
+        });
+        let cx = cx.add_empty_window();
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.key(2, Key::Play, window, cx);
+                view.key(2, Key::Open, window, cx);
+            })
+        });
+        assert_eq!(*navs.lock().unwrap(), ["play:e", "open:e"]);
+    }
+
+    #[gpui_kit::test]
+    fn retrying_a_failed_refresh_still_drops_removed_results(cx: &mut TestAppContext) {
+        let found: Found = Arc::new(Mutex::new(Some(vec!["a", "b"])));
+        let view = open(&found, cx);
+        let settle = |cx: &mut TestAppContext| {
+            cx.executor().advance_clock(DEBOUNCE);
+            cx.run_until_parked();
+        };
+        let movies = |cx: &mut TestAppContext| {
+            view.read_with(cx, |view, _| {
+                let items = view.categories[0].items.iter();
+                items.map(|item| item.id.clone()).collect::<Vec<_>>()
+            })
+        };
+        view.update(cx, |view, cx| view.set_query("show", cx));
+        settle(cx);
+        assert_eq!(movies(cx), ["a", "b"]);
+
+        for after in [vec!["b"], Vec::new()] {
+            *found.lock().unwrap() = None;
+            view.update(cx, |view, cx| {
+                view.mark_stale();
+                view.refresh_if_stale(cx);
+            });
+            settle(cx);
+            *found.lock().unwrap() = Some(after.clone());
+            view.update(cx, |view, cx| view.retry(0, cx));
+            cx.run_until_parked();
+            assert_eq!(movies(cx), after);
+        }
     }
 
     #[test]
@@ -615,13 +753,13 @@ mod tests {
         let mut category = Category {
             items: vec![item("local")],
             fetch: Fetch::Pending,
-            retry: None,
+            ..Default::default()
         };
-        category.accept(Err(anyhow::anyhow!("offline")), false);
+        category.accept(Err(anyhow::anyhow!("offline")));
         assert_eq!(ids(&category.items), ["local"]);
         assert!(matches!(&category.fetch, Fetch::Failed(e) if e.contains("offline")));
 
-        category.accept(Ok(vec![Item::clone(&item("server"))]), false);
+        category.accept(Ok(vec![Item::clone(&item("server"))]));
         assert_eq!(ids(&category.items), ["local", "server"]);
         assert!(matches!(category.fetch, Fetch::Done));
     }
@@ -630,9 +768,9 @@ mod tests {
     fn a_category_with_nothing_is_shown_only_while_it_has_an_error() {
         let mut category = Category::default();
         assert!(!category.is_shown());
-        category.accept(Err(anyhow::anyhow!("offline")), false);
+        category.accept(Err(anyhow::anyhow!("offline")));
         assert!(category.is_shown());
-        category.accept(Ok(Vec::new()), false);
+        category.accept(Ok(Vec::new()));
         assert!(!category.is_shown());
     }
 }

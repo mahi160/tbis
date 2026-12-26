@@ -78,7 +78,13 @@ impl Element for CachedImages {
         cx: &mut App,
     ) {
         self.inner
-            .paint(id, inspector_id, bounds, layout, prepaint, window, cx)
+            .paint(id, inspector_id, bounds, layout, prepaint, window, cx);
+        // loads finish after the miss that started them, and may be the last miss
+        self.cache.update(cx, |cache, cx| {
+            if cache.unsettled {
+                cache.evict(window, cx);
+            }
+        });
     }
 }
 
@@ -104,6 +110,8 @@ pub struct LruImages {
     pass_start: u64,
     /// `pass_start` of the pass before: what was drawn since is still on screen.
     on_screen: u64,
+    /// Loads are still running or the images are over budget, so each pass looks again.
+    unsettled: bool,
     images: HashMap<u64, (ImageCacheItem, u64)>,
 }
 
@@ -115,6 +123,7 @@ impl LruImages {
             clock: 0,
             pass_start: 0,
             on_screen: 0,
+            unsettled: false,
             images: HashMap::new(),
         }
     }
@@ -136,16 +145,24 @@ impl LruImages {
         self.images
             .retain(|_, (item, used)| *used > kept || !matches!(item.get(), Some(Err(_))));
         let mut total = 0;
+        let mut loading = false;
         let mut idle = Vec::new();
         for (key, (item, used)) in &self.images {
-            let Some(Ok(image)) = item.get() else {
-                continue;
-            };
-            let size = decoded_bytes(&image);
-            total += size;
-            if *used <= kept {
-                idle.push((*used, *key, size));
+            match item.get() {
+                None => loading = true,
+                Some(Err(_)) => {}
+                Some(Ok(image)) => {
+                    let size = decoded_bytes(&image);
+                    total += size;
+                    if *used <= kept {
+                        idle.push((*used, *key, size));
+                    }
+                }
             }
+        }
+        if total <= self.budget {
+            self.unsettled = loading;
+            return;
         }
         idle.sort_unstable();
         for (_, key, size) in idle {
@@ -159,6 +176,7 @@ impl LruImages {
                 total -= size;
             }
         }
+        self.unsettled = loading || total > self.budget;
     }
 }
 
@@ -188,6 +206,7 @@ impl ImageCache for LruImages {
         let item = ImageCacheItem::new(resource, cx);
         let result = item.use_image(window);
         self.images.insert(key, (item, self.clock));
+        self.unsettled = true;
         result
     }
 }
@@ -268,14 +287,59 @@ mod tests {
             show(format!("https://jf/{page}").into());
         }
 
-        // `c` stayed, being recently drawn; `a` and `b` had made way and came back; the
-        // failure, long off screen, is tried again
+        // `c` stayed while recently drawn; `a` and `b` had made way and came back; once
+        // `d` loaded over the budget `c`, drawn before `a`, went without waiting for
+        // another miss; the failure, long off screen, is tried again
         assert_eq!(
             *fetched.lock().unwrap(),
             [
-                "/a", "/b", "/c", "/d", "/a", "/broken", "/d", "/b", "/broken"
+                "/a", "/b", "/c", "/d", "/a", "/broken", "/d", "/c", "/b", "/broken"
             ]
         );
+    }
+
+    /// Draws the first `count` of four images.
+    struct Row {
+        images: Entity<LruImages>,
+        count: usize,
+    }
+
+    impl Render for Row {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let images = (["a", "b", "c", "d"].into_iter().take(self.count))
+                .map(|name| img(format!("https://jf/{name}")).size(rems(1.)));
+            cached_images(&self.images, div().children(images).size_full()).size_full()
+        }
+    }
+
+    #[gpui_kit::test]
+    fn loads_that_finish_together_are_trimmed_without_another_miss(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_http_client(FakeHttpClient::create(|_| async {
+                Ok(Response::builder().body(PIXEL.to_vec().into())?)
+            }))
+        });
+        let (view, cx) = cx.add_window_view(|_, cx| Row {
+            // room for two
+            images: cx.new(|cx| LruImages::new(8, cx)),
+            count: 4,
+        });
+        cx.run_until_parked();
+        // all on screen, so all kept
+        let held = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, cx| view.images.read(cx).images.len())
+        };
+        assert_eq!(held(cx), 4);
+
+        // nothing left to fetch: a page showing only what is cached
+        for _ in 0..3 {
+            view.update(cx, |view, cx| {
+                view.count = 1;
+                cx.notify();
+            });
+            cx.run_until_parked();
+        }
+        assert_eq!(held(cx), 2);
     }
 
     #[gpui_kit::test]

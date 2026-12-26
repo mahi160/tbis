@@ -127,6 +127,19 @@ async fn send(
     Ok(response)
 }
 
+/// Whether asking again could answer differently: a transport failure or a busy
+/// server, not a refusal or a response too large to accept.
+pub fn is_transient(err: &anyhow::Error) -> bool {
+    if err.is::<SessionExpired>() {
+        return false;
+    }
+    if let Some(HttpStatus(status)) = err.downcast_ref() {
+        return matches!(status, 408 | 429) || *status >= 500;
+    }
+    (err.downcast_ref::<std::io::Error>())
+        .is_none_or(|err| err.kind() != std::io::ErrorKind::InvalidData)
+}
+
 /// Non-success status from the server.
 #[derive(Debug)]
 struct HttpStatus(u16);
@@ -155,8 +168,11 @@ impl std::error::Error for SessionExpired {}
 pub(crate) mod tests {
     use super::{Api, Session, is_unencrypted_remote, normalize_server};
     use std::io::{BufRead as _, BufReader, Read as _, Write as _};
-    use std::net::TcpListener;
+    use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread::JoinHandle;
+    use std::time::{Duration, Instant};
 
     #[derive(Clone)]
     pub(crate) struct Request {
@@ -180,38 +196,99 @@ pub(crate) mod tests {
         }
     }
 
+    /// How long the server waits on a silent client, and a drop on its handler.
+    const PATIENCE: Duration = Duration::from_secs(5);
+
+    /// A running scripted server; reads as its URL. Dropping it stops the thread, and a
+    /// panic in its handler fails the test then.
+    pub(crate) struct Server {
+        url: String,
+        address: SocketAddr,
+        stopping: Arc<AtomicBool>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl std::ops::Deref for Server {
+        type Target = str;
+
+        fn deref(&self) -> &str {
+            &self.url
+        }
+    }
+
+    impl std::fmt::Display for Server {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.url)
+        }
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let Some(thread) = self.thread.take() else {
+                return;
+            };
+            self.stopping.store(true, Ordering::SeqCst);
+            // wakes `accept`
+            drop(TcpStream::connect(self.address));
+            let deadline = Instant::now() + PATIENCE;
+            while !thread.is_finished() {
+                if Instant::now() >= deadline {
+                    assert!(std::thread::panicking(), "a handler never returned");
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if let Err(panic) = thread.join()
+                && !std::thread::panicking()
+            {
+                std::panic::resume_unwind(panic);
+            }
+        }
+    }
+
+    /// Reads one request; `None` when the client went away or said nothing.
+    fn read_request(reader: &mut BufReader<TcpStream>) -> Option<Request> {
+        let (mut head, mut line, mut length) = (String::new(), String::new(), 0);
+        while reader.read_line(&mut line).ok()? > 2 {
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().ok()?;
+            }
+            head.push_str(&line);
+            line.clear();
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).ok()?;
+        let mut words = head.split_whitespace().map(String::from);
+        let (method, target) = (words.next()?, words.next()?);
+        Some(Request {
+            head,
+            method,
+            target,
+            body: String::from_utf8(body).ok()?,
+        })
+    }
+
     /// Serves one request at a time with `answer`'s status and body, a redirect's body
-    /// being its `Location`; returns its URL.
+    /// being its `Location`.
     pub(crate) fn scripted_server(
         mut answer: impl FnMut(&Request) -> (u16, String) + Send + 'static,
-    ) -> String {
+    ) -> Server {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        std::thread::spawn(move || {
+        let address = listener.local_addr().unwrap();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stop = stopping.clone();
+        let thread = std::thread::spawn(move || {
             for stream in listener.incoming() {
-                let mut reader = BufReader::new(stream.unwrap());
-                let (mut head, mut line, mut length) = (String::new(), String::new(), 0);
-                while reader.read_line(&mut line).unwrap() > 2 {
-                    if let Some((name, value)) = line.split_once(':')
-                        && name.eq_ignore_ascii_case("content-length")
-                    {
-                        length = value.trim().parse().unwrap();
-                    }
-                    head.push_str(&line);
-                    line.clear();
+                if stop.load(Ordering::SeqCst) {
+                    break;
                 }
-                let mut body = vec![0; length];
-                reader.read_exact(&mut body).unwrap();
-                let mut words = head.split_whitespace().map(String::from);
-                let (method, target) = (
-                    words.next().unwrap_or_default(),
-                    words.next().unwrap_or_default(),
-                );
-                let request = Request {
-                    head,
-                    method,
-                    target,
-                    body: String::from_utf8(body).unwrap(),
+                let stream = stream.unwrap();
+                stream.set_read_timeout(Some(PATIENCE)).unwrap();
+                let mut reader = BufReader::new(stream);
+                let Some(request) = read_request(&mut reader) else {
+                    continue;
                 };
                 let (status, mut body) = answer(&request);
                 let mut location = String::new();
@@ -223,10 +300,40 @@ pub(crate) mod tests {
                     "HTTP/1.1 {status} Test\r\n{location}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
-                reader.get_mut().write_all(response.as_bytes()).unwrap();
+                // a client that stopped waiting is not the test's failure
+                let _ = reader.get_mut().write_all(response.as_bytes());
             }
         });
-        url
+        Server {
+            url: format!("http://{address}"),
+            address,
+            stopping,
+            thread: Some(thread),
+        }
+    }
+
+    #[test]
+    fn a_scripted_server_stops_when_dropped_and_fails_its_test() {
+        use futures::executor::block_on;
+        let http = Arc::new(crate::http_client());
+        let ask = |url: &str| {
+            let request = gpui_kit::http_client::Request::builder()
+                .uri(url)
+                .body(gpui_kit::http_client::AsyncBody::empty())
+                .unwrap();
+            block_on(gpui_kit::http_client::HttpClient::send(&*http, request))
+        };
+
+        let server = scripted_server(|_| (200, String::new()));
+        assert!(ask(&server).is_ok());
+        let address = server.address;
+        drop(server);
+        assert!(TcpStream::connect(address).is_err(), "still listening");
+
+        let failing = scripted_server(|_| panic!("unexpected request"));
+        assert!(ask(&failing).is_err());
+        let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(failing)));
+        assert!(dropped.is_err(), "the handler's panic was swallowed");
     }
 
     /// A signed-in client for `server`, and its session-expiry signal.
@@ -244,8 +351,8 @@ pub(crate) mod tests {
     }
 
     /// Minimal fake Jellyfin: accepts password "right", or empty for passwordless "guest".
-    pub(super) fn fake_server() -> String {
-        let url = scripted_server(|request| {
+    pub(super) fn fake_server() -> Server {
+        let mut server = scripted_server(|request| {
             let (head, body) = (&request.head, &request.body);
             let (status, body) = if head.starts_with("GET /System/Info/Public") {
                 (200, r#"{"Version":"10.10.0"}"#)
@@ -273,7 +380,9 @@ pub(crate) mod tests {
             };
             (status, body.to_string())
         });
-        format!("{}/", url.trim_start_matches("http://"))
+        // as typed in the sign-in form: no scheme, a trailing slash
+        server.url = format!("{}/", server.url.trim_start_matches("http://"));
+        server
     }
 
     #[test]

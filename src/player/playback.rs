@@ -35,7 +35,7 @@ const QUIT_END_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(super) struct TimeOverlays {
     segment: Option<SegmentKind>,
-    up_next_left: Option<u64>,
+    pub(super) up_next_left: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -110,6 +110,8 @@ pub(super) struct Playback {
     stalls: Stalls,
     /// The conversion's subtitle being fetched, by stream index; dropping it cancels.
     pub(super) fetching: Option<(i64, Task<()>)>,
+    /// Numbers the fetches of this load; only the latest one's failure counts.
+    pub(super) fetch_request: u32,
     /// Reading the stream warned or failed at some point during this load.
     read_failed: bool,
     pub(super) finished: bool,
@@ -156,6 +158,7 @@ impl Playback {
             mpv_tracks: Vec::new(),
             stalls: Stalls::default(),
             fetching: None,
+            fetch_request: 0,
             read_failed: false,
             finished: false,
             time: 0.,
@@ -286,7 +289,7 @@ impl PlayerView {
                 }
                 self.add_external_subtitles(cx);
             }
-            FileEvent::SubtitleAdded(result) => self.subtitle_added(result, cx),
+            FileEvent::SubtitleAdded(purpose, result) => self.subtitle_added(purpose, result, cx),
             FileEvent::ReadFailed => {
                 self.playback.read_failed = true;
                 return;
@@ -435,7 +438,7 @@ impl PlayerView {
 
     /// What the time-driven overlays show: the skip button's segment and the up-next
     /// card's whole-second countdown.
-    fn time_overlays(&self) -> TimeOverlays {
+    pub(super) fn time_overlays(&self) -> TimeOverlays {
         TimeOverlays {
             segment: self.active_segment().map(|s| s.kind),
             up_next_left: self
@@ -444,15 +447,12 @@ impl PlayerView {
         }
     }
 
-    /// Next Episode while its card should show: last 30s, not cancelled, not in PiP.
+    /// Next Episode while it is on offer: last 30s and not cancelled. Whichever window
+    /// has the video shows the card.
     pub(super) fn up_next(&self) -> Option<&Item> {
         let near_end = self.playback.duration > 0.
             && self.playback.duration - self.playback.time <= UP_NEXT_AT;
-        if near_end
-            && !self.playback.about.next_cancelled
-            && self.playback.error.is_none()
-            && self.pip.is_none()
-        {
+        if near_end && !self.playback.about.next_cancelled && self.playback.error.is_none() {
             self.playback.about.next.as_ref()
         } else {
             None

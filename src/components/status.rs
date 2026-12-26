@@ -283,6 +283,27 @@ pub fn error_banner(error: SharedString, retry: OnClick, loading: bool, cx: &App
         )
 }
 
+/// `error_banner` for a file changed both here and outside: neither copy is replaced
+/// without saying which.
+pub fn conflict_banner(error: SharedString, keep: OnClick, replace: OnClick, cx: &App) -> Div {
+    h_flex()
+        .gap(gap::item())
+        .items_center()
+        .text_size(text::body())
+        .text_color(color::danger(cx))
+        .child(LiveRegion::new("conflict-banner", error))
+        .child(
+            ghost_button("banner-keep", "Keep file", cx)
+                .xs()
+                .on_click(keep),
+        )
+        .child(
+            ghost_button("banner-replace", "Replace file", cx)
+                .xs()
+                .on_click(replace),
+        )
+}
+
 /// Inline status line for a screen that keeps its other content up while this shows:
 /// the error in `danger`, else a muted message (e.g. "Loading…", "No episodes").
 pub fn inline_status(status: Option<Status>, cx: &App) -> Option<AnyElement> {

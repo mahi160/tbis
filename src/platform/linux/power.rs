@@ -5,7 +5,7 @@
 //! D-Bus runs on a worker thread, so a slow or missing session bus never stalls the UI.
 //! The inhibit belongs to that thread's bus connection: it ends on drop, and on a crash.
 
-use std::sync::mpsc;
+use std::sync::{Once, mpsc};
 
 use zbus::blocking::Connection;
 
@@ -22,26 +22,39 @@ impl Awake {
     pub fn new() -> Self {
         let (release, released) = mpsc::channel();
         std::thread::spawn(move || {
-            let Ok(bus) = Connection::session() else {
-                return;
-            };
-            let cookie = bus
-                .call_method(
-                    Some(NAME),
-                    PATH,
-                    Some(NAME),
-                    "Inhibit",
-                    &("tbis", "Playing video"),
-                )
-                .and_then(|reply| reply.body().deserialize::<u32>());
-            let Ok(cookie) = cookie else {
-                return;
+            let inhibited = Connection::session().and_then(|bus| {
+                let cookie = bus
+                    .call_method(
+                        Some(NAME),
+                        PATH,
+                        Some(NAME),
+                        "Inhibit",
+                        &("tbis", "Playing video"),
+                    )?
+                    .body()
+                    .deserialize::<u32>()?;
+                Ok((bus, cookie))
+            });
+            let (bus, cookie) = match inhibited {
+                Ok(inhibited) => inhibited,
+                Err(err) => {
+                    log_once(&err);
+                    return;
+                }
             };
             let _ = released.recv(); // Err once `Awake` is dropped
             let _ = bus.call_method(Some(NAME), PATH, Some(NAME), "UnInhibit", &(cookie,));
         });
         Self { _release: release }
     }
+}
+
+/// Said once: playback asks again at every resume.
+fn log_once(err: &zbus::Error) {
+    static SAID: Once = Once::new();
+    SAID.call_once(|| {
+        crate::log::write(&format!("the screen may sleep during playback: {err}"));
+    });
 }
 
 #[cfg(test)]

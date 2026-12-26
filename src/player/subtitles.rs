@@ -37,8 +37,10 @@ pub(super) fn wanted(
     let enabled = series
         .and_then(|p| p.subtitles_enabled)
         .or(preferred.subtitles_enabled)
-        .or(prefs.global.subtitles_enabled)
-        .unwrap_or(false);
+        .or(prefs.global.subtitles_enabled)?;
+    if !enabled {
+        return Some(None);
+    }
     // language from the same scope that decided subtitles are on
     let lang = series
         .and_then(|p| p.subtitle_lang.as_deref())
@@ -48,9 +50,7 @@ pub(super) fn wanted(
                 .and(preferred.subtitle_lang.as_deref())
         })
         .or(prefs.global.subtitle_lang.as_deref());
-    track_by_lang(tracks, TrackKind::Subtitle, lang)
-        .filter(|_| enabled)
-        .map(Some)
+    track_by_lang(tracks, TrackKind::Subtitle, lang).map(Some)
 }
 
 /// The stream index to have drawn into a conversion: the wanted track, else the
@@ -261,6 +261,36 @@ mod tests {
         };
         prefs.memory.insert("m".into(), choice);
         prefs
+    }
+
+    #[test]
+    fn an_off_preference_is_never_replaced_by_the_server_default() {
+        let mut item = item();
+        item.series_id = Some("s".into());
+        let lang = |enabled: Option<bool>| LanguagePref {
+            audio_lang: None,
+            subtitle_lang: enabled.map(|_| "ara".into()),
+            subtitles_enabled: enabled,
+        };
+        let scoped = |series: Option<bool>, learned: Option<bool>| TrackPrefs {
+            series: [("s".into(), lang(series))].into(),
+            global: lang(learned),
+            ..Default::default()
+        };
+        let burn =
+            |prefs: &TrackPrefs, preferred: Option<bool>| burn_in(&item, prefs, &lang(preferred));
+        // series, then Settings, then the last pick: off at any of them draws nothing
+        assert_eq!(burn(&scoped(Some(false), Some(true)), Some(true)), None);
+        assert_eq!(burn(&scoped(None, Some(true)), Some(false)), None);
+        assert_eq!(burn(&scoped(None, Some(false)), None), None);
+        // a wider scope's off loses to a narrower on
+        assert_eq!(burn(&scoped(Some(true), Some(false)), Some(false)), Some(3));
+        // no opinion anywhere leaves it to the server
+        assert_eq!(burn(&TrackPrefs::default(), None), Some(2));
+        // this item's own pick beats every off
+        let mut exact = picked(Some(2), "ara", false);
+        exact.global = lang(Some(false));
+        assert_eq!(burn(&exact, Some(false)), Some(3));
     }
 
     #[test]

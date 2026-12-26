@@ -3,7 +3,7 @@
 use super::*;
 use crate::components::image_cache::cached_images;
 use crate::components::layout::{grow, screen};
-use crate::components::status::error_banner;
+use crate::components::status::{conflict_banner, error_banner};
 use crate::design;
 use crate::shortcuts::ShowShortcuts;
 
@@ -51,17 +51,28 @@ impl AppView {
             }
         };
 
+        let conflicted = self.mpv_conf.read(cx).conflicted();
         let warning = self.mpv_conf.read(cx).error().map(|error| {
             let draft = self.mpv_conf.clone();
-            error_banner(
-                error,
-                Box::new(move |_, _, cx| {
+            let banner = if conflicted {
+                let other = draft.clone();
+                conflict_banner(
+                    error,
+                    Box::new(move |_, window, cx| {
+                        draft.update(cx, |draft, cx| draft.keep_file(window, cx));
+                    }),
+                    Box::new(move |_, _, cx| {
+                        other.update(cx, MpvConfigDraft::replace);
+                    }),
+                    cx,
+                )
+            } else {
+                let retry = Box::new(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                     draft.update(cx, MpvConfigDraft::retry);
-                }),
-                false,
-                cx,
-            )
-            .px(design::page())
+                });
+                error_banner(error, retry, false, cx)
+            };
+            banner.px(design::page())
         });
         screen(cx)
             .font_features(tabular_figures())

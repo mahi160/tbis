@@ -155,6 +155,10 @@ fn parse_color(value: &str) -> Result<String, String> {
     let [l, c, h] = parts[..] else {
         return Err(bad());
     };
+    // `NaN` and `inf` parse, and would clamp to some color
+    if !parts.iter().all(|part| part.is_finite()) {
+        return Err(bad());
+    }
     let rgb = Rgba::from(oklch(l, c, h));
     let byte = |x: f32| (x.clamp(0., 1.) * 255.).round() as u8;
     Ok(format!(
@@ -217,10 +221,17 @@ fn bundled(name: &str) -> Value {
     )
 }
 
+/// Longest custom theme read; a theme is a few KB.
+pub const MAX_CUSTOM_BYTES: usize = 256 * 1024;
+
 /// A pasted or imported theme (an object, or a theme file whose first theme is used),
 /// validated and completed: keys it leaves out come from the bundled default theme of
 /// its mode. Errs with a message for the user.
 pub fn parse_custom(json: &str) -> Result<Value, String> {
+    // before parsing: the editor checks on every keystroke and paste
+    if json.len() > MAX_CUSTOM_BYTES {
+        return Err("Too large for a theme".into());
+    }
     let value: Value =
         serde_json::from_str(json).map_err(|err| format!("Not valid JSON: {err}"))?;
     let file_themes = value.get("themes");
@@ -410,6 +421,19 @@ pub fn apply(name: &str, custom: Option<&str>, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_color_or_theme_out_of_bounds_is_refused() {
+        for color in ["oklch(NaN 0 0)", "oklch(0.5 inf 0)", "oklch(0.5 0.1 -inf)"] {
+            assert!(super::parse_color(color).is_err(), "{color}");
+        }
+        assert!(
+            super::parse_color("oklch(0.5 0.1 400)").is_ok(),
+            "hue wraps"
+        );
+        let huge = format!("{{}}{}", " ".repeat(super::MAX_CUSTOM_BYTES));
+        assert!(parse_custom(&huge).is_err());
+    }
+
     use super::{
         CONTRAST, CUSTOM, FILE, NAMES, ROLES, bundled, contrast, contrast_warnings, export, hex,
         parse_custom, resolve,

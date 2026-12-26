@@ -44,8 +44,9 @@ impl Settings {
 pub struct SettingsChanged(pub Settings);
 
 /// One device-wide draft, owned by the app rather than any Settings page.
-#[derive(Default)]
 pub(crate) struct MpvConfigDraft {
+    /// The user's mpv.conf.
+    path: std::path::PathBuf,
     editor: Option<WeakEntity<TextareaState>>,
     _edit: Option<Subscription>,
     // Keep the editor (including its latest text) alive even after navigation.
@@ -59,7 +60,26 @@ pub(crate) struct MpvConfigDraft {
     _write: Option<Task<()>>,
 }
 
+impl Default for MpvConfigDraft {
+    fn default() -> Self {
+        Self::at(mpv::user_config_path())
+    }
+}
+
 impl MpvConfigDraft {
+    fn at(path: std::path::PathBuf) -> Self {
+        Self {
+            path,
+            editor: None,
+            _edit: None,
+            pending: None,
+            base: String::new(),
+            changed: None,
+            error: None,
+            _write: None,
+        }
+    }
+
     fn editor(
         &mut self,
         window: &mut Window,
@@ -69,7 +89,7 @@ impl MpvConfigDraft {
         if let Some(editor) = &self.pending {
             return Ok(editor.clone());
         }
-        let text = mpv::user_config().map_err(|err| {
+        let text = mpv::user_config(&self.path).map_err(|err| {
             // an editor still alive must not save over a file that can't be read
             self.editor = None;
             self._edit = None;
@@ -77,7 +97,7 @@ impl MpvConfigDraft {
             SharedString::from(format!(
                 "Couldn't read {}: {err}. The file is left unchanged. Fix its \
                  permissions or save it as UTF-8 text, then reopen Settings.",
-                mpv::user_config_path().display()
+                self.path.display()
             ))
         })?;
         self.base = text.clone();
@@ -116,7 +136,7 @@ impl MpvConfigDraft {
         // Read, save and acknowledge in one foreground update. A timer never owns
         // a snapshot that could overwrite or acknowledge newer text.
         let text = editor.read(cx).value().to_string();
-        match mpv::save_user_config(&text, &self.base) {
+        match mpv::save_user_config(self.path.clone(), &text, &self.base) {
             Ok(()) => {
                 self.base = if text.trim().is_empty() {
                     String::new()
@@ -131,8 +151,8 @@ impl MpvConfigDraft {
                     mpv::SaveError::Changed(current) => {
                         crate::log::write("saving mpv.conf refused: changed outside tbis");
                         self.changed = Some(current);
-                        "mpv.conf was changed outside tbis, so your edits weren't saved. Retry \
-                         replaces the file with them; to keep the file, quit without saving."
+                        "mpv.conf was changed outside tbis, so your edits weren't saved. Keep \
+                         file copies your edits to the clipboard and drops them."
                             .into()
                     }
                     mpv::SaveError::Io(err) => {
@@ -150,12 +170,37 @@ impl MpvConfigDraft {
         self.pending.is_none()
     }
 
-    /// Saves again, at the user's request: after a refusal for an outside change, over it.
+    /// Whether the last save was refused for an outside change.
+    pub(crate) fn conflicted(&self) -> bool {
+        self.changed.is_some()
+    }
+
+    /// Saves again, at the user's request. Never over an outside change.
     pub(crate) fn retry(&mut self, cx: &mut Context<Self>) {
+        self.flush(cx);
+    }
+
+    /// Saves the edits over the outside change the user was told of; one made since is
+    /// refused like the first.
+    pub(crate) fn replace(&mut self, cx: &mut Context<Self>) {
         if let Some(current) = self.changed.take() {
             self.base = current;
         }
         self.flush(cx);
+    }
+
+    /// Drops the edits for what the file holds now, leaving them on the clipboard.
+    pub(crate) fn keep_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editor) = self.pending.take() {
+            let edits = editor.read(cx).value().to_string();
+            cx.write_to_clipboard(ClipboardItem::new_string(edits));
+            self._write = None;
+            // an open Settings page shows the file again
+            if let Err(err) = self.editor(window, cx) {
+                crate::log::write(&format!("reloading mpv.conf failed: {err}"));
+            }
+        }
+        self.clear_pending(cx);
     }
 
     pub(crate) fn clear_pending(&mut self, cx: &mut Context<Self>) {
@@ -710,9 +755,77 @@ impl Render for SettingsView {
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::component::Root;
+    use gpui_kit::component::input::TextareaState;
+    use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+
+    use super::MpvConfigDraft;
     use crate::config::{Config, Settings};
     use crate::theme;
     use serde_json::{Value, json};
+
+    fn type_into(editor: &Entity<TextareaState>, text: &str, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.set_value(text.to_string(), window, cx);
+                cx.emit(gpui_kit::component::input::InputEvent::Change);
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn an_outside_change_is_replaced_only_when_asked(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("tbis-draft-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("mpv.conf");
+        std::fs::write(&path, "mine=1").unwrap();
+        let file = || std::fs::read_to_string(&path).unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(&crate::config::unloadable(), cx);
+        });
+        let draft = cx.new(|_| MpvConfigDraft::at(path.clone()));
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|_| gpui_kit::Empty);
+            Root::new(view, window, cx)
+        });
+        let editor =
+            cx.update(|window, cx| draft.update(cx, |draft, cx| draft.editor(window, cx).unwrap()));
+
+        type_into(&editor, "mine=2", cx);
+        std::fs::write(&path, "theirs=1").unwrap();
+        cx.update(|_, cx| {
+            draft.update(cx, |draft, cx| {
+                assert!(!draft.flush(cx));
+                draft.retry(cx);
+                assert!(draft.conflicted(), "Retry never replaces");
+            });
+        });
+        assert_eq!(file(), "theirs=1");
+
+        // changed again after the user was told: refused like the first
+        std::fs::write(&path, "theirs=2").unwrap();
+        cx.update(|_, cx| draft.update(cx, |draft, cx| draft.replace(cx)));
+        assert_eq!(file(), "theirs=2");
+        cx.update(|_, cx| draft.update(cx, |draft, cx| draft.replace(cx)));
+        assert_eq!(file(), "mine=2");
+
+        type_into(&editor, "mine=3", cx);
+        std::fs::write(&path, "theirs=3").unwrap();
+        cx.update(|window, cx| {
+            draft.update(cx, |draft, cx| {
+                assert!(!draft.flush(cx));
+                draft.keep_file(window, cx);
+                assert!(!draft.conflicted() && draft.error().is_none());
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(file(), "theirs=3");
+        assert_eq!(editor.read_with(cx, |editor, _| editor.value()), "theirs=3");
+        let kept = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(kept.as_deref(), Some("mine=3"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     const SETTING_KEYS: [&str; 13] = [
         "language",

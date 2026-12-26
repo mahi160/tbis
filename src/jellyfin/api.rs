@@ -1,7 +1,8 @@
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use futures::channel::mpsc::UnboundedSender;
 use gpui_kit::http_client::{AsyncBody, HttpClient, Method, Request, Response, http};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -42,7 +43,12 @@ struct SegmentsResult {
 #[serde(rename_all = "PascalCase")]
 struct ItemsResult {
     items: Vec<Item>,
+    /// How many there are in all, which a page is only part of.
+    total_record_count: Option<usize>,
 }
+
+/// Items asked for at a time when the whole list is wanted.
+const PAGE: usize = 500;
 
 /// `/UserViews` entry: a Library, Live TV, Collections, a playlist folder, ...
 #[derive(Deserialize)]
@@ -147,11 +153,36 @@ impl Api {
         Ok(self.get::<ItemsResult>(path_and_query).await?.items)
     }
 
-    /// `get_items` for every item of a Library or of the watch history, whose size
-    /// nothing caps: no limit until real ones are measured.
+    /// `get_items` for every item of a Library or of the watch history, a page at a
+    /// time so that no answer is unbounded. All of them or an error: a list cut short
+    /// would look like a smaller Library.
     async fn get_collection(&self, path_and_query: &str) -> Result<Vec<Item>> {
-        let result: ItemsResult = self.get_within(path_and_query, u64::MAX).await?;
-        Ok(result.items)
+        let mut items = Vec::new();
+        let (mut ids, mut start) = (HashSet::new(), 0);
+        loop {
+            let path = format!("{path_and_query}&StartIndex={start}&Limit={PAGE}");
+            let page: ItemsResult = self.get(&path).await?;
+            let (sent, before) = (page.items.len(), items.len());
+            // one moved between pages comes twice
+            items.extend(
+                page.items
+                    .into_iter()
+                    .filter(|item| ids.insert(item.id.clone())),
+            );
+            start += sent;
+            // first: an ignored offset also counts up to the total
+            if sent > 0 && items.len() == before {
+                bail!("the server repeats a page of the list");
+            }
+            let complete = match page.total_record_count {
+                Some(total) => start >= total,
+                // a longer page means the limit was ignored: that was everything
+                None => sent != PAGE,
+            };
+            if sent == 0 || complete {
+                return Ok(items);
+            }
+        }
     }
 
     pub(super) async fn request(
@@ -338,7 +369,7 @@ impl Api {
     /// Every played Movie and Episode (no images), for Watch stats.
     pub async fn played_items(&self) -> Result<Vec<Item>> {
         let path = format!(
-            "/Items?userId={}&Recursive=true&IncludeItemTypes=Movie,Episode&Filters=IsPlayed&EnableImages=false",
+            "/Items?userId={}&Recursive=true&IncludeItemTypes=Movie,Episode&Filters=IsPlayed&EnableImages=false&SortBy=SortName",
             self.session.user_id
         );
         self.get_collection(&path).await
@@ -495,7 +526,7 @@ fn library_query(kind: Kind, sort: Sort, within: Option<&Library>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{UserViewsResult, embedded_text_subtitle, library_query, own_url};
-    use crate::jellyfin::tests::{api_for, fake_server};
+    use crate::jellyfin::tests::{Server, api_for, fake_server, scripted_server};
     use crate::jellyfin::types::StreamInfo;
     use crate::jellyfin::{
         Item, Kind, Library, Person, PlaybackItem, Segment, SegmentKind, SessionExpired, Sort,
@@ -593,7 +624,8 @@ mod tests {
 
     #[test]
     fn unauthorized_signals_session_expired() {
-        let server = format!("http://{}", fake_server().trim_end_matches('/'));
+        let fake = fake_server();
+        let server = format!("http://{}", fake.trim_end_matches('/'));
         let (api, mut rx) = api_for(&server);
         let get = |path| futures::executor::block_on(api.get::<serde_json::Value>(path));
 
@@ -624,7 +656,8 @@ mod tests {
 
     #[test]
     fn urls_follow_server_in_use() {
-        let in_use = format!("http://{}", fake_server().trim_end_matches('/'));
+        let fake = fake_server();
+        let in_use = format!("http://{}", fake.trim_end_matches('/'));
         let (mut api, _expired) = api_for(&in_use);
         // nothing listens here: a request built from the saved address fails
         api.session.server = "http://127.0.0.1:1".into();
@@ -673,5 +706,56 @@ mod tests {
         for url in urls {
             assert!(url.starts_with(&format!("{in_use}/")), "{url}");
         }
+    }
+
+    /// A server holding `held` items that answers pages of them, reporting a total
+    /// when `counted`; it ignores `StartIndex` when `stuck`.
+    fn paged_server(held: usize, counted: bool, stuck: bool) -> Server {
+        scripted_server(move |request| {
+            let asked = |name: &str| {
+                let value = request.target.split(name).nth(1).unwrap();
+                value.split('&').next().unwrap().parse::<usize>().unwrap()
+            };
+            let start = if stuck { 0 } else { asked("StartIndex=") };
+            let items: Vec<_> = (start..held.min(start + asked("Limit=")))
+                .map(|n| serde_json::json!({"Id": n.to_string(), "Name": "x"}))
+                .collect();
+            let mut body = serde_json::json!({"Items": items});
+            if counted {
+                body["TotalRecordCount"] = held.into();
+            }
+            (200, body.to_string())
+        })
+    }
+
+    #[test]
+    fn a_whole_list_is_every_page_of_it_or_an_error() {
+        let played = |server: &str| {
+            futures::executor::block_on(api_for(server).0.played_items())
+                .map(|items| items.into_iter().map(|item| item.id).collect::<Vec<_>>())
+        };
+        for held in [0, 3, super::PAGE, super::PAGE * 2 + 1] {
+            for counted in [true, false] {
+                let ids = played(&paged_server(held, counted, false)).unwrap();
+                let all: Vec<_> = (0..held).map(|n| n.to_string()).collect();
+                assert_eq!(ids, all, "{held} {counted}");
+            }
+        }
+        for counted in [true, false] {
+            let stuck = paged_server(super::PAGE * 2, counted, true);
+            assert!(played(&stuck).is_err(), "{counted}");
+        }
+        // the second page failing keeps nothing of the first
+        let pages = std::sync::atomic::AtomicUsize::new(0);
+        let server = scripted_server(move |_| {
+            if pages.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+                return (500, String::new());
+            }
+            let items: Vec<_> = (0..super::PAGE)
+                .map(|n| serde_json::json!({"Id": n.to_string(), "Name": "x"}))
+                .collect();
+            (200, serde_json::json!({"Items": items}).to_string())
+        });
+        assert!(played(&server).is_err());
     }
 }

@@ -21,6 +21,7 @@ use crate::search::{SearchEvent, SearchView};
 use crate::settings::{MpvConfigDraft, SettingsChanged, SettingsView};
 use crate::shortcuts;
 use crate::support_dir;
+use crate::user_data;
 use details::{DetailPage, Details, Placement};
 mod details;
 mod main_state;
@@ -123,6 +124,7 @@ pub struct AppView {
     _window_activation: Subscription,
     /// Update check or install in flight; replacing it cancels the old one.
     _update: Task<()>,
+    install: updates::Install,
     /// Cancels pending series Play lookups when their navigation context changes.
     navigation_generation: u64,
     navigation_lookup: Task<()>,
@@ -130,10 +132,8 @@ pub struct AppView {
 
 impl AppView {
     pub fn new(config: Config, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        if let Some(err) = config::load_error(&config) {
-            let message = format!(
-                "Could not load saved configuration ({err}). It was not overwritten; fix or move config.json to recover."
-            );
+        if let Some(message) = config::load_error(&config) {
+            let message = message.to_string();
             // notifications live in the window's root, which wraps this view only once built
             cx.defer_in(window, move |_, window, cx| {
                 window.push_notification(Notification::error(message), cx);
@@ -203,6 +203,7 @@ impl AppView {
             _window_bounds,
             _window_activation,
             _update: Task::ready(()),
+            install: Default::default(),
             navigation_generation: 0,
             navigation_lookup: Task::ready(()),
         };
@@ -216,7 +217,22 @@ impl AppView {
             cx.subscribe_in(&login, window, |this, _, LoggedIn(session), window, cx| {
                 this.invalidate_navigation();
                 this.config.session = Some(session.clone());
-                drop(this.writer.save_now(&this.config, "session"));
+                let saved = this.writer.barrier(&this.config, "session");
+                let token = session.token.clone();
+                this.when_saved(saved, window, cx, move |this, err, window, cx| {
+                    // signed out again meanwhile, so there is no sign-in to lose
+                    if this.config.session.as_ref().is_none_or(|s| s.token != token) {
+                        return;
+                    }
+                    // the later ordinary saves would only repeat this
+                    this.preference_save_failed = true;
+                    // the kind only: an error can quote the configuration
+                    let message = format!(
+                        "Couldn't save your sign-in ({}). You may have to sign in again after a restart.",
+                        err.kind()
+                    );
+                    window.push_notification(Notification::error(message), cx);
+                });
                 this.screen = Self::main_screen(session.clone(), &this.config, window, cx);
                 this.focus.focus(window, cx);
                 cx.notify();
@@ -231,22 +247,64 @@ impl AppView {
     /// goes straight to `log_out`, its token already rejected.
     fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Screen::Main(main) = &self.screen {
-            revoke(main.api.clone(), main.reports.flush(), cx);
+            let (api, reports) = (main.api.clone(), main.reports.flush());
+            let sent = after_toggles(reports, cx);
+            revoke(api, sent, cx);
         }
         self.log_out(window, cx);
     }
 
     fn log_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.invalidate_navigation();
-        let persistence = self.writer.forget_session(&mut self.config);
+        // the next account's toggles don't queue behind this one's
+        drop(user_data::take_pending(cx));
+        // signed out in memory already; the disk is waited for without holding the UI
+        let saved = self.writer.forget_session(&mut self.config);
+        self.when_saved(saved, window, cx, |_, err, window, cx| {
+            let message = config::logout_failed(&err);
+            window.push_notification(Notification::error(message), cx);
+        });
         self.images
             .update(cx, |images, cx| images.clear(Some(window), cx));
         artwork::clear(&support_dir::artwork_dir());
         self.screen = Self::login_screen(&self.config, window, cx);
-        if let Err(message) = persistence {
-            window.push_notification(Notification::error(message), cx);
-        }
         cx.notify();
+    }
+
+    /// Calls `failed` should the write `saved` waits on fail or take too long.
+    fn when_saved(
+        &self,
+        saved: impl Future<Output = std::io::Result<()>> + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        failed: impl FnOnce(&mut Self, std::io::Error, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            let timeout = cx.background_executor().timer(config::BARRIER);
+            if let Err(err) = config::within(saved, timeout).await {
+                this.update_in(cx, |this, window, cx| failed(this, err, window, cx))
+                    .ok();
+            }
+        })
+        .detach();
+    }
+}
+
+/// How long signing out waits for watched and favorite changes still being sent.
+const TOGGLE_DRAIN: Duration = Duration::from_secs(10);
+
+/// `reports`, then the toggles asked for before now: both still need the token. A server
+/// that answers neither holds up only the toggles' share, and not for ever.
+fn after_toggles(
+    reports: impl Future<Output = ()> + 'static,
+    cx: &mut App,
+) -> impl Future<Output = ()> + 'static {
+    let toggles = user_data::take_pending(cx);
+    let executor = cx.background_executor().clone();
+    async move {
+        reports.await;
+        let deadline = executor.timer(TOGGLE_DRAIN);
+        futures::future::select(std::pin::pin!(toggles), deadline).await;
     }
 }
 
@@ -271,7 +329,12 @@ mod tests {
     use gpui_kit::http_client::{AsyncBody, FakeHttpClient, Response};
     use gpui_kit::{AppContext as _, TestAppContext};
 
-    use super::{Api, AppView, Session, revoke};
+    use super::updates::Install;
+    use super::{Api, AppView, Item, LoggedIn, Screen, Session, after_toggles, revoke};
+    use crate::components::toggle_button::Toggle;
+    use crate::config::{self, Config};
+    use crate::series::SeriesView;
+    use crate::user_data::toggle;
 
     #[gpui_kit::test]
     fn log_out_ends_the_token_only_after_the_queued_reports(cx: &mut TestAppContext) {
@@ -314,6 +377,64 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn log_out_waits_for_the_toggles_asked_before_it(cx: &mut TestAppContext) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let (release, held) = oneshot::channel::<()>();
+        let held = Mutex::new(Some(held));
+        let http = FakeHttpClient::create(move |request| {
+            let path = request.uri().path().to_string();
+            let toggle = path.contains("Items/");
+            if path.contains("Played") || path.contains("Logout") {
+                seen.lock()
+                    .unwrap()
+                    .push(format!("{} {path}", request.method()));
+            }
+            // the first toggle stays on the server, so the second waits its turn
+            let held = (toggle && path.contains("Played")).then(|| held.lock().unwrap().take());
+            async move {
+                if let Some(Some(held)) = held {
+                    let _ = held.await;
+                }
+                Ok(Response::builder().status(204).body(AsyncBody::empty())?)
+            }
+        });
+        let session = Session {
+            server: "http://jellyfin.test".into(),
+            user_id: "u".into(),
+            user_name: "test".into(),
+            token: "tok".into(),
+        };
+        let (expired, _) = futures::channel::mpsc::unbounded();
+        let server = session.server.clone();
+        let api = Api::new(http, session, server, "device".into(), expired);
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(&crate::config::unloadable(), cx);
+        });
+        let series: Item = serde_json::from_str(r#"{"Id":"show","Name":"Show"}"#).unwrap();
+        let view = cx.new(|cx| SeriesView::new(api.clone(), series, cx));
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            toggle(view, &api, "show", Toggle::Played, cx);
+            toggle(view, &api, "show", Toggle::Played, cx);
+        });
+        cx.update(|cx| {
+            let sent = after_toggles(async {}, cx);
+            revoke(api.clone(), sent, cx);
+        });
+        drop(view);
+        cx.run_until_parked();
+        assert_eq!(asked.lock().unwrap().len(), 1, "one held, one waiting");
+
+        release.send(()).unwrap();
+        cx.run_until_parked();
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 3, "{asked:?}");
+        assert!(asked[2].ends_with("/Sessions/Logout"), "{asked:?}");
+    }
+
+    #[gpui_kit::test]
     fn a_config_that_will_not_load_opens_the_app_and_says_so(cx: &mut TestAppContext) {
         let config = crate::config::unloadable();
         cx.update(|cx| {
@@ -328,5 +449,132 @@ mod tests {
 
         let shown = cx.update(|window, cx| window.notifications(cx).len());
         assert_eq!(shown, 1);
+    }
+
+    #[gpui_kit::test]
+    fn an_update_being_swapped_in_is_not_cut_short_or_started_twice(cx: &mut TestAppContext) {
+        let config = crate::config::unloadable();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(&config, cx);
+        });
+        let mut app = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| AppView::new(config, window, cx));
+            app = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let app = app.expect("the window builds its view");
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                assert!(app.allow_quit(window, cx));
+                app.install = Install::Downloading;
+                assert!(app.allow_quit(window, cx), "a download can be abandoned");
+                app.install = Install::Swapping;
+                assert!(!app.allow_quit(window, cx));
+                app.check_for_updates(true, window, cx);
+                assert!(app.install == Install::Swapping);
+                app.install = Install::Done;
+                assert!(app.allow_quit(window, cx));
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_sign_in_that_cannot_be_saved_says_so(cx: &mut TestAppContext) {
+        let config = crate::config::unloadable();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(&config, cx);
+        });
+        let mut app = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| AppView::new(config, window, cx));
+            app = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let app = app.expect("the window builds its view");
+        cx.run_until_parked();
+
+        let login = app.read_with(cx, |app, _| match &app.screen {
+            Screen::Login { view, .. } => view.clone(),
+            Screen::Main(_) => panic!("no session was saved"),
+        });
+        let session = Session {
+            server: "http://127.0.0.1:1".into(),
+            user_id: "u".into(),
+            user_name: "test".into(),
+            token: "tok".into(),
+        };
+        login.update(cx, |_, cx| cx.emit(LoggedIn(session)));
+        // the writer is a real thread: once a later write is answered, the sign-in's is
+        // too, before anything has polled for it
+        app.read_with(cx, |app, _| drop(app.writer.save_now(&app.config, "test")));
+        cx.run_until_parked();
+
+        app.read_with(cx, |app, _| assert!(matches!(app.screen, Screen::Main(_))));
+        // Watch stats twice over is one page, so one Back leaves it
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.open_stats(window, cx);
+                app.open_stats(window, cx);
+                let Screen::Main(main) = &app.screen else {
+                    panic!("signed in");
+                };
+                assert_eq!(main.details.len(), 1);
+            });
+        });
+        // the configuration that would not load, then the sign-in
+        let shown = cx.update(|window, cx| window.notifications(cx).len());
+        assert_eq!(shown, 2);
+    }
+
+    #[gpui_kit::test]
+    fn a_held_disk_does_not_hold_up_sign_in(cx: &mut TestAppContext) {
+        let config = crate::config::unloadable();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(&config, cx);
+        });
+        let mut app = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| AppView::new(config, window, cx));
+            app = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let app = app.expect("the window builds its view");
+        cx.run_until_parked();
+
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        app.update(cx, |app, _| {
+            let held = move |_: &Config| gate.recv().map_err(std::io::Error::other);
+            let real = std::mem::replace(&mut app.writer, config::Writer::writing(held).0);
+            // ending its thread would wake the app from outside the test's scheduler
+            std::mem::forget(real);
+        });
+        let login = app.read_with(cx, |app, _| match &app.screen {
+            Screen::Login { view, .. } => view.clone(),
+            Screen::Main(_) => panic!("no session was saved"),
+        });
+        let session = Session {
+            server: "http://127.0.0.1:1".into(),
+            user_id: "u".into(),
+            user_name: "test".into(),
+            token: "tok".into(),
+        };
+        login.update(cx, |_, cx| cx.emit(LoggedIn(session)));
+        cx.run_until_parked();
+
+        app.read_with(cx, |app, _| assert!(matches!(app.screen, Screen::Main(_))));
+        let shown = cx.update(|window, cx| window.notifications(cx).len());
+        assert_eq!(shown, 1, "nothing is known of the write yet");
+
+        cx.executor().advance_clock(config::BARRIER);
+        cx.run_until_parked();
+        let shown = cx.update(|window, cx| window.notifications(cx).len());
+        assert_eq!(shown, 2, "a write that never ends is said");
+        drop(release);
     }
 }

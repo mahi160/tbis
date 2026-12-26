@@ -4,12 +4,14 @@ use std::io;
 use std::sync::mpsc;
 use std::time::Duration;
 
+use futures::FutureExt as _;
 use futures::channel::mpsc::{UnboundedReceiver, unbounded};
+use futures::channel::oneshot;
 
 use super::{Config, path, save_to};
 
 /// How long login, logout and quit wait for the configuration to reach disk.
-const BARRIER: Duration = Duration::from_secs(5);
+pub const BARRIER: Duration = Duration::from_secs(5);
 
 /// How an ordinary save ended.
 pub type Saved = Result<(), io::ErrorKind>;
@@ -18,7 +20,24 @@ struct Job {
     config: Box<Config>,
     what: &'static str,
     /// Set by a barrier, whose caller is waiting for this very write.
-    done: Option<mpsc::Sender<io::Result<()>>>,
+    done: Option<Box<dyn FnOnce(io::Result<()>) + Send>>,
+}
+
+fn stopped() -> io::Error {
+    io::Error::other("the configuration writer stopped")
+}
+
+/// A barrier's result, given up on when `timeout` ends first.
+pub async fn within(
+    barrier: impl Future<Output = io::Result<()>>,
+    timeout: impl Future<Output = ()>,
+) -> io::Result<()> {
+    let mut barrier = std::pin::pin!(barrier.fuse());
+    let mut timeout = std::pin::pin!(timeout.fuse());
+    futures::select_biased! {
+        result = barrier => result,
+        () = timeout => Err(io::ErrorKind::TimedOut.into()),
+    }
 }
 
 /// The one thread that writes the configuration. Snapshots reach disk in the order they
@@ -35,7 +54,7 @@ impl Writer {
         Self::writing(move |config| save_to(config, &path))
     }
 
-    pub(super) fn writing(
+    pub(crate) fn writing(
         mut write: impl FnMut(&Config) -> io::Result<()> + Send + 'static,
     ) -> (Self, UnboundedReceiver<Saved>) {
         let (jobs, queue) = mpsc::channel::<Job>();
@@ -54,7 +73,7 @@ impl Writer {
                     crate::log::write(&format!("failed to save {}: {}", job.what, err.kind()));
                 }
                 match job.done {
-                    Some(done) => drop(done.send(result)),
+                    Some(done) => done(result),
                     None => drop(saved.unbounded_send(result.map_err(|err| err.kind()))),
                 }
             }
@@ -79,7 +98,29 @@ impl Writer {
         drop(self.jobs.send(job));
     }
 
-    /// Writes `config` after everything queued and waits for it, up to `BARRIER`.
+    /// Writes `config` after everything queued; the future is that write's result. The
+    /// write happens whether or not anyone waits for it.
+    pub fn barrier(
+        &self,
+        config: &Config,
+        what: &'static str,
+    ) -> impl Future<Output = io::Result<()>> + use<> {
+        let (done, result) = oneshot::channel();
+        let job = Job {
+            config: Box::new(config.clone()),
+            what,
+            done: Some(Box::new(move |saved| drop(done.send(saved)))),
+        };
+        let queued = self.jobs.send(job).is_ok();
+        async move {
+            if !queued {
+                return Err(stopped());
+            }
+            result.await.unwrap_or_else(|_| Err(stopped()))
+        }
+    }
+
+    /// `barrier`, waited for on this thread, up to `BARRIER`: for quit.
     pub fn save_now(&self, config: &Config, what: &'static str) -> io::Result<()> {
         self.save_within(config, what, BARRIER)
     }
@@ -89,9 +130,8 @@ impl Writer {
         let job = Job {
             config: Box::new(config.clone()),
             what,
-            done: Some(done),
+            done: Some(Box::new(move |saved| drop(done.send(saved)))),
         };
-        let stopped = || io::Error::other("the configuration writer stopped");
         self.jobs.send(job).map_err(|_| stopped())?;
         match result.recv_timeout(wait) {
             Ok(result) => result,
@@ -100,16 +140,21 @@ impl Writer {
         }
     }
 
-    /// Drops the session and its recent searches in memory and on disk. `Err` is the
-    /// user-facing reason logout is not durably complete: the saved session may remain
-    /// on disk.
-    pub fn forget_session(&self, config: &mut Config) -> Result<(), String> {
+    /// Drops the session and its recent searches, in memory at once and then on disk. A
+    /// failed write leaves the saved session: see [`logout_failed`].
+    pub fn forget_session(
+        &self,
+        config: &mut Config,
+    ) -> impl Future<Output = io::Result<()>> + use<> {
         config.session = None;
         config.recent_searches.clear();
-        self.save_now(config, "logout").map_err(|err| {
-            format!("Logout is not durably complete: the saved session may remain on disk ({err}).")
-        })
+        self.barrier(config, "logout")
     }
+}
+
+/// The user's words for a logout that did not reach the disk.
+pub fn logout_failed(err: &io::Error) -> String {
+    format!("Logout is not durably complete: the saved session may remain on disk ({err}).")
 }
 
 #[cfg(test)]
@@ -148,7 +193,7 @@ mod tests {
         for _ in 0..3 {
             release.send(()).unwrap();
         }
-        writer.forget_session(&mut config).unwrap();
+        futures::executor::block_on(writer.forget_session(&mut config)).unwrap();
         // 2 is never written, 3 only if the disk got to it before the logout did, and
         // nothing follows the logout
         let writes: Vec<_> = written.try_iter().collect();

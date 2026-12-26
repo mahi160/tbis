@@ -35,21 +35,41 @@ pub async fn public_users(
     http: Arc<dyn HttpClient>,
     server_input: &str,
 ) -> Result<Vec<PublicUser>> {
-    let server = normalize_server(server_input);
-    Url::parse(&server)?;
+    let server = server_url(server_input).map_err(anyhow::Error::msg)?;
     let request = Request::builder()
         .uri(format!("{server}/Users/Public"))
         .body(AsyncBody::empty())?;
     read_json(send(&http, request).await?).await
 }
 
-/// The normalized `server_input`, if it is a URL.
+/// The normalized `server_input`, if endpoint paths can be appended to it: an HTTP(S)
+/// host, with a path at most. The errors never repeat the input, which may hold a
+/// password.
 fn server_url(server_input: &str) -> Result<String, String> {
     let server = normalize_server(server_input);
-    match Url::parse(&server) {
-        Ok(_) => Ok(server),
-        Err(_) => Err(format!("Invalid server URL: {server}")),
+    let invalid = "Enter the server's address, such as 192.168.1.5:8096.";
+    // a second "://" is another scheme, which `normalize_server` put `http` in front of
+    if server.matches("://").count() != 1
+        || server.contains(char::is_whitespace)
+        // a bare "http://" normalizes to "http://http:"
+        || server.ends_with(':')
+    {
+        return Err(invalid.into());
     }
+    let url = Url::parse(&server).map_err(|_| invalid)?;
+    if url.host_str().is_none_or(str::is_empty) {
+        return Err(invalid.into());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("Leave the username and password out of the server address.".into());
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(
+            "Enter the server address without the part from ? or #: up to /web, not including it."
+                .into(),
+        );
+    }
+    Ok(server)
 }
 
 /// Why a sign-in request got no usable answer.
@@ -98,9 +118,9 @@ pub async fn login(
     let not_jellyfin = || format!("No Jellyfin server found at {server}.");
     // a redirect stops here, before the password goes anywhere: an `http` address the
     // server moves to `https` must not receive it in clear text first
-    let redirected = || {
+    let redirected = |sent: &str| {
         format!(
-            "The server redirected sign-in, so your password was not sent. \
+            "The server redirected sign-in, {sent}. \
              Open {server} in a browser, then enter the address it ends up at, up to /web."
         )
     };
@@ -109,7 +129,7 @@ pub async fn login(
         .await
         .map_err(|refused| match refused {
             Refused::Unreachable => unreachable(),
-            Refused::Status(300..=399) => redirected(),
+            Refused::Status(300..=399) => redirected("so your password was not sent"),
             Refused::Unbuilt | Refused::Status(_) => not_jellyfin(),
         })?;
     read_json::<PublicSystemInfo>(response)
@@ -127,7 +147,10 @@ pub async fn login(
         .map_err(|refused| match refused {
             Refused::Unbuilt => not_jellyfin(),
             Refused::Unreachable => unreachable(),
-            Refused::Status(300..=399) => redirected(),
+            // the server has had it, unlike whatever it redirects to
+            Refused::Status(300..=399) => {
+                redirected("and tbis did not send your password on to the new address")
+            }
             Refused::Status(401) => "Incorrect username or password.".into(),
             Refused::Status(status) => format!("Sign in failed (HTTP {status})."),
         })?;
@@ -246,14 +269,14 @@ pub async fn quick_connect_login(
 #[cfg(test)]
 mod tests {
     use super::{login, quick_connect_initiate, quick_connect_login, quick_connect_poll};
-    use crate::jellyfin::tests::{fake_server, scripted_server};
+    use crate::jellyfin::tests::{Server, fake_server, scripted_server};
     use gpui_kit::http_client::{AsyncBody, HttpClient as _, Request};
     use std::io::ErrorKind;
     use std::net::TcpListener;
     use std::sync::Arc;
 
     /// Answers the public-info probe and redirects everything else to `target`.
-    fn redirecting_server(status: u16, target: String) -> String {
+    fn redirecting_server(status: u16, target: String) -> Server {
         scripted_server(move |request| {
             if request.head.starts_with("GET /System/Info/Public") {
                 (200, r#"{"Version":"10.10.0"}"#.into())
@@ -294,6 +317,8 @@ mod tests {
             assert!(untouched(&other), "{status} was followed");
             for error in errors {
                 assert!(error.contains("redirected"), "{status}: {error}");
+                // the server redirected the POST itself, so it did receive the password
+                assert!(!error.contains("was not sent"), "{status}: {error}");
                 assert!(error.contains("up to /web"), "{status}: {error}");
                 assert!(!error.contains(SECRET) && !error.contains("fake-password"));
             }
@@ -440,5 +465,29 @@ mod tests {
                 "Cannot reach server.".into(),
             ]
         );
+    }
+
+    #[test]
+    fn only_an_address_paths_can_follow_is_asked() {
+        for good in [
+            "192.168.1.5:8096",
+            "[::1]:8096",
+            "https://example.com/jellyfin/",
+            "HTTP://jf.local",
+        ] {
+            assert!(super::server_url(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            "ftp://example.com",
+            "https://me:hunter2@example.com",
+            "http://example.com/web/index.html#!/login",
+            "http://example.com?api_key=hunter2",
+            "http://",
+            "two words",
+        ] {
+            let error = super::server_url(bad).unwrap_err();
+            assert!(!error.contains("hunter2"), "{error}");
+        }
     }
 }

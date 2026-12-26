@@ -1,10 +1,11 @@
 //! Artwork kept on disk between launches. Jellyfin names each version of an image in
 //! its URL (`tag=`) and calls the answer immutable, so a stored copy never goes stale.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use futures::future::BoxFuture;
 use gpui_kit::http_client::{
@@ -18,6 +19,16 @@ use crate::body::read_limited;
 const MAX_IMAGE: u64 = 32 << 20;
 /// The folder's size at launch before its oldest files go.
 pub const MAX_STORED: u64 = 200 << 20;
+
+/// How often each folder was cleared. An answer asked for before a clear belongs to the
+/// account that has since signed out, and is not written after it: writers hold the lock
+/// shared, `clear` alone.
+static CLEARS: RwLock<BTreeMap<PathBuf, u64>> = RwLock::new(BTreeMap::new());
+
+fn clears(dir: &Path) -> u64 {
+    let cleared = CLEARS.read().unwrap_or_else(PoisonError::into_inner);
+    cleared.get(dir).copied().unwrap_or_default()
+}
 
 /// `inner`, answering artwork it has already fetched from `dir`.
 pub struct ArtworkCache {
@@ -69,6 +80,7 @@ impl HttpClient for ArtworkCache {
         if let Ok(bytes) = fs::read(&file) {
             return Box::pin(async move { Ok(Response::new(bytes.into())) });
         }
+        let (dir, asked_at) = (self.dir.clone(), clears(&self.dir));
         let response = self.inner.send(request);
         Box::pin(async move {
             let response = response.await?;
@@ -80,7 +92,11 @@ impl HttpClient for ArtworkCache {
             }
             let (parts, body) = response.into_parts();
             let bytes = read_limited(Response::new(body), MAX_IMAGE).await?;
-            store(&file, &bytes);
+            let cleared = CLEARS.read().unwrap_or_else(PoisonError::into_inner);
+            if cleared.get(&dir).copied().unwrap_or_default() == asked_at {
+                store(&file, &bytes);
+            }
+            drop(cleared);
             Ok(Response::from_parts(parts, bytes.into()))
         })
     }
@@ -132,6 +148,8 @@ pub fn trim(dir: &Path, max: u64) {
 
 /// Drops every stored image: they show what one account could see.
 pub fn clear(dir: &Path) {
+    let mut cleared = CLEARS.write().unwrap_or_else(PoisonError::into_inner);
+    *cleared.entry(dir.to_path_buf()).or_default() += 1;
     if let Err(err) = fs::remove_dir_all(dir)
         && err.kind() != std::io::ErrorKind::NotFound
     {
@@ -227,6 +245,41 @@ mod tests {
         assert_eq!(left(), ["old", "middle", "new"]);
         trim(&dir, 110);
         assert_eq!(left(), ["middle", "new"]);
+        clear(&dir);
+    }
+
+    #[test]
+    fn art_still_on_its_way_at_logout_is_not_stored() {
+        let dir = folder("artwork-late");
+        let (release, held) = futures::channel::oneshot::channel::<()>();
+        let held = std::sync::Mutex::new(Some(held));
+        let server = FakeHttpClient::create(move |_| {
+            let held = held.lock().unwrap().take();
+            async move {
+                if let Some(held) = held {
+                    let _ = held.await;
+                }
+                Ok(Response::builder()
+                    .header("Content-Type", "image/jpeg")
+                    .body("art".into())?)
+            }
+        });
+        let cache = ArtworkCache::new(server, dir.clone());
+        let poster = "https://jf/Items/a/Images/Primary?tag=1";
+
+        let request = Request::builder().uri(poster).body(AsyncBody::empty());
+        let late = cache.send(request.unwrap());
+        clear(&dir);
+        release.send(()).unwrap();
+        block_on(late).unwrap();
+        assert!(
+            !dir.exists(),
+            "the signed-out account's art is back on disk"
+        );
+
+        // what the next sign-in fetches is kept as ever
+        get(&cache, poster);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         clear(&dir);
     }
 }
