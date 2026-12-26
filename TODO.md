@@ -386,6 +386,15 @@ These are **not** defects unless the owner accepts the behavior. Record the deci
   - `src/platform/linux/mod.rs:1–45`, `src/platform/linux/video/x11.rs`, `src/platform/windows/video.rs:21,39`, `src/app/title_bar.rs:69–75`. Linux media keys/cursor control are stubs, X11 playback is unsupported, Windows PiP is disabled, and the update menu can only explain unavailability on Linux. First slice: accurate capability/status labels and manual Flatpak update guidance.
   - **Prove:** UI/help agree with supported shortcuts and README. Treat Linux MPRIS, Windows PiP and X11 playback as separate owner-approved projects with real-device acceptance, not quick toggles.
 
+## Next on the Mac
+
+Linux and Windows CI passed at `f4a84aa`; nothing has compiled or run this work on macOS.
+
+1. `cargo test --release --locked` and `cargo clippy --release --all-targets --locked -- -D warnings`.
+2. Look at, in the running app: the sign-in form and Quick Connect (D01, U01), Player chrome clearances and traffic lights (D02), the Up next card over long credits, in the Player and PiP (P02), Watch stats' new caption (B11), the `mpv.conf` conflict banner (A06), PiP controls by keyboard (U03).
+3. Quit by ⌘Q, the red button and an update restart, with a slow server: the last position must arrive (P07).
+4. Mac-only tickets: P12, N04. Both platforms: U08, U09, E01 and the measurements that depend on it (E06, E10).
+
 ## Completion record
 
 For each closed ID append a short line here: `ID | revision | test/trace and outcome | platform | remaining limitation`. A skipped native check is a blocker, not a pass. Keep the baseline findings intact so a later reader can distinguish a fixed problem from an untested assumption.
@@ -454,7 +463,7 @@ Code and tests are in; the rest of each Prove needs something this machine lacks
 | R06 | README, Flatpak notes and release assets (digest, provenance) aligned. | The release workflow has not run. |
 | U03 | PiP controls show while it has keyboard focus. | Not seen on screen; Tab order and minimum width not tried. No test. |
 | P06 | A resume waits (up to 3 s) for that item's queued stop (`a_read_waits_for_that_items_stop_and_no_other`). | An actual close and reopen against a server, with the stale 110 s answer. |
-| R05 | `scripts/publish-release.sh` resumes from tag, release or upload failures and refuses a different tag or bytes (`scripts/test-publish.sh`, in CI); README says how. | Tested with a fake `gh` only: draft lookup and asset `digest` output not checked against the real one. |
+| R05 | `scripts/publish-release.sh` resumes from tag, release or upload failures and refuses a different tag or bytes (`scripts/test-publish.sh`, in CI); README says how. | Run with a fake `gh`; asset `digest` output matches v0.14.1, draft lookup not tried on the real one. |
 | P07 | A shortcut, window close or update restart waits up to 3 s for the reports, then quits; asking again quits at once. | Nothing tests it: the test platform's quit does nothing. Try all three against a slow server. |
 | E03 | No walk through the list when nothing is selected, and none for the focus style when it isn't shown. | Scroll and arrow latency not compared. |
 | E04 | A burst of user-data pushes reloads once (`a_burst_of_pushes_reloads_home_once`). | Series rows after a real completion not checked against a server; detail pages still reload per push. |
