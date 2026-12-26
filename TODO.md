@@ -47,7 +47,7 @@ The highest-value work is preserving what the viewer chose and what the server b
   - `src/settings.rs:651–676`, `src/player/subtitles.rs:21–73` (`wanted`, `burn_in`), `src/player/tracks.rs:376–394`. With no exact item pick, `Some(false)` is filtered into outer `None`, so the caller tries the server default. Keep exact item → series → settings → learned preference precedence; return `Some(None)` for a resolved Off and reserve outer `None` for no opinion.
   - **Prove:** server default present, test each Off scope, no preference, and exact item override. Cover direct selection and a conversion that would burn in the default.
 
-- [ ] **P02 · P1 · policy — Automatic credits can skip the entire cancellation window.**
+- [x] **P02 · P1 · policy — Automatic credits can skip the entire cancellation window.**
   - `CONTEXT.md` Autoplay; `src/config/settings.rs:110`, `src/player/playback.rs:216–224,418–429,447–459`. Auto Skip defaults on. An outro starting 45 s before EOF with a known next episode calls `play_next` and marks the current item finished before the 30 s card exists. Decide whether automatic credits should wait for an offer or explicitly override Autoplay. Recommended: reserve immediate advance for an explicit action.
   - **Prove:** outro at −45 and −10, Auto Skip on/off, Cancel, manual Skip, movie and final episode. Check both next load and Played report. Align the conflicting comments near `play_next` and `controls.rs:319` with the decision.
 
@@ -361,7 +361,7 @@ These are intentionally smaller than a rewrite. A long file alone is not a defec
 
 These are **not** defects unless the owner accepts the behavior. Record the decision, then implement the first thin slice only. Do not add new top-level navigation, dependencies or config formats as part of an unrelated fix.
 
-- [ ] **F01 · P2 · policy — Choose one Home contract.**
+- [x] **F01 · P2 · policy — Choose one Home contract.**
   - `CONTEXT.md` says five unstarted Movies and “Default”; `src/home/hero.rs:18,240–255` alternates up to eight Movies/Series; `src/settings.rs:420–430` and `src/config/settings.rs` use Modern/Simple. The older `.scratch/roadmap/PLAN.md:146` describes yet another rule. Treat scratch as history.
   - **Decide:** retain the tested implementation or change it intentionally.
   - **Prove:** document the chosen count, order, eligibility and fallback; test movies-only, series-only and partly watched pools. Distinguish “no eligible items” from an empty server (`src/home.rs:716–735`).
@@ -435,6 +435,8 @@ Most tests from P03 onward were written with their fix and never run without it:
 | A04 | `art_still_on_its_way_at_logout_is_not_stored` (seen failing first) | — |
 | B08 | `log_out_waits_for_the_toggles_asked_before_it` | Gives up after 10 s without telling the user. Not tried against a live server. |
 | E05 | 50k items × 500 changes: patching 50 → 2 ms, `names_unknown` 195 → 2.5 ms; one change 0.8 → 0.6 ms patching, its `names_unknown` unchanged. Last-wins added to `apply_user_data_updates_only_matching_items`. | Timed with a throwaway benchmark, not kept. |
+| P02 | Owner: show the card. `auto_skipped_credits_offer_the_next_episode_rather_than_jumping`. | Countdown card not seen on screen, in the Player or PiP. |
+| F01 | Owner: keep the code (up to eight Movies and Series, alternating). CONTEXT.md now says so. | No new test; `interleave`'s existing ones cover the order. |
 
 ### Implemented, box left open
 
