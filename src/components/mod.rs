@@ -17,6 +17,7 @@ pub mod image_cache;
 pub mod input;
 pub mod layout;
 pub mod list;
+pub mod login;
 pub mod logo;
 pub mod menu;
 pub mod page_backdrop;

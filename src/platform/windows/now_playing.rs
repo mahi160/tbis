@@ -106,10 +106,10 @@ impl System {
             video.SetTitle(&HSTRING::from(&info.title))?;
             video.SetSubtitle(&HSTRING::from(info.subtitle.as_deref().unwrap_or_default()))?;
             updater.Update()?;
-            controls.SetPlaybackStatus(if info.rate > 0. {
-                MediaPlaybackStatus::Playing
-            } else {
+            controls.SetPlaybackStatus(if info.paused {
                 MediaPlaybackStatus::Paused
+            } else {
+                MediaPlaybackStatus::Playing
             })?;
             if info.rate > 0. {
                 controls.SetPlaybackRate(info.rate)?;

@@ -157,10 +157,10 @@ impl System {
             }
             let center = MPNowPlayingInfoCenter::defaultCenter();
             center.setNowPlayingInfo(Some(&dict as &NSDictionary<NSString, AnyObject>));
-            center.setPlaybackState(if info.rate > 0. {
-                MPNowPlayingPlaybackState::Playing
-            } else {
+            center.setPlaybackState(if info.paused {
                 MPNowPlayingPlaybackState::Paused
+            } else {
+                MPNowPlayingPlaybackState::Playing
             });
         }
     }

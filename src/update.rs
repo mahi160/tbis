@@ -47,6 +47,22 @@ pub fn relaunch() -> Result<()> {
     installed().ok_or_else(unavailable)?.relaunch()
 }
 
+#[cfg(test)]
+impl Update {
+    pub fn example() -> Self {
+        Self {
+            version: "9.0.0".into(),
+            notes: String::new(),
+            page: String::new(),
+            url: String::new(),
+            size: 0,
+            sha256: [0; 32],
+            signed_name: String::new(),
+            signature_url: String::new(),
+        }
+    }
+}
+
 const REPO: &str = "mahi160/tbis";
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
@@ -233,12 +249,15 @@ fn version(tag: &str) -> Option<(u64, u64, u64)> {
     parts.next().is_none().then_some(version)
 }
 
-/// Downloads, verifies, and swaps in `update` for the running bundle. The old app
-/// is only replaced once the new one is fully in place.
-pub async fn install(http: Arc<dyn HttpClient>, update: &Update) -> Result<()> {
-    let installed = installed().ok_or_else(unavailable)?;
-    let zip = download(http, update, PUBLIC_KEY).await?;
-    installed.install(&zip)
+/// The release zip of `update`, downloaded and verified. Dropping this changes nothing.
+pub async fn fetch_release(http: Arc<dyn HttpClient>, update: &Update) -> Result<Vec<u8>> {
+    download(http, update, PUBLIC_KEY).await
+}
+
+/// Swaps the verified `zip` in for the running bundle. The old app is only replaced
+/// once the new one is fully in place; it must not be interrupted.
+pub fn install(zip: &[u8]) -> Result<()> {
+    installed().ok_or_else(unavailable)?.install(zip)
 }
 
 /// The release zip, once it is both what GitHub recorded and what tbis signed.

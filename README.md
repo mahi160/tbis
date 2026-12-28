@@ -1,6 +1,6 @@
 # tbis
 
-A native macOS and Windows client for [Jellyfin](https://jellyfin.org), built with [GPUI](https://gpui.rs) and playing video through an embedded [mpv](https://mpv.io).
+A native macOS, Windows and Linux (Wayland) client for [Jellyfin](https://jellyfin.org), built with [GPUI](https://gpui.rs) and playing video through an embedded [mpv](https://mpv.io).
 
 ## Install
 
@@ -46,7 +46,7 @@ The `*-sources.tar` files contain the macOS build's GPL sources; Windows include
 
 ## Updates
 
-tbis checks for a newer release each time it starts, and you can check yourself with **Check for Updates…** in the user menu. When you accept an update, tbis downloads it, checks it against the checksum GitHub records for the release, replaces the app, and restarts. Updates installed this way don't need the Gatekeeper step again. If tbis is in a folder you can't write to, the update fails and you can download it from Releases instead.
+This is for the macOS app and the Windows zip; the Linux Flatpak is updated by hand. tbis checks for a newer release each time it starts, and you can check yourself with **Check for Updates…** in the user menu. When you accept an update, tbis downloads it, checks it against the checksum GitHub records for the release, replaces the app, and restarts. Updates installed this way don't need the Gatekeeper step again. If tbis is in a folder you can't write to, the update fails and you can download it from Releases instead.
 
 ## Performance
 
@@ -171,6 +171,8 @@ This is a build and test check, not verification of playback on a Linux desktop.
 Pushing to the `prod` branch (or deliberately dispatching Release on `prod`) runs `.github/workflows/release.yml`. It works out the next version, then builds macOS, Windows and Linux in parallel from that one revision. Only when all three succeed does it sign the macOS and Windows zips, push the tag and publish the release with every download (macOS also its GPL source archive).
 
 The app installs an update only if its `.sig` matches `assets/update-public-key.hex`. `scripts/sign-release.sh` signs with the private key in the `TBIS_UPDATE_SIGNING_KEY` secret; `.scratch/setup-update-signing.sh` creates the pair. Keep a copy of the private key: installed apps can't update to a release signed with any other.
+
+If publishing fails part way, use **Re-run failed jobs** on that run, never "Re-run all jobs" (which would prepare another version). `scripts/publish-release.sh` keeps the tag and every asset already up, uploads the rest, and stops if anything differs; the release stays a draft until it is complete. A run whose artifacts have expired can't be resumed: delete its draft release, and the next release takes the following version.
 
 The version is bumped from the commit messages since the last release:
 

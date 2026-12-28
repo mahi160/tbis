@@ -99,6 +99,11 @@ pub struct Item {
 }
 
 impl Item {
+    /// The server's length for the item, 0 when it has none.
+    pub fn runtime_seconds(&self) -> f64 {
+        self.run_time_ticks.map_or(0., ticks_to_seconds)
+    }
+
     /// What a click on this item's title opens: an Episode's Series, else itself.
     /// The stub only needs id/name/kind; Series detail loads the rest.
     pub fn detail_target(&self) -> Item {
@@ -125,6 +130,11 @@ impl Item {
             }
             _ => self.name.clone(),
         }
+    }
+
+    /// Whether the backdrop is the item's own art, not one borrowed from its Series.
+    pub fn has_own_backdrop(&self) -> bool {
+        !self.backdrop_image_tags.is_empty()
     }
 
     /// Name without a leading "Anything - S04E15 - " matching this Episode's own numbers.
@@ -274,19 +284,33 @@ pub fn normalize_id(id: &str) -> String {
     id.replace('-', "").to_ascii_lowercase()
 }
 
+/// Looks up the latest data pushed for an id. A big sync patches long lists, so its
+/// changes are indexed once; the usual single push is compared directly.
+fn latest<'a>(changes: &'a [UserDataChange]) -> impl Fn(&str) -> Option<&'a UserData> {
+    let index: HashMap<&str, &UserData> = match changes {
+        [_] => HashMap::new(),
+        _ => changes
+            .iter()
+            .map(|change| (change.item_id.as_str(), &change.data))
+            .collect(),
+    };
+    move |id| match changes {
+        [only] => (only.item_id == id).then_some(&only.data),
+        _ => index.get(id).copied(),
+    }
+}
+
 /// The data `item` should change to: the latest pushed for it, unless it already has that.
-fn newer<'a>(item: &Item, changes: &'a [UserDataChange]) -> Option<&'a UserData> {
-    let latest = changes.iter().rev().find(|c| c.item_id == item.id);
-    latest
-        .map(|change| &change.data)
-        .filter(|data| **data != item.user_data)
+fn newer<'a>(item: &Item, latest: &impl Fn(&str) -> Option<&'a UserData>) -> Option<&'a UserData> {
+    latest(&item.id).filter(|data| **data != item.user_data)
 }
 
 /// Copies pushed user data onto matching items; true when any changed, so the caller re-renders.
 pub fn apply_user_data(items: &mut [Item], changes: &[UserDataChange]) -> bool {
+    let latest = latest(changes);
     let mut changed = false;
     for item in items {
-        if let Some(data) = newer(item, changes) {
+        if let Some(data) = newer(item, &latest) {
             item.user_data = data.clone();
             changed = true;
         }
@@ -297,9 +321,10 @@ pub fn apply_user_data(items: &mut [Item], changes: &[UserDataChange]) -> bool {
 /// [`apply_user_data`] for items shared with the cards that draw them: only a changed
 /// one is cloned.
 pub fn apply_user_data_shared(items: &mut [Rc<Item>], changes: &[UserDataChange]) -> bool {
+    let latest = latest(changes);
     let mut changed = false;
     for item in items {
-        if let Some(data) = newer(item, changes) {
+        if let Some(data) = newer(item, &latest) {
             Rc::make_mut(item).user_data = data.clone();
             changed = true;
         }
@@ -575,7 +600,12 @@ mod tests {
         assert!(apply_user_data(&mut items, std::slice::from_ref(&change)));
         assert!(items[0].user_data.played);
         assert!(!items[1].user_data.played);
-        assert!(!apply_user_data(&mut items, &[change]));
+        assert!(!apply_user_data(&mut items, std::slice::from_ref(&change)));
+        // two pushes for one item in a batch: the later one stands
+        let mut later = change.clone();
+        later.data.played = false;
+        assert!(apply_user_data(&mut items, &[change, later]));
+        assert!(!items[0].user_data.played);
         assert!(!apply_user_data(
             &mut items,
             &[UserDataChange {

@@ -155,6 +155,10 @@ fn parse_color(value: &str) -> Result<String, String> {
     let [l, c, h] = parts[..] else {
         return Err(bad());
     };
+    // `NaN` and `inf` parse, and would clamp to some color
+    if !parts.iter().all(|part| part.is_finite()) {
+        return Err(bad());
+    }
     let rgb = Rgba::from(oklch(l, c, h));
     let byte = |x: f32| (x.clamp(0., 1.) * 255.).round() as u8;
     Ok(format!(
@@ -217,10 +221,17 @@ fn bundled(name: &str) -> Value {
     )
 }
 
+/// Longest custom theme read; a theme is a few KB.
+pub const MAX_CUSTOM_BYTES: usize = 256 * 1024;
+
 /// A pasted or imported theme (an object, or a theme file whose first theme is used),
 /// validated and completed: keys it leaves out come from the bundled default theme of
 /// its mode. Errs with a message for the user.
 pub fn parse_custom(json: &str) -> Result<Value, String> {
+    // before parsing: the editor checks on every keystroke and paste
+    if json.len() > MAX_CUSTOM_BYTES {
+        return Err("Too large for a theme".into());
+    }
     let value: Value =
         serde_json::from_str(json).map_err(|err| format!("Not valid JSON: {err}"))?;
     let file_themes = value.get("themes");
@@ -292,9 +303,9 @@ pub fn export(name: &str, custom: Option<&str>) -> String {
 }
 
 /// Role pairs and the contrast each needs: body text AAA (7), meta and label text AA
-/// (4.5), primary as hover-title text (4.5), focus as UI component (3, WCAG 1.4.11),
+/// (4.5), primary as hover-title text and danger as error text (4.5), focus as UI component (3, WCAG 1.4.11),
 /// and fill/border steps that stay visible.
-const CONTRAST: [(&str, &str, f64); 14] = [
+const CONTRAST: [(&str, &str, f64); 15] = [
     ("foreground", "background", 7.),
     ("foreground", "surface.background", 7.),
     ("muted.foreground", "background", 4.5),
@@ -303,7 +314,9 @@ const CONTRAST: [(&str, &str, f64); 14] = [
     ("danger.foreground", "danger.background", 4.5),
     ("primary.background", "background", 4.5),
     ("focus", "background", 3.),
-    ("danger.background", "background", 3.),
+    // error text is drawn in the danger fill, on the page and on cards
+    ("danger.background", "background", 4.5),
+    ("danger.background", "surface.background", 4.5),
     ("surface.background", "background", 1.08),
     ("border", "background", 1.3),
     ("border.subtle", "background", 1.15),
@@ -410,6 +423,19 @@ pub fn apply(name: &str, custom: Option<&str>, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_color_or_theme_out_of_bounds_is_refused() {
+        for color in ["oklch(NaN 0 0)", "oklch(0.5 inf 0)", "oklch(0.5 0.1 -inf)"] {
+            assert!(super::parse_color(color).is_err(), "{color}");
+        }
+        assert!(
+            super::parse_color("oklch(0.5 0.1 400)").is_ok(),
+            "hue wraps"
+        );
+        let huge = format!("{{}}{}", " ".repeat(super::MAX_CUSTOM_BYTES));
+        assert!(parse_custom(&huge).is_err());
+    }
+
     use super::{
         CONTRAST, CUSTOM, FILE, NAMES, ROLES, bundled, contrast, contrast_warnings, export, hex,
         parse_custom, resolve,

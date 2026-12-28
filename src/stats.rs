@@ -1,25 +1,29 @@
 //! Watch stats page (user menu > Watch stats), computed from the server's played items.
 //! The server keeps only each item's last play date and play count, so the
-//! 7/30-day totals and the weekly chart count each item once, at its last play.
+//! 7/30-day totals and the weekly chart count each item once, at its last play, on the
+//! date it was in this device's time zone.
 
 mod compute;
 
+use chrono::Local;
 use gpui_kit::component::{IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::components::OnClick;
 use crate::components::button::icon_button;
 use crate::components::chart::bar_chart;
 use crate::components::layout::{grow, page_header, scroll_page};
 use crate::components::panel::stat_tile;
-use crate::components::status::{Status, inline_status};
+use crate::components::status::{Status, error_banner, inline_status};
 use crate::components::typography::{caption, key_value, subheading};
 use crate::design::{gap, size};
 use crate::jellyfin::Api;
 use crate::nav::Nav;
-use compute::{WatchStats, hours_label, today};
+use compute::{WatchStats, hours_label};
 
 pub struct StatsView {
+    api: Api,
     stats: Option<WatchStats>,
     error: Option<SharedString>,
     _load: Task<()>,
@@ -27,12 +31,27 @@ pub struct StatsView {
 
 impl StatsView {
     pub fn new(api: Api, cx: &mut Context<Self>) -> Self {
-        let _load = cx.spawn(async move |this, cx| {
+        let mut this = Self {
+            api,
+            stats: None,
+            error: None,
+            _load: Task::ready(()),
+        };
+        this.load(cx);
+        this
+    }
+
+    fn load(&mut self, cx: &mut Context<Self>) {
+        let api = self.api.clone();
+        self.error = None;
+        cx.notify();
+        self._load = cx.spawn(async move |this, cx| {
             // a long history is slow to decode and add up; dropping the page cancels both
             let result = cx
                 .background_spawn(async move {
                     let items = api.played_items().await?;
-                    anyhow::Ok(WatchStats::compute(&items, today()))
+                    let today = Local::now().date_naive();
+                    anyhow::Ok(WatchStats::compute(&items, today, &Local))
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -44,11 +63,6 @@ impl StatsView {
             })
             .ok();
         });
-        Self {
-            stats: None,
-            error: None,
-            _load,
-        }
     }
 }
 
@@ -63,6 +77,10 @@ impl Render for StatsView {
                 .map(|_| "Nothing watched yet".into()),
         );
         let Some(stats) = self.stats.as_ref().filter(|_| status.is_none()) else {
+            if let Some(error) = self.error.clone() {
+                let retry: OnClick = Box::new(cx.listener(|this, _, _, cx| this.load(cx)));
+                return v_flex().child(error_banner(error, retry, false, cx));
+            }
             return v_flex().children(inline_status(status, cx));
         };
         v_flex()
@@ -84,7 +102,7 @@ impl Render for StatsView {
             .child(
                 v_flex()
                     .gap(gap::item())
-                    .child(subheading("Hours per week"))
+                    .child(subheading("Estimated hours per 7 days"))
                     .child(bar_chart(
                         "weekly-hours",
                         "Hours",
@@ -137,11 +155,58 @@ impl Render for StatsPage {
                         .pt(gap::item())
                         .gap(gap::group())
                         .child(caption(
-                            "From the server's play history. Recent totals count each item at its last play.",
+                            "Estimates from the server's play history. All time is each runtime \
+                             times its plays, once for an item only marked watched. Recent \
+                             totals count each item once, at its last play, by this device's \
+                             dates; each bar is 7 days from the date under it.",
                             cx,
                         ))
                         .child(self.stats.clone()),
                 ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use gpui_kit::http_client::{AsyncBody, FakeHttpClient, Response};
+    use gpui_kit::{AppContext as _, TestAppContext};
+
+    use super::StatsView;
+    use crate::jellyfin::{Api, Session};
+
+    #[gpui_kit::test]
+    fn a_failed_load_can_be_asked_again(cx: &mut TestAppContext) {
+        let down = Arc::new(Mutex::new(true));
+        let failing = down.clone();
+        let http = FakeHttpClient::create(move |_| {
+            let status = if *failing.lock().unwrap() { 500 } else { 200 };
+            async move {
+                Ok(Response::builder()
+                    .status(status)
+                    .body(AsyncBody::from(r#"{"Items":[]}"#.to_string()))?)
+            }
+        });
+        let session = Session {
+            server: "http://jellyfin.test".into(),
+            user_id: "u".into(),
+            user_name: "test".into(),
+            token: "tok".into(),
+        };
+        let (expired, _) = futures::channel::mpsc::unbounded();
+        let server = session.server.clone();
+        let api = Api::new(http, session, server, "device".into(), expired);
+        let view = cx.new(|cx| StatsView::new(api, cx));
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.error.is_some()));
+
+        *down.lock().unwrap() = false;
+        view.update(cx, |view, cx| view.load(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(view.error.is_none() && view.stats.is_some());
+        });
     }
 }

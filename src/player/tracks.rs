@@ -4,9 +4,9 @@
 use gpui_kit::Context;
 
 use crate::config::{LanguagePref, TrackKey, TrackPrefs};
-use crate::jellyfin::{Fetched, PlaybackItem, ServerStream, Stream};
+use crate::jellyfin::{Api, Fetched, PlaybackItem, ServerStream, Stream, is_transient};
 use crate::language::same_language;
-use crate::mpv::{Track, TrackKind};
+use crate::mpv::{SubAdd, Track, TrackKind};
 use crate::support_dir::app_support_dir;
 
 use super::PlayerView;
@@ -52,12 +52,30 @@ impl SubtitleReadiness {
     }
 }
 
+/// A conversion's subtitle from the server. Its first extraction of a track can outlast
+/// the network timeout; it finishes anyway and answers the next time, so what might
+/// answer differently is asked twice more, and a refusal is not asked again.
+async fn fetch_copy(api: &Api, url: &str) -> anyhow::Result<Vec<u8>> {
+    let mut fetched = api.bytes(url).await;
+    for _ in 0..2 {
+        if !fetched.as_ref().is_err_and(is_transient) {
+            break;
+        }
+        fetched = api.bytes(url).await;
+    }
+    fetched
+}
+
 impl PlayerView {
     pub(super) fn tracks_changed(&mut self, tracks: Vec<Track>, cx: &mut Context<Self>) {
-        // the fetched track has arrived
-        if (self.playback.fetching.as_ref())
-            .is_some_and(|(index, _)| copy(&tracks, *index).is_some())
+        // the fetched track has arrived: selected only now, so one picked away from while
+        // it loaded never takes over
+        if let Some(sid) =
+            (self.playback.fetching.as_ref()).and_then(|(index, _)| copy(&tracks, *index))
         {
+            self.with_mpv("select_track", |mpv| {
+                mpv.select_track(TrackKind::Subtitle, Some(sid))
+            });
             self.playback.fetching = None;
         }
         self.playback.mpv_tracks = tracks;
@@ -95,8 +113,9 @@ impl PlayerView {
             let Some(mpv) = &self.mpv else {
                 return;
             };
+            let (select, purpose) = (sub.is_default, SubAdd::Sidecar);
             if let Err(err) =
-                mpv.add_subtitle(&sub.url, &sub.title, &sub.lang, sub.is_default, load)
+                mpv.add_subtitle(&sub.url, &sub.title, &sub.lang, select, load, purpose)
             {
                 logged::<(), _>("add_subtitle", Err(err));
                 self.playback.subtitle_readiness.settle();
@@ -131,17 +150,11 @@ impl PlayerView {
         // nothing shows while it comes
         logged("select_track", mpv.select_track(TrackKind::Subtitle, None));
         let url = self.api.subtitle_url(item, index, format.extension());
+        self.playback.fetch_request += 1;
+        let purpose = SubAdd::Fetched(self.playback.fetch_request);
         let api = self.api.clone();
         let task = cx.spawn(async move |this, cx| {
-            let mut fetched = api.bytes(&url).await;
-            // a server's first extraction of a track can outlast the network timeout; it
-            // finishes anyway, and answers at once the next time
-            for _ in 0..2 {
-                if fetched.is_ok() {
-                    break;
-                }
-                fetched = api.bytes(&url).await;
-            }
+            let fetched = fetch_copy(&api, &url).await;
             let _ = this.update(cx, |this, cx| {
                 let Some(mpv) = &this.mpv else {
                     return;
@@ -162,11 +175,10 @@ impl PlayerView {
                     .and_then(|()| {
                         let file = file.to_string_lossy();
                         let lang = stream.lang.as_deref().unwrap_or_default();
-                        mpv.add_subtitle(&file, &stream.title, lang, true, load)
+                        mpv.add_subtitle(&file, &stream.title, lang, false, load, purpose)
                     });
                 if let Err(err) = added {
-                    this.flash("Couldn't load that subtitle".into(), cx);
-                    this.subtitle_added(Err(err), cx);
+                    this.subtitle_added(purpose, Err(err), cx);
                 }
             });
         });
@@ -195,16 +207,31 @@ impl PlayerView {
         self.relist();
     }
 
-    pub(super) fn subtitle_added(&mut self, result: Result<(), String>, cx: &mut Context<Self>) {
-        if let Err(err) = result {
+    pub(super) fn subtitle_added(
+        &mut self,
+        purpose: SubAdd,
+        result: Result<(), String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(err) = &result {
             crate::log::write(&format!("external subtitle addition failed: {err}"));
-            // nothing is coming: stop showing it as picked
-            if self.playback.fetching.take().is_some() {
-                self.relist();
+        }
+        match purpose {
+            SubAdd::Sidecar => {
+                self.playback.subtitle_readiness.settle();
+                self.apply_tracks_if_ready(cx);
+            }
+            // nothing is coming: stop showing it as picked, unless the pick has moved on
+            SubAdd::Fetched(request) => {
+                if result.is_err()
+                    && request == self.playback.fetch_request
+                    && self.playback.fetching.take().is_some()
+                {
+                    self.relist();
+                    self.flash("Couldn't load that subtitle".into(), cx);
+                }
             }
         }
-        self.playback.subtitle_readiness.settle();
-        self.apply_tracks_if_ready(cx);
     }
 
     fn apply_tracks_if_ready(&mut self, cx: &mut Context<Self>) {
@@ -579,9 +606,11 @@ pub(super) fn find_track(
 
 #[cfg(test)]
 mod tests {
+    use super::fetch_copy;
     use super::{SubtitleReadiness, converted_audio, find_track, track_key};
     use crate::config::{LanguagePref, TrackChoice, TrackKey, TrackPrefs};
-    use crate::mpv::{FileEvent, MpvEvent, Track, TrackKind};
+    use crate::jellyfin::tests::{api_for, scripted_server};
+    use crate::mpv::{FileEvent, MpvEvent, SubAdd, Track, TrackKind};
 
     fn audio(id: i64, index: i64, title: Option<&str>) -> Track {
         Track {
@@ -745,13 +774,37 @@ mod tests {
         // the old load's replies are dropped before they reach its readiness
         let late = MpvEvent::File {
             load: 1,
-            event: FileEvent::SubtitleAdded(Ok(())),
+            event: FileEvent::SubtitleAdded(SubAdd::Sidecar, Ok(())),
         };
         assert!(!late.is_current(Some(2)));
         let failed = MpvEvent::File {
             load: 1,
-            event: FileEvent::SubtitleAdded(Err("404".into())),
+            event: FileEvent::SubtitleAdded(SubAdd::Sidecar, Err("404".into())),
         };
         assert!(!failed.is_current(Some(2)));
+    }
+
+    #[test]
+    fn only_what_might_answer_differently_is_asked_again() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for (statuses, asked, ok) in [
+            (vec![401], 1, false),
+            (vec![404], 1, false),
+            (vec![500, 200], 2, true),
+            (vec![500, 500, 500], 3, false),
+        ] {
+            let count = Arc::new(AtomicUsize::new(0));
+            let (seen, answers) = (count.clone(), statuses.clone());
+            let server = scripted_server(move |_| {
+                let at = seen.fetch_add(1, Ordering::SeqCst);
+                (answers.get(at).copied().unwrap_or(200), "cue".into())
+            });
+            let url = format!("{server}/subtitle.srt");
+            let result = futures::executor::block_on(fetch_copy(&api_for(&server).0, &url));
+            assert_eq!(result.is_ok(), ok, "{statuses:?}");
+            assert_eq!(count.load(Ordering::SeqCst), asked, "{statuses:?}");
+        }
     }
 }

@@ -81,11 +81,39 @@ pub enum FileEvent {
     ReadFailed,
     /// Audio and subtitle tracks of the current file.
     Tracks(Vec<Track>),
-    SubtitleAdded(Result<(), String>),
+    SubtitleAdded(SubAdd, Result<(), String>),
     /// A seek began, the player's own or the resume jump.
     Seek,
     /// Playback ran out of data and is waiting for more.
     Stalled,
+}
+
+/// What a `sub-add` was for, so its reply is credited to that and nothing else.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SubAdd {
+    /// One of the file's external subtitles, added as it loaded.
+    Sidecar,
+    /// The player's own fetch of a conversion's track, by request number (from 1).
+    Fetched(u32),
+}
+
+impl SubAdd {
+    /// The command's reply userdata: the load it was for, and what it was.
+    fn userdata(self, load: i64) -> u64 {
+        let request = match self {
+            Self::Sidecar => 0,
+            Self::Fetched(request) => request,
+        };
+        (load as u64) << 32 | u64::from(request)
+    }
+
+    pub(super) fn from_userdata(userdata: u64) -> (i64, Self) {
+        let add = match userdata as u32 {
+            0 => Self::Sidecar,
+            request => Self::Fetched(request),
+        };
+        ((userdata >> 32) as i64, add)
+    }
 }
 
 /// Why a file ended, read from mpv's end reason and the file's own log lines.
@@ -388,12 +416,13 @@ impl Mpv {
         lang: &str,
         select: bool,
         load: i64,
+        purpose: SubAdd,
     ) -> Result<(), String> {
         let flag = if select { "select" } else { "auto" };
         // async: sub-add downloads url; sync call froze UI on slow server. The reply's
-        // userdata is the load, so the event thread can tie it to its file unaided.
+        // userdata says what it was for, so the event thread can tie it up unaided.
         self.handle
-            .command_async(load as u64, &["sub-add", url, flag, title, lang])
+            .command_async(purpose.userdata(load), &["sub-add", url, flag, title, lang])
     }
 
     /// Nudges audio timing by `delta` seconds.

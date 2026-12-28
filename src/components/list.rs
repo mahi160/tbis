@@ -24,6 +24,21 @@ pub fn focus_frame(row: Stateful<Div>, focused: bool, cx: &App) -> Stateful<Div>
     }
 }
 
+/// Says what a card or row is to a screen reader. `focused` is the one the keyboard is on
+/// inside a group that holds the real focus.
+pub fn named(
+    element: Stateful<Div>,
+    name: impl Into<SharedString>,
+    focused: bool,
+) -> Stateful<Div> {
+    let element = element.role(Role::Button).aria_label(name.into());
+    if focused {
+        element.aria_active_descendant().aria_selected(true)
+    } else {
+        element
+    }
+}
+
 /// A row that is its own Tab stop, ringed while the keyboard is on it.
 pub fn tab_stop(row: Stateful<Div>, cx: &App) -> Stateful<Div> {
     let ring = color::ring(cx);

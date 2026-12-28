@@ -65,6 +65,14 @@ impl PlayerView {
             self.playback.about.previous.is_some(),
             self.playback.about.next.is_some(),
         );
+        let info = self.now_playing_info();
+        if let Some(now_playing) = &mut self.now_playing {
+            now_playing.update(&info);
+        }
+    }
+
+    /// What the system should show for the item that is playing.
+    pub(in crate::player) fn now_playing_info(&self) -> Info {
         // Episode: "S01E06 · Name" over the Series title; Movie: its name alone
         let (title, subtitle) = match &self.playback.about.subtitle {
             Some(episode) => (
@@ -73,12 +81,15 @@ impl PlayerView {
             ),
             None => (self.playback.about.title.to_string(), None),
         };
-        now_playing.update(&Info {
+        // buffering and seeking hold the position too, without being a pause
+        let held = self.paused || self.core_idle;
+        Info {
             title,
             subtitle,
             duration: self.playback.duration,
             elapsed: self.playback.time,
-            rate: if self.paused { 0. } else { self.speed },
-        });
+            rate: if held { 0. } else { self.speed },
+            paused: self.paused,
+        }
     }
 }

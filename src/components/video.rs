@@ -14,7 +14,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::components::OnClick;
-use crate::components::button::{button, ghost_button, primary_button};
+use crate::components::button::{VegaSize as _, button, ghost_button, primary_button};
 use crate::components::status::{Tone, error_panel};
 use crate::components::typography::{caption, strong};
 use crate::design::overlay::{self, black, white};
@@ -37,36 +37,57 @@ pub fn video_surface(id: &'static str) -> Stateful<Div> {
     div().id(id).absolute().inset_0()
 }
 
-/// Top chrome: fades from black down to clear.
+/// Top chrome: dark behind its content, fading to clear below it.
 pub fn top_bar() -> Div {
     h_flex()
         .block_mouse_except_scroll()
-        // fixed: clears the traffic lights
-        .pt(sp(9.))
+        .pt(size::video_top_clearance())
         .px(gap::group())
         .pb(gap::group())
         .gap(gap::item())
+        .relative()
         .bg(linear_gradient(
             180.,
-            linear_color_stop(black(0.65), 0.),
-            linear_color_stop(overlay::CLEAR, 1.),
+            linear_color_stop(black(0.75), 0.),
+            linear_color_stop(overlay::CHROME, 1.),
         ))
+        .child(
+            div()
+                .absolute()
+                .top(relative(1.))
+                .left_0()
+                .right_0()
+                .h(size::video_fade())
+                .bg(fade_from(180.)),
+        )
 }
 
-/// Bottom chrome: fades from black up to clear; content centered at max width.
+/// From the bars' darkness to clear, away from the edge the angle starts at.
+fn fade_from(angle: f32) -> Background {
+    linear_gradient(
+        angle,
+        linear_color_stop(overlay::CHROME, 0.),
+        linear_color_stop(overlay::CLEAR, 1.),
+    )
+}
+
+/// Bottom chrome: dark behind its content, fading to clear above it; content
+/// centered at max width.
 pub fn bottom_bar(content: impl IntoElement) -> Div {
     div()
         .block_mouse_except_scroll()
-        // fixed: room for the gradient to fade
-        .pt(sp(14.))
-        .px(gap::group())
-        .pb(gap::group())
-        .bg(linear_gradient(
-            0.,
-            linear_color_stop(black(0.78), 0.),
-            linear_color_stop(overlay::CLEAR, 1.),
-        ))
-        .child(v_flex().w_full().max_w(sp(272.)).mx_auto().child(content))
+        .child(div().h(size::video_fade()).bg(fade_from(0.)))
+        .child(
+            div()
+                .px(gap::group())
+                .pb(gap::group())
+                .bg(linear_gradient(
+                    0.,
+                    linear_color_stop(black(0.85), 0.),
+                    linear_color_stop(overlay::CHROME, 1.),
+                ))
+                .child(v_flex().w_full().max_w(sp(272.)).mx_auto().child(content)),
+        )
 }
 
 /// Title over an optional mono subtitle.
@@ -85,7 +106,7 @@ pub fn video_title(title: SharedString, subtitle: Option<SharedString>, mono: Sh
             div()
                 .font_family(mono)
                 .text_size(text::meta())
-                .text_color(white(0.55))
+                .text_color(overlay::TEXT_MUTED)
                 .truncate()
                 .child(subtitle)
         }))
@@ -147,17 +168,20 @@ fn banner_layer(scrim: impl IntoElement + Styled) -> AnyElement {
 
 /// Spinner centered on the video, for buffering.
 pub fn overlay_spinner() -> AnyElement {
-    centered_overlay()
-        .child(Spinner::new().large().color(overlay::WHITE))
-        .into_any_element()
+    // boxed, as a bare white spinner is lost on a bright frame
+    banner_layer(div().child(Spinner::new().large().color(overlay::WHITE)))
 }
 
 /// Picture-in-Picture window chrome: `buttons` centered in a scrim and `seek_bar`
-/// along the bottom, shown on hover. Dragging anywhere else moves the window.
+/// along the bottom, shown on hover, or while `revealed` for the keyboard. Dragging
+/// anywhere else moves the window.
 pub fn pip_frame(
     buttons: impl IntoIterator<Item = impl IntoElement>,
     seek_bar: impl IntoElement,
+    offer: Option<Div>,
+    revealed: bool,
 ) -> Stateful<Div> {
+    let hidden = if revealed { 1. } else { 0. };
     div()
         .id("pip")
         .group("pip")
@@ -173,7 +197,7 @@ pub fn pip_frame(
                 .p(gap::tight())
                 .rounded(radius::base())
                 .bg(overlay::SCRIM)
-                .opacity(0.)
+                .opacity(hidden)
                 .group_hover("pip", |s| s.opacity(1.))
                 // clicks on the buttons must not start a window drag
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -191,11 +215,38 @@ pub fn pip_frame(
                     linear_color_stop(black(0.6), 0.),
                     linear_color_stop(overlay::CLEAR, 1.),
                 ))
-                .opacity(0.)
+                .opacity(hidden)
                 .group_hover("pip", |s| s.opacity(1.))
                 // scrubbing must not start a window drag
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(seek_bar),
+        )
+        .children(offer)
+}
+
+/// PiP's next-Episode offer along the top, shown without hovering: it runs out.
+pub fn pip_up_next(seconds_left: u64, on_play: OnClick, on_cancel: OnClick, cx: &App) -> Div {
+    h_flex()
+        .absolute()
+        .top(gap::item())
+        .gap(gap::tight())
+        .p(gap::tight())
+        .rounded(radius::base())
+        .bg(overlay::CARD)
+        .text_color(overlay::WHITE)
+        // its buttons must not start a window drag
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(caption(format!("Next in {seconds_left}s"), cx).text_color(overlay::TEXT_MUTED))
+        .child(
+            primary_button("pip-up-next-play", "Play now")
+                .xs()
+                .on_click(on_play),
+        )
+        .child(
+            ghost_button("pip-up-next-cancel", "Cancel", cx)
+                .xs()
+                .text_color(overlay::WHITE)
+                .on_click(on_cancel),
         )
 }
 
@@ -289,12 +340,10 @@ pub type InfoGroup = (&'static str, Vec<(&'static str, String)>);
 /// "Playback info" card: titled groups of label/value rows.
 /// `close` sits beside the heading; the panel stays up until closed, not with the controls.
 pub fn info_panel(groups: &[InfoGroup], close: impl IntoElement) -> Div {
-    overlay_card(black(0.72))
-        .absolute()
-        // fixed: clears the top bar
-        .top(sp(24.))
-        .left(gap::group())
-        .w(sp(70.))
+    let card = overlay_card(black(0.72))
+        .id("info-panel")
+        .min_h_0()
+        .overflow_y_scroll()
         .gap(gap::group())
         .text_size(text::meta())
         .child(
@@ -333,7 +382,15 @@ pub fn info_panel(groups: &[InfoGroup], close: impl IntoElement) -> Div {
                                 .child(value.clone()),
                         )
                 }))
-        }))
+        }));
+    v_flex()
+        .absolute()
+        // fixed: clears the top bar and the timeline, scrolling when that is too short
+        .top(sp(24.))
+        .bottom(size::video_bottom_chrome())
+        .left(gap::group())
+        .w(sp(70.))
+        .child(card)
 }
 
 /// Elapsed time, `slider` over a `buffered` bar (fraction of the duration) with

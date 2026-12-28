@@ -164,7 +164,11 @@ fn plain_icon(
     icon: impl Into<Icon>,
     tooltip: impl Into<SharedString>,
 ) -> Button {
-    square(plain(id).ghost().icon(icon), tokens().button.icon).tooltip(tooltip)
+    let tooltip = tooltip.into();
+    // a tooltip only describes a button; without a label it has no accessible name
+    square(plain(id).ghost().icon(icon), tokens().button.icon)
+        .accessibility_label(tooltip.clone())
+        .tooltip(tooltip)
 }
 
 /// Ghost icon button at the shared radius, for the Player's bars.
@@ -191,7 +195,9 @@ pub fn round_icon_button(
 /// Avatar (initials of `name`) as a ghost button at the recipe's avatar size, on the shared radius.
 pub fn avatar_button(id: impl Into<ElementId>, name: impl Into<SharedString>, cx: &App) -> Button {
     let size = tokens().avatar.default;
+    let name = name.into();
     square(ghost(plain(id).with_size(Size::Small), cx), size)
+        .accessibility_label(format!("Account menu, {name}"))
         .p(px(0.))
         .rounded(radius::base())
         .child(super::avatar::avatar(None, name, sp(size), cx))

@@ -2,8 +2,8 @@
 
 use super::bench::FileBench;
 use super::{
-    EndReason, FileEnds, FileEvent, Handle, MpvEvent, PlayerEvent, Track, TrackKind, get_string,
-    node,
+    EndReason, FileEnds, FileEvent, Handle, MpvEvent, PlayerEvent, SubAdd, Track, TrackKind,
+    get_string, node,
 };
 
 use std::ffi::CStr;
@@ -178,8 +178,9 @@ pub(super) fn event_thread(
                 }
             }
             mpv_event_id_MPV_EVENT_COMMAND_REPLY => {
-                // sub-add is the only async command; its userdata is the load it was for
-                let load = Some(event.reply_userdata as i64);
+                // sub-add is the only async command; its userdata names the load and purpose
+                let (load, purpose) = SubAdd::from_userdata(event.reply_userdata);
+                let load = Some(load);
                 let result = if event.error < 0 {
                     let msg = unsafe { CStr::from_ptr(mpv_error_string(event.error)) };
                     Err(msg.to_string_lossy().into_owned())
@@ -187,7 +188,7 @@ pub(super) fn event_thread(
                     Ok(())
                 };
                 send_file(load, FileEvent::Tracks(read_tracks(mpv)));
-                send_file(load, FileEvent::SubtitleAdded(result));
+                send_file(load, FileEvent::SubtitleAdded(purpose, result));
             }
             mpv_event_id_MPV_EVENT_FILE_LOADED => {
                 evidence.opened = true;
@@ -384,8 +385,20 @@ mod tests {
     use super::{
         EndReason, FileEvent, Instant, MpvEvent, PlayerEvent, TIME_EVERY, TimeThrottle, TrackKind,
     };
+    use crate::mpv::SubAdd;
     use crate::mpv::node::build::{array, flag, int, map, string};
     use std::time::Duration;
+
+    #[test]
+    fn a_sub_add_reply_names_its_load_and_purpose() {
+        for add in [
+            SubAdd::Sidecar,
+            SubAdd::Fetched(1),
+            SubAdd::Fetched(u32::MAX),
+        ] {
+            assert_eq!(SubAdd::from_userdata(add.userdata(7)), (7, add));
+        }
+    }
 
     #[test]
     fn tracks_come_from_one_track_list_node() {

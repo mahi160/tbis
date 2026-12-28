@@ -5,7 +5,8 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-if last=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null); then
+last=$(sh scripts/last-release.sh)
+if [ -n "$last" ]; then
     range="$last..HEAD"
 else
     range=HEAD

@@ -94,8 +94,8 @@ impl ShaderProfile {
 
 /// Written once per process; `None` if any write failed.
 fn extract_dir() -> Option<PathBuf> {
-    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
-    DIR.get_or_init(|| extract("shaders", FILES)).clone()
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    extract(&DIR, "shaders", FILES)
 }
 
 #[cfg(test)]

@@ -145,61 +145,84 @@ fn remove_any(path: &Path) -> io::Result<()> {
     }
 }
 
+/// `fs::rename`, passed in so tests can fail any one of them.
+type Rename<'a> = dyn FnMut(&Path, &Path) -> io::Result<()> + 'a;
+
+/// The user's way to put `live` back by hand, after a rename of ours failed.
+fn by_hand(live: &Path, aside: Option<&Path>, err: &io::Error) -> String {
+    match aside {
+        Some(aside) => format!(
+            "replace {} with {} ({err})",
+            live.display(),
+            aside.display()
+        ),
+        None => format!("delete {} ({err})", live.display()),
+    }
+}
+
 /// Moves one staged item into the install, its current version aside. Returns whether
-/// there was a current version. On failure the current version is back in place.
-fn swap_one(bundle: &Path, stage: &Path, name: &str) -> Result<bool> {
+/// there was a current version. A failure also says what is left to do by hand, when
+/// the current version could not be put back.
+fn swap_one(
+    bundle: &Path,
+    stage: &Path,
+    name: &str,
+    rename: &mut Rename,
+) -> Result<bool, (anyhow::Error, Option<String>)> {
     let live = bundle.join(name);
     let aside = aside_path(bundle, stage, name);
     let had_old = live.exists();
     if had_old {
-        fs::rename(&live, &aside).with_context(|| format!("can't move {name} aside"))?;
+        rename(&live, &aside).map_err(|err| (anyhow!("can't move {name} aside: {err}"), None))?;
     }
-    if let Err(err) = fs::rename(stage.join(name), &live) {
-        if had_old {
-            fs::rename(&aside, &live).with_context(|| {
-                format!(
-                    "can't restore {name} ({err}); old copy kept at {}",
-                    aside.display()
-                )
-            })?;
-        }
-        return Err(anyhow!("can't move {name} into place: {err}"));
+    if let Err(err) = rename(&stage.join(name), &live) {
+        let stranded = (had_old.then(|| rename(&aside, &live).err()).flatten())
+            .map(|restore| by_hand(&live, Some(&aside), &restore));
+        return Err((anyhow!("can't move {name} into place: {err}"), stranded));
     }
     Ok(had_old)
 }
 
-fn swap(bundle: &Path, stage: &Path, names: &[String]) -> Result<()> {
+fn swap(bundle: &Path, stage: &Path, names: &[String], rename: &mut Rename) -> Result<()> {
     let mut swapped = Vec::new();
     for name in names {
-        match swap_one(bundle, stage, name) {
+        match swap_one(bundle, stage, name, rename) {
             Ok(had_old) => swapped.push((name, had_old)),
-            Err(err) => return Err(roll_back(bundle, stage, &swapped, err)),
+            Err((cause, stranded)) => {
+                return Err(roll_back(bundle, stage, &swapped, cause, stranded, rename));
+            }
         }
     }
     Ok(())
 }
 
-/// Puts the already swapped items back, newest first.
+/// Puts the already swapped items back, newest first. `stranded` is what the item that
+/// failed already left to do.
 fn roll_back(
     bundle: &Path,
     stage: &Path,
     swapped: &[(&String, bool)],
     cause: anyhow::Error,
+    stranded: Option<String>,
+    rename: &mut Rename,
 ) -> anyhow::Error {
-    let mut failures = Vec::new();
+    let mut failures: Vec<_> = stranded.into_iter().collect();
     for (name, had_old) in swapped.iter().rev() {
         let live = bundle.join(name);
-        if let Err(err) = fs::rename(&live, stage.join(name)) {
-            failures.push(format!("{name}: {err}"));
-        } else if *had_old && let Err(err) = fs::rename(aside_path(bundle, stage, name), &live) {
-            failures.push(format!("{name}: {err}"));
+        let aside = had_old.then(|| aside_path(bundle, stage, name));
+        let restored = rename(&live, &stage.join(name)).and_then(|()| match &aside {
+            Some(aside) => rename(aside, &live),
+            None => Ok(()),
+        });
+        if let Err(err) = restored {
+            failures.push(by_hand(&live, aside.as_deref(), &err));
         }
     }
     if failures.is_empty() {
         cause.context("update failed; restored the current install")
     } else {
         cause.context(format!(
-            "update failed and rollback was incomplete ({})",
+            "update failed and rollback was incomplete. Quit tbis, then {}",
             failures.join("; ")
         ))
     }
@@ -213,7 +236,8 @@ pub fn install(bundle: &Path, zip: &[u8]) -> Result<()> {
     let names = validate(&mut archive)?;
     let stage = bundle.join(format!("{STAGE_PREFIX}{}", uuid::Uuid::new_v4()));
     fs::create_dir(&stage).context("can't stage an update beside the executable")?;
-    let result = extract(&mut archive, &stage).and_then(|()| swap(bundle, &stage, &names));
+    let result = extract(&mut archive, &stage)
+        .and_then(|()| swap(bundle, &stage, &names, &mut |from, to| fs::rename(from, to)));
     if result.is_ok() {
         // the next launch deletes the folder and its backups; without the marker both stay
         if let Err(err) = fs::File::create(stage.join(COMPLETE_MARKER)) {
@@ -469,7 +493,12 @@ mod tests {
         fs::write(stage.join("tbis.exe"), "new exe").unwrap();
         // libmpv-2.dll is not staged, so its move fails after tbis.exe was already swapped
         let names = ["tbis.exe".to_string(), "libmpv-2.dll".to_string()];
-        assert!(swap(&bundle, &stage, &names).is_err());
+        assert!(
+            swap(&bundle, &stage, &names, &mut |from, to| fs::rename(
+                from, to
+            ))
+            .is_err()
+        );
         assert_eq!(fs::read(bundle.join("tbis.exe")).unwrap(), b"old exe");
         assert_eq!(fs::read(bundle.join("libmpv-2.dll")).unwrap(), b"old dll");
         assert_eq!(
@@ -477,5 +506,52 @@ mod tests {
             [".tbis-update-test", "libmpv-2.dll", "tbis.exe"]
         );
         fs::remove_dir_all(bundle).unwrap();
+    }
+
+    #[test]
+    fn whichever_rename_fails_nothing_is_lost_or_called_restored() {
+        let names = ["a".to_string(), "b".to_string()];
+        // renames go: a aside, a in, b aside, b in, then the way back
+        for first in 0..4 {
+            for second in [None, Some(first + 1), Some(first + 2)] {
+                let bundle = temp_dir();
+                let stage = bundle.join("stage");
+                fs::create_dir(&stage).unwrap();
+                for name in &names {
+                    fs::write(bundle.join(name), "old").unwrap();
+                    fs::write(stage.join(name), "new").unwrap();
+                }
+                let mut count = 0;
+                let mut failed = Vec::new();
+                let err = swap(&bundle, &stage, &names, &mut |from, to| {
+                    let at = count;
+                    count += 1;
+                    if at == first || Some(at) == second {
+                        failed.push(at);
+                        return Err(io::Error::other("injected"));
+                    }
+                    fs::rename(from, to)
+                })
+                .unwrap_err();
+                let message = format!("{err:#}");
+                let mut intact = true;
+                for name in &names {
+                    let live = fs::read_to_string(bundle.join(name)).ok();
+                    if live.as_deref() != Some("old") {
+                        intact = false;
+                        // the only old copy is where the message says it is
+                        let aside = aside_path(&bundle, &stage, name);
+                        assert_eq!(fs::read_to_string(&aside).unwrap(), "old");
+                        assert!(message.contains(&aside.display().to_string()), "{message}");
+                    }
+                }
+                assert_eq!(
+                    message.contains("restored the current install"),
+                    intact,
+                    "{failed:?}: {message}"
+                );
+                fs::remove_dir_all(bundle).unwrap();
+            }
+        }
     }
 }

@@ -22,6 +22,8 @@ pub(super) trait DetailPage: 'static {
     fn mentions(&self, ids: &[String], cx: &App) -> bool;
     /// Reloads everything the page shows.
     fn reload(&self, cx: &mut App);
+    /// Whether some of what it shows did not load, so reopening it must ask again.
+    fn failed(&self, cx: &App) -> bool;
 }
 
 impl DetailPage for AnyView {
@@ -38,6 +40,10 @@ impl DetailPage for AnyView {
     }
 
     fn reload(&self, _: &mut App) {}
+
+    fn failed(&self, _: &App) -> bool {
+        false
+    }
 }
 
 impl DetailPage for Entity<MovieView> {
@@ -56,6 +62,10 @@ impl DetailPage for Entity<MovieView> {
     fn reload(&self, cx: &mut App) {
         self.update(cx, |view, cx| view.refresh(cx));
     }
+
+    fn failed(&self, cx: &App) -> bool {
+        self.read(cx).failed()
+    }
 }
 
 impl DetailPage for Entity<SeriesView> {
@@ -73,6 +83,10 @@ impl DetailPage for Entity<SeriesView> {
 
     fn reload(&self, cx: &mut App) {
         self.update(cx, |view, cx| view.refresh_details(cx));
+    }
+
+    fn failed(&self, cx: &App) -> bool {
+        self.read(cx).failed()
     }
 }
 

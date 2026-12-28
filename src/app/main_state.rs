@@ -5,6 +5,9 @@ use super::*;
 
 /// A scan can push several updates in quick succession.
 const PUSH_SETTLE: Duration = Duration::from_secs(2);
+/// Pushed user data is patched in at once; which items a row holds is asked for again
+/// this long after the first push of a burst.
+const USER_DATA_SETTLE: Duration = Duration::from_millis(500);
 
 impl Main {
     pub(super) fn searching(&self, cx: &App) -> bool {
@@ -86,20 +89,16 @@ impl Main {
     }
 
     fn apply_user_data(&self, changes: &[UserDataChange], cx: &mut App) {
-        let home = self.tab_visible(Tab::Home, cx);
         let movies = self.tab_visible(Tab::Movies, cx);
-        let series = self.tab_visible(Tab::Series, cx);
         self.home.update(cx, |view, cx| {
             view.apply_user_data(changes, cx);
             view.mark_stale();
-            if home {
-                view.refresh(cx);
-            }
         });
         self.movies
             .update(cx, |view, cx| view.apply_user_data(changes, movies, cx));
+        // marked stale, not reloaded: that waits for the burst to settle
         self.series
-            .update(cx, |view, cx| view.apply_user_data(changes, series, cx));
+            .update(cx, |view, cx| view.apply_user_data(changes, false, cx));
         self.search
             .update(cx, |view, cx| view.apply_user_data(changes, cx));
         let ids: Vec<_> = changes
@@ -238,6 +237,7 @@ impl AppView {
             _socket,
             _server_events,
             _library_reload: Task::ready(()),
+            _user_data_reload: None,
             player: None,
             player_return: None,
             _subscriptions,
@@ -248,7 +248,7 @@ impl AppView {
         Screen::Main(main)
     }
 
-    fn on_server_event(&mut self, event: ServerEvent, cx: &mut Context<Self>) {
+    pub(super) fn on_server_event(&mut self, event: ServerEvent, cx: &mut Context<Self>) {
         let Screen::Main(main) = &mut self.screen else {
             return;
         };
@@ -259,7 +259,24 @@ impl AppView {
                 main.resync(cx);
             }
             ServerEvent::Disconnected => cx.set_global(Push(false)),
-            ServerEvent::UserDataChanged(changes) => main.apply_user_data(&changes, cx),
+            ServerEvent::UserDataChanged(changes) => {
+                main.apply_user_data(&changes, cx);
+                // not restarted by later pushes, which could put it off for ever
+                if main._user_data_reload.is_none() {
+                    main._user_data_reload = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(USER_DATA_SETTLE).await;
+                        this.update(cx, |this, cx| {
+                            if let Screen::Main(main) = &mut this.screen {
+                                main._user_data_reload = None;
+                                if main.tab_on_screen(cx) || main.search_shown(cx) {
+                                    main.refresh_shown_if_stale(cx);
+                                }
+                            }
+                        })
+                        .ok();
+                    }));
+                }
+            }
             ServerEvent::LibraryChanged(change) => {
                 main.apply_library_change(&change, cx);
                 main._library_reload = cx.spawn(async move |this, cx| {

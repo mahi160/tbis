@@ -26,6 +26,8 @@ pub(super) enum Queued {
     },
     /// `wait` bounds how long mpv may take to stop reading.
     Teardown(Teardown, std::time::Duration),
+    /// Answered once no teardown of this item waits to be sent; see [`after_stop`].
+    AfterStop(String, oneshot::Sender<()>),
     /// Answered once everything queued before it has been sent.
     Flushed(oneshot::Sender<()>),
 }
@@ -98,10 +100,18 @@ impl Queued {
                 paused,
             } => api.report(report, &item, seconds, paused).await,
             Self::Teardown(teardown, wait) => teardown.run(api, sleep, wait).await,
-            Self::Flushed(done) => {
+            Self::Flushed(done) | Self::AfterStop(_, done) => {
                 let _ = done.send(());
                 Ok(())
             }
+        }
+    }
+
+    /// The item whose load this ends.
+    fn tears_down(&self) -> Option<&str> {
+        match self {
+            Self::Teardown(teardown, _) => Some(&teardown.item.id),
+            _ => None,
         }
     }
 
@@ -119,6 +129,19 @@ impl Queued {
     }
 }
 
+/// Resolves once the position of every closed load of `item_id` has been sent, so a read
+/// made then sees it.
+pub(super) fn after_stop(
+    reports: &UnboundedSender<Queued>,
+    item_id: &str,
+) -> impl Future<Output = ()> + use<> {
+    let (done, sent) = oneshot::channel();
+    let _ = reports.unbounded_send(Queued::AfterStop(item_id.to_owned(), done));
+    async move {
+        let _ = sent.await;
+    }
+}
+
 /// Adds `next` to the waiting messages, first dropping the Progress it makes obsolete:
 /// only its own stream's, and only back to the last message of any other sort, so
 /// nothing else is dropped or reordered. A Stopped or a teardown obsoletes all of it. A
@@ -133,7 +156,7 @@ fn enqueue(pending: &mut VecDeque<Queued>, next: Queued) {
             ..
         } => (item, matches!(report, Report::Progress).then_some(!*paused)),
         Queued::Teardown(teardown, _) => (&teardown.item, None),
-        Queued::Flushed(_) => {
+        Queued::Flushed(_) | Queued::AfterStop(..) => {
             pending.push_back(next);
             return;
         }
@@ -168,13 +191,22 @@ async fn drain<F: Future<Output = ()>>(
                 None => break,
             },
         };
+        let ending = queued.tears_down().map(str::to_owned);
         let mut sending = pin!(queued.send(&api, &sleep).fuse());
         // keep taking messages while the request is in flight, so a slow server
         // leaves no backlog of obsolete positions
         let sent = loop {
             futures::select_biased! {
-                arrived = rx.next() => if let Some(arrived) = arrived {
-                    enqueue(&mut pending, arrived);
+                arrived = rx.next() => match arrived {
+                    // nothing of this item's to wait for: not behind other items' reports
+                    Some(Queued::AfterStop(id, done))
+                        if ending.as_deref() != Some(&id)
+                            && !pending.iter().any(|q| q.tears_down() == Some(&id)) =>
+                    {
+                        let _ = done.send(());
+                    }
+                    Some(arrived) => enqueue(&mut pending, arrived),
+                    None => {}
                 },
                 sent = sending => break sent,
             }
@@ -224,7 +256,9 @@ mod tests {
 
     use futures::channel::{mpsc, oneshot};
 
-    use super::{Queued, Teardown, drain, enqueue};
+    use futures::FutureExt as _;
+
+    use super::{Queued, Teardown, after_stop, drain, enqueue};
     use crate::jellyfin::tests::{Request, api_for, scripted_server};
     use crate::jellyfin::{Conversion, PlaybackItem, Report, Route};
 
@@ -264,7 +298,7 @@ mod tests {
                     format!("{} {kind} {seconds}{paused}", item.id)
                 }
                 Queued::Teardown(teardown, _) => format!("{} teardown", teardown.item.id),
-                Queued::Flushed(_) => "flush".into(),
+                Queued::Flushed(_) | Queued::AfterStop(..) => "flush".into(),
             })
             .collect()
     }
@@ -309,6 +343,49 @@ mod tests {
                 "b progress 2",
             ]
         );
+    }
+
+    #[test]
+    fn a_read_waits_for_that_items_stop_and_no_other() {
+        let (seen_tx, seen) = channel::<Request>();
+        let (release, held) = channel::<()>();
+        let server = scripted_server(move |request| {
+            seen_tx.send(request.clone()).unwrap();
+            held.recv_timeout(Duration::from_secs(5)).unwrap();
+            (204, String::new())
+        });
+        let (api, _expired) = api_for(&server);
+        let (tx, rx) = mpsc::unbounded();
+        let no_wait = |_| futures::future::ready(());
+        let sender =
+            std::thread::spawn(move || futures::executor::block_on(drain(api, no_wait, rx)));
+        let stop = |id: &str| {
+            let teardown = Teardown {
+                item: item(id),
+                ended: None,
+                stopped: Some((120., false)),
+                played: false,
+            };
+            Queued::Teardown(teardown, Duration::ZERO)
+        };
+        tx.unbounded_send(stop("a")).unwrap();
+        let next = || seen.recv_timeout(Duration::from_secs(5)).unwrap();
+        next();
+
+        // `a`'s is in flight and `c`'s waits behind it
+        tx.unbounded_send(stop("c")).unwrap();
+        let mut in_flight = after_stop(&tx, "a").boxed();
+        let mut waiting = after_stop(&tx, "c").boxed();
+        futures::executor::block_on(after_stop(&tx, "b"));
+        assert!((&mut in_flight).now_or_never().is_none());
+        assert!((&mut waiting).now_or_never().is_none());
+
+        release.send(()).unwrap();
+        release.send(()).unwrap();
+        futures::executor::block_on(in_flight);
+        futures::executor::block_on(waiting);
+        drop(tx);
+        sender.join().unwrap();
     }
 
     #[test]

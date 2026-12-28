@@ -17,8 +17,11 @@ pub fn user_config_path() -> std::path::PathBuf {
 
 /// The user's mpv.conf text (Settings), empty when there is none. `Err` when it can't
 /// be read, and so must not be saved over.
-pub fn user_config() -> std::io::Result<String> {
-    read_config(&user_config_path())
+pub fn user_config(path: &std::path::Path) -> std::io::Result<String> {
+    match std::fs::read_to_string(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        result => result,
+    }
 }
 
 /// Why mpv.conf was not saved.
@@ -37,25 +40,13 @@ impl From<std::io::Error> for SaveError {
 
 /// Saves the user's mpv.conf over `base`, the text the edit started from, so another
 /// program's changes are not lost. Blank text removes it, so mpv runs on its defaults.
-pub fn save_user_config(text: &str, base: &str) -> Result<(), SaveError> {
-    replace_user_config(user_config_path(), text, base)
-}
-
-fn replace_user_config(path: std::path::PathBuf, text: &str, base: &str) -> Result<(), SaveError> {
+pub fn save_user_config(path: std::path::PathBuf, text: &str, base: &str) -> Result<(), SaveError> {
     // read again: one that has become unreadable must not be saved over either
-    let current = read_config(&path)?;
+    let current = user_config(&path)?;
     if current != base && current != text {
         return Err(SaveError::Changed(current));
     }
     Ok(save_user_config_to(path, text)?)
-}
-
-/// The file's text, empty when there is none.
-fn read_config(path: &std::path::Path) -> std::io::Result<String> {
-    match std::fs::read_to_string(path) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        result => result,
-    }
 }
 
 fn save_user_config_to(path: std::path::PathBuf, text: &str) -> std::io::Result<()> {
@@ -135,7 +126,7 @@ mod tests {
     fn user_config_changed_or_unreadable_since_it_was_read_is_not_saved_over() {
         let dir = temp_dir();
         let path = dir.join("mpv.conf");
-        let save = |text: &str, base: &str| replace_user_config(path.clone(), text, base);
+        let save = |text: &str, base: &str| save_user_config(path.clone(), text, base);
         let read = || std::fs::read_to_string(&path).unwrap();
 
         save("mine=1", "").unwrap();

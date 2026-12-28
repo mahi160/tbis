@@ -296,7 +296,8 @@ impl PlayerView {
             self.refocus(window, cx);
             return;
         }
-        if self.up_next().is_some() {
+        // in PiP the card is over there, not here to be dismissed
+        if self.up_next().is_some() && self.pip.is_none() {
             self.playback.about.next_cancelled = true;
         } else if window.is_fullscreen() {
             window.toggle_fullscreen();
@@ -316,7 +317,7 @@ impl PlayerView {
         }
     }
 
-    /// Like the skip button: switches without counting this Episode watched.
+    /// Switches without counting this Episode watched.
     pub(super) fn next_episode(
         &mut self,
         _: &NextEpisode,
@@ -417,7 +418,12 @@ impl PlayerView {
         self.refocus(window, cx);
     }
 
-    fn play_next_now(&mut self, _: &PlayNext, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn play_next_now(
+        &mut self,
+        _: &PlayNext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(next) = self.up_next().cloned() {
             self.playback.finished = true; // Play now / Enter counts the current Episode watched
             self.play_next(next, window, cx);

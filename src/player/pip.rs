@@ -7,14 +7,14 @@ use gpui_kit::component::{Root, WindowExt as _};
 use gpui_kit::*;
 
 use crate::components::button::round_icon_button;
-use crate::components::video::pip_frame;
+use crate::components::video::{pip_frame, pip_up_next};
 use crate::design::{self, color, overlay};
 
 use crate::mpv::{Mpv, VideoSize};
 
 use super::{
-    CONTEXT, Escape, NextEpisode, PlayerView, PreviousEpisode, SeekBack, SeekBackLong, SeekForward,
-    SeekForwardLong, TogglePause, TogglePip, logged,
+    CONTEXT, Escape, NextEpisode, PlayNext, PlayerView, PreviousEpisode, SeekBack, SeekBackLong,
+    SeekForward, SeekForwardLong, TogglePause, TogglePip, logged,
 };
 
 /// mpv sizes subtitles to the window, so they shrink to unreadable in PiP; this enlarges them.
@@ -36,6 +36,8 @@ struct Mirror {
     paused: bool,
     previous: bool,
     next: bool,
+    /// Whole seconds until the offered next Episode starts.
+    up_next_left: Option<u64>,
 }
 
 impl Mirror {
@@ -44,6 +46,7 @@ impl Mirror {
             paused: player.paused,
             previous: player.playback.about.previous.is_some(),
             next: player.playback.about.next.is_some(),
+            up_next_left: player.time_overlays().up_next_left,
         }
     }
 }
@@ -99,6 +102,19 @@ impl PipView {
             .update(cx, |player, cx| player.seek_by_step(forward, long, cx));
     }
 
+    fn play_offered(&mut self, cx: &mut App) {
+        on_main(self.player.clone(), cx, |player, window, cx| {
+            player.play_next_now(&PlayNext, window, cx)
+        });
+    }
+
+    fn cancel_offered(&mut self, cx: &mut App) {
+        let _ = self.player.update(cx, |player, cx| {
+            player.playback.about.next_cancelled = true;
+            cx.notify();
+        });
+    }
+
     fn back(&mut self, cx: &mut App) {
         on_main(self.player.clone(), cx, PlayerView::leave_pip);
     }
@@ -146,9 +162,18 @@ impl Render for PipView {
         });
         let back = round_icon_button("pip-return", "icons/pip.svg", "Back to Player")
             .on_click(cx.listener(|this, _, _, cx| this.back(cx)));
+        let offer = self.mirror.up_next_left.map(|left| {
+            let play = Box::new(cx.listener(|this, _, _, cx| this.play_offered(cx)));
+            let cancel = Box::new(cx.listener(|this, _, _, cx| this.cancel_offered(cx)));
+            pip_up_next(left, play, cancel, cx)
+        });
+        // a focused control nobody can see is a guess; the pointer reveals them by hover
+        let keyboard = window.last_input_was_keyboard() && self.focus.contains_focused(window, cx);
         pip_frame(
             previous.into_iter().chain([play]).chain(next).chain([back]),
             seek_bar,
+            offer,
+            keyboard,
         )
         // same keys as the Player, once PiP is clicked
         .key_context(CONTEXT)
@@ -161,6 +186,7 @@ impl Render for PipView {
         .on_action(cx.listener(|this, _: &SeekForwardLong, _, cx| this.seek(true, true, cx)))
         .on_action(cx.listener(|this, _: &PreviousEpisode, _, cx| this.episode(false, cx)))
         .on_action(cx.listener(|this, _: &NextEpisode, _, cx| this.episode(true, cx)))
+        .on_action(cx.listener(|this, _: &PlayNext, _, cx| this.play_offered(cx)))
         .on_action(cx.listener(|this, _: &TogglePip, _, cx| this.back(cx)))
         .on_action(cx.listener(|this, _: &Escape, _, cx| this.back(cx)))
         .on_action(cx.listener(|this, _: &crate::CloseWindow, _, cx| this.back(cx)))
@@ -278,18 +304,23 @@ impl PlayerView {
         cx.notify();
     }
 
-    /// Moves the video back into the Player's `window` and closes the PiP window.
+    /// Moves the video back into the Player's `window` and closes the PiP window. A failed
+    /// move leaves the video where it was, so its window stays.
     pub(super) fn leave_pip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(handle) = self.pip.take() else {
+        let Some(handle) = self.pip else {
             return;
         };
-        self.playback.scrubbing = None;
         if let Some(mpv) = &mut self.mpv {
-            scale_subs(mpv, 1. / PIP_SUB_SCALE);
             if let Err(err) = mpv.move_to(window) {
                 crate::log::write(&format!("PiP: moving video back failed: {err}"));
+                let note = format!("Cannot leave PiP: {err}");
+                window.push_notification(Notification::error(note), cx);
+                return;
             }
+            scale_subs(mpv, 1. / PIP_SUB_SCALE);
         }
+        self.pip = None;
+        self.playback.scrubbing = None;
         let _ = handle.update(cx, |_, pip_window, _| pip_window.remove_window());
         self.refocus(window, cx);
     }

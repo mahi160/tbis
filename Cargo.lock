@@ -7244,6 +7244,7 @@ dependencies = [
  "anyhow",
  "aws-lc-rs",
  "block2 0.6.2",
+ "chrono",
  "dirs 6.0.0",
  "embed-resource",
  "futures",

@@ -149,6 +149,7 @@ pub struct HomeView {
     hero: Carousel,
     hero_focus: FocusHandle,
     hero_dots_focus: FocusHandle,
+    hero_play_focus: FocusHandle,
     /// Whether Home is the page on screen.
     shown: bool,
     _enrich: Task<()>,
@@ -190,6 +191,7 @@ impl HomeView {
             hero: Carousel::default(),
             hero_focus: cx.focus_handle(),
             hero_dots_focus: cx.focus_handle(),
+            hero_play_focus: cx.focus_handle(),
             shown: false,
             _enrich: Task::ready(()),
             advance: None,
@@ -503,7 +505,7 @@ impl HomeView {
             .cursor
             .index(items.iter().map(|i| i.id.as_str()))
             .filter(|_| row.cursor.shown(window));
-        let hide_spoilers = cx.global::<HideSpoilers>().0;
+        let spoilers = *cx.global::<HideSpoilers>();
         items
             .iter()
             .enumerate()
@@ -524,7 +526,7 @@ impl HomeView {
                     return card::poster_card(&self.api, item, slot, on_play, on_open, window, cx);
                 }
                 // Continue Watching/Next Up stills give away unwatched Episodes
-                let spoiler = hide_spoilers && item.kind == Kind::Episode && !item.user_data.played;
+                let spoiler = spoilers.hides(item);
                 let still = self
                     .api
                     .wide_image_url(item)

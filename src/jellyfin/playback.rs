@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
-use futures::AsyncReadExt as _;
+use futures::{AsyncReadExt as _, FutureExt as _};
 use gpui_kit::http_client::{AsyncBody, Method};
 use serde::Deserialize;
 
@@ -224,19 +224,33 @@ impl Api {
         fitting(file, link)
     }
 
-    /// Bits per second the server's test download arrives at.
+    /// Bits per second the server's test download arrives at. `PROBE` bounds all of it:
+    /// a server or body that stalls must not hold playback back.
     async fn measure_link(&self) -> Result<u64> {
         let url = format!("{}/Playback/BitrateTest?Size=8000000", self.server);
         let request = self.authorized(&url).body(AsyncBody::empty())?;
-        let mut body = self.send(request).await?.into_body();
-        let mut buffer = vec![0; 64 << 10];
+        // the timer runs on reqwest's Tokio runtime, whichever executor polls it
+        let mut deadline = {
+            let _runtime = reqwest_client::runtime().enter();
+            std::pin::pin!(tokio::time::sleep(PROBE).fuse())
+        };
         let mut total = 0;
-        let start = Instant::now();
-        while start.elapsed() < PROBE {
-            match body.read(&mut buffer).await? {
-                0 => break,
-                read => total += read,
+        // the speed is the body's: waiting for headers is not part of it
+        let mut start = Instant::now();
+        let download = async {
+            let mut body = self.send(request).await?.into_body();
+            let mut buffer = vec![0; 64 << 10];
+            start = Instant::now();
+            loop {
+                match body.read(&mut buffer).await? {
+                    0 => return anyhow::Ok(()),
+                    read => total += read,
+                }
             }
+        };
+        futures::select_biased! {
+            _ = deadline => {}
+            result = std::pin::pin!(download.fuse()) => result?,
         }
         // nothing arrived: no speed to remember
         if total == 0 {
@@ -461,14 +475,14 @@ mod tests {
     use super::Api;
     use crate::config::Cap;
     use crate::jellyfin::Picks;
-    use crate::jellyfin::tests::{api_for, scripted_server};
+    use crate::jellyfin::tests::{Server, api_for, scripted_server};
     use crate::jellyfin::{Conversion, PlaybackItem, Report, Route};
 
     /// A server answering each request with the next of `responses` (status, JSON
     /// body), and the requests it got (first line, then body).
     fn scripted_api(
         responses: Vec<(u16, serde_json::Value)>,
-    ) -> (Api, std::sync::mpsc::Receiver<(String, String)>) {
+    ) -> (Api, std::sync::mpsc::Receiver<(String, String)>, Server) {
         let (requests_tx, requests_rx) = std::sync::mpsc::channel();
         let mut responses = responses.into_iter();
         let server = scripted_server(move |request| {
@@ -484,7 +498,7 @@ mod tests {
             };
             (status, body)
         });
-        (api_for(&server).0, requests_rx)
+        (api_for(&server).0, requests_rx, server)
     }
 
     fn next_request(requests: &std::sync::mpsc::Receiver<(String, String)>) -> (String, String) {
@@ -518,7 +532,7 @@ mod tests {
 
     #[test]
     fn original_requires_approval_for_the_items_own_file_without_a_client_cap() {
-        let (api, requests) = scripted_api(vec![
+        let (api, requests, _server) = scripted_api(vec![
             (200, item_json(&["other", "i"])),
             (
                 200,
@@ -574,7 +588,8 @@ mod tests {
             if let Some(session) = session {
                 answer["PlaySessionId"] = session.into();
             }
-            let (api, _requests) = scripted_api(vec![(200, item_json(&["i"])), (200, answer)]);
+            let (api, _requests, _server) =
+                scripted_api(vec![(200, item_json(&["i"])), (200, answer)]);
             let item = futures::executor::block_on(
                 api.playback_item("i", Cap::Original, |_| Picks::default()),
             )
@@ -585,7 +600,7 @@ mod tests {
 
     #[test]
     fn missing_requested_source_cannot_play_another_edition() {
-        let (api, requests) =
+        let (api, requests, _server) =
             scripted_api(vec![(200, item_json(&["other"])), (200, item_json(&[]))]);
         for _ in 0..2 {
             let err = futures::executor::block_on(
@@ -646,7 +661,7 @@ mod tests {
             ),
         ];
         for response in cases {
-            let (api, requests) = scripted_api(vec![(200, item_json(&["i"])), response]);
+            let (api, requests, _server) = scripted_api(vec![(200, item_json(&["i"])), response]);
             assert!(
                 futures::executor::block_on(
                     api.playback_item("i", Cap::Original, |_| Picks::default())
@@ -684,7 +699,7 @@ mod tests {
             ("VideoCodec=h264&AudioCodec=aac", Unknown),
         ] {
             let path = format!("/Videos/i/master.m3u8?MediaSourceId=i&PlaySessionId=ps&{codecs}");
-            let (api, requests) =
+            let (api, requests, _server) =
                 scripted_api(vec![(200, item_json(&["i"])), (200, server_offer(&path))]);
             let item = futures::executor::block_on(api.playback_item("i", Cap::Mbps(8), |_| PICKS))
                 .unwrap();
@@ -726,7 +741,7 @@ mod tests {
         let path = "/Videos/i/master.m3u8?MediaSourceId=i&PlaySessionId=ps&VideoCodec=h264";
         let mut item = item_json(&["i"]);
         item["MediaSources"][0]["Bitrate"] = 30_000_000.into();
-        let (api, requests) = scripted_api(vec![(200, item), (200, server_offer(path))]);
+        let (api, requests, _server) = scripted_api(vec![(200, item), (200, server_offer(path))]);
         // as after a stall: no new measurement
         api.assume_link(10);
         let item =
@@ -741,7 +756,7 @@ mod tests {
     fn an_empty_speed_test_is_not_remembered_and_auto_plays_the_original() {
         let mut item = item_json(&["i"]);
         item["MediaSources"][0]["Bitrate"] = 30_000_000.into();
-        let (api, requests) = scripted_api(vec![
+        let (api, requests, _server) = scripted_api(vec![
             (200, item),
             (200, serde_json::Value::Null),
             (
@@ -795,7 +810,7 @@ mod tests {
         ];
         for (endpoint, hints, expected) in cases {
             let path = format!("/Videos/i/{endpoint}?MediaSourceId=i&PlaySessionId=ps&{hints}");
-            let (api, _requests) =
+            let (api, _requests, _server) =
                 scripted_api(vec![(200, item_json(&["i"])), (200, server_offer(&path))]);
             let result = futures::executor::block_on(
                 api.playback_item("i", Cap::Original, |_| Picks::default()),
@@ -816,7 +831,7 @@ mod tests {
     #[test]
     fn cancelling_a_server_stream_before_start_only_deletes_its_encoder() {
         let path = "/Videos/i/master.m3u8?MediaSourceId=i&PlaySessionId=ps";
-        let (api, requests) = scripted_api(vec![
+        let (api, requests, _server) = scripted_api(vec![
             (200, item_json(&["i"])),
             (200, server_offer(path)),
             (204, serde_json::Value::Null),
@@ -896,6 +911,42 @@ mod tests {
                     500
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_speed_test_that_stalls_ends_within_its_budget() {
+        use std::io::{BufRead, BufReader, Write as _};
+
+        const HEAD: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n";
+        // stalls before the headers, before the first byte, and after some of them
+        for (sent, measured) in [
+            (Vec::new(), false),
+            (HEAD.to_vec(), false),
+            ([HEAD, &[0; 4096]].concat(), true),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let server = format!("http://{}", listener.local_addr().unwrap());
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let serving = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let mut request = BufReader::new(stream);
+                let mut line = String::new();
+                while line != "\r\n" {
+                    line.clear();
+                    assert_ne!(request.read_line(&mut line).unwrap(), 0);
+                }
+                request.get_mut().write_all(&sent).unwrap();
+                let _ = wait.recv_timeout(std::time::Duration::from_secs(20));
+            });
+            let api = api_for(&server).0;
+            let start = std::time::Instant::now();
+            let result = futures::executor::block_on(api.measure_link());
+            let elapsed = start.elapsed();
+            release.send(()).unwrap();
+            serving.join().unwrap();
+            assert_eq!(result.is_ok(), measured, "{result:?}");
+            assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
         }
     }
 }

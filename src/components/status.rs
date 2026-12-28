@@ -269,17 +269,37 @@ pub fn full_status(
 /// Error line kept above content that's still showing older data, with a small Retry
 /// beside it; `loading` puts Retry in its spinner state while the refresh runs.
 pub fn error_banner(error: SharedString, retry: OnClick, loading: bool, cx: &App) -> Div {
+    banner_line("error-banner", error, cx).child(
+        ghost_button("banner-retry", "Retry", cx)
+            .xs()
+            .loading(loading)
+            .on_click(retry),
+    )
+}
+
+/// A banner's sentence, ahead of its buttons. It wraps so they stay in the window.
+fn banner_line(id: &'static str, error: SharedString, cx: &App) -> Div {
     h_flex()
         .gap(gap::item())
         .items_center()
         .text_size(text::body())
         .text_color(color::danger(cx))
-        .child(LiveRegion::new("error-banner", error))
+        .child(div().min_w_0().child(LiveRegion::new(id, error)))
+}
+
+/// `error_banner` for a file changed both here and outside: neither copy is replaced
+/// without saying which.
+pub fn conflict_banner(error: SharedString, keep: OnClick, replace: OnClick, cx: &App) -> Div {
+    banner_line("conflict-banner", error, cx)
         .child(
-            ghost_button("banner-retry", "Retry", cx)
+            ghost_button("banner-keep", "Keep file", cx)
                 .xs()
-                .loading(loading)
-                .on_click(retry),
+                .on_click(keep),
+        )
+        .child(
+            ghost_button("banner-replace", "Replace file", cx)
+                .xs()
+                .on_click(replace),
         )
 }
 

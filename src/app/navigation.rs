@@ -154,8 +154,9 @@ impl AppView {
             return;
         };
         let (view, freshness) = match main.details.reopen::<V>(&item.id, cx) {
-            // push kept it current; without push it may have missed changes
-            Some(view) if push_connected(cx) => (view, Freshness::loaded()),
+            // push kept it current; without push it may have missed changes, and a
+            // failed load has nothing to keep
+            Some(view) if push_connected(cx) && !view.failed(cx) => (view, Freshness::loaded()),
             Some(view) => (view, Freshness::default()),
             None => {
                 let (api, item) = (main.api.clone(), item.clone());
@@ -197,9 +198,13 @@ impl AppView {
     }
 
     pub(super) fn open_stats(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Screen::Main(main) = &self.screen else {
+        let Screen::Main(main) = &mut self.screen else {
             return;
         };
+        // one at a time, and asked afresh: the history has moved since an older one
+        if let Some(at) = main.details.remove::<StatsPage>() {
+            main.search_layer.removed(at);
+        }
         let api = main.api.clone();
         let view = cx.new(|cx| StatsPage::new(api, cx));
         let page = Rc::new(AnyView::from(view.clone()));

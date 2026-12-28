@@ -9,7 +9,7 @@ mod writer;
 pub use prefs::*;
 pub use settings::*;
 pub use window::WindowState;
-pub use writer::{Saved, Writer};
+pub use writer::{BARRIER, Saved, Writer, logout_failed, within};
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -128,7 +128,26 @@ fn defaults() -> Config {
 fn failed_config(error: &str) -> Config {
     let mut config = defaults();
     config.load_failed = true;
-    config.load_error = Some(error.to_string());
+    config.load_error = Some(format!(
+        "Could not load saved configuration ({error}). It was not overwritten; fix or move config.json to recover."
+    ));
+    config
+}
+
+/// `config` read-only when the data folder could not be locked: without the lock another
+/// instance may be writing it, and a save could restore a signed-out session. A
+/// filesystem that has no locks at all saves as ever.
+pub fn without_ownership(mut config: Config, lock: &io::Error) -> Config {
+    if lock.kind() == io::ErrorKind::Unsupported {
+        return config;
+    }
+    config.load_failed = true;
+    config.load_error.get_or_insert_with(|| {
+        format!(
+            "Could not lock the data folder ({}). Changes won't be saved; fix its permissions and restart tbis.",
+            lock.kind()
+        )
+    });
     config
 }
 
@@ -169,6 +188,8 @@ fn save_to(config: &Config, path: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+
     use super::{
         Config, HomeLayout, LibraryGrouping, TrackPrefs, VideoQuality, WindowState, Writer,
         defaults, load_from, save_to,
@@ -181,9 +202,9 @@ mod tests {
 
     fn forget_session_at(config: &mut Config, path: &Path) -> Result<(), String> {
         let path = path.to_path_buf();
-        Writer::writing(move |config| save_to(config, &path))
-            .0
-            .forget_session(config)
+        let writer = Writer::writing(move |config| save_to(config, &path)).0;
+        futures::executor::block_on(writer.forget_session(config))
+            .map_err(|err| super::logout_failed(&err))
     }
 
     fn temp_path() -> PathBuf {
@@ -201,6 +222,22 @@ mod tests {
             token: TOKEN.into(),
         });
         config
+    }
+
+    #[test]
+    fn an_unlocked_data_folder_is_never_written() {
+        let path = std::env::temp_dir().join(format!("tbis-unowned-{}", uuid::Uuid::new_v4()));
+        let denied = io::Error::from(io::ErrorKind::PermissionDenied);
+        let config = super::without_ownership(signed_in(), &denied);
+        // still usable, only never saved
+        assert!(config.session.is_some());
+        assert!(super::load_error(&config).is_some());
+        assert!(save_to(&config, &path).is_err());
+        assert!(!path.exists());
+
+        let no_locks = io::Error::from(io::ErrorKind::Unsupported);
+        let config = super::without_ownership(signed_in(), &no_locks);
+        assert!(super::load_error(&config).is_none());
     }
 
     #[test]

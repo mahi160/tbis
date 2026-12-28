@@ -69,18 +69,19 @@ impl Cursor {
     /// The position in `ids` of the item the keyboard is on: the same item wherever it
     /// moved, else whatever now stands in its place. `None` when there are no items.
     pub fn index<'a>(&self, ids: impl IntoIterator<Item = &'a str>) -> Option<usize> {
-        let (id, was) = match &self.at {
-            Some((id, was)) => (Some(id.as_str()), *was),
-            None => (None, 0),
+        let mut ids = ids.into_iter();
+        // nothing to look for, so no walk through a long grid
+        let Some((id, was)) = &self.at else {
+            return ids.next().map(|_| 0);
         };
         let mut len = 0;
-        for (ix, other) in ids.into_iter().enumerate() {
-            if Some(other) == id {
+        for (ix, other) in ids.enumerate() {
+            if other == id {
                 return Some(ix);
             }
             len = ix + 1;
         }
-        (len > 0).then(|| was.min(len - 1))
+        (len > 0).then(|| (*was).min(len - 1))
     }
 
     /// Puts the keyboard on item `id` at `index`, to be scrolled into view.
@@ -173,7 +174,9 @@ pub fn group(
     }
     let on_key: OnKey = Rc::new(on_key);
     let focus = &cursor.focus;
-    let mut group = div().id(id).key_context(CONTEXT).track_focus(focus);
+    // a role gives the focused group a node, for the item under the cursor to sit in
+    let mut group = div().id(id).role(Role::Group);
+    group = group.key_context(CONTEXT).track_focus(focus);
     group = on::<MoveLeft>(group, Key::Move(Move::Left), focus, &on_key);
     group = on::<MoveRight>(group, Key::Move(Move::Right), focus, &on_key);
     group = on::<MoveUp>(group, Key::Move(Move::Up), focus, &on_key);

@@ -5,7 +5,8 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-if ! last=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null); then
+last=$(sh scripts/last-release.sh)
+if [ -z "$last" ]; then
     sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1
     exit 0
 fi

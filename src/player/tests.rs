@@ -7,11 +7,14 @@ use core::prelude::v1::test;
 use std::sync::Arc;
 
 use gpui_kit::component::Root;
+use gpui_kit::http_client::{AsyncBody, FakeHttpClient, HttpClient, Response};
 use gpui_kit::*;
 
 use super::*;
 use crate::config::{AutoSkip, SeekSteps};
 use crate::jellyfin::Session;
+use crate::jellyfin::{Segment, SegmentKind};
+use crate::mpv::{EndReason, FileEvent, MpvEvent, SubAdd};
 
 fn config() -> Config {
     serde_json::from_value(serde_json::json!({ "device_id": "test", "session": null }))
@@ -19,6 +22,10 @@ fn config() -> Config {
 }
 
 fn api() -> Api {
+    api_over(Arc::new(reqwest_client::ReqwestClient::new()))
+}
+
+fn api_over(http: Arc<dyn HttpClient>) -> Api {
     let (expired, _) = mpsc::unbounded();
     let session = Session {
         server: "http://127.0.0.1:1".into(),
@@ -27,7 +34,7 @@ fn api() -> Api {
         token: "test-token".into(),
     };
     Api::new(
-        Arc::new(reqwest_client::ReqwestClient::new()),
+        http,
         session,
         "http://127.0.0.1:1".into(),
         "device".into(),
@@ -211,6 +218,75 @@ fn a_reload_keeps_what_the_viewer_decided_about_the_item(cx: &mut TestAppContext
     });
 }
 
+#[gpui_kit::test]
+fn auto_skipped_credits_offer_the_next_episode_rather_than_jumping(cx: &mut TestAppContext) {
+    let (player, cx) = open(cx);
+    // position reports, as mpv sends them, for a file of 100 s
+    let at = |seconds: f64, cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            player.update(cx, |this, cx| {
+                let event = MpvEvent::File {
+                    load: 1,
+                    event: FileEvent::TimePos(seconds),
+                };
+                this.on_mpv(event, window, cx);
+            });
+        });
+    };
+    let credits = |start| Segment {
+        kind: SegmentKind::Outro,
+        start,
+        end: 100.,
+    };
+    let arrive = |start: f64, cx: &mut VisualTestContext| {
+        player.update(cx, |this, _| {
+            let item = serde_json::from_value(serde_json::json!({"Id": "e1"})).unwrap();
+            this.playback.item = Some(Arc::new(item));
+            this.playback.load = Some(1);
+            this.playback.finished = false;
+            this.playback.about.segments = vec![credits(start)];
+            this.playback.about.next = Some(Item::default());
+            this.playback.about.next_cancelled = false;
+            this.playback.about.credits_offer = None;
+            this.playback.about.auto_skipped = None;
+        });
+        at(start, cx);
+    };
+    let state = |cx: &mut VisualTestContext| {
+        player.read_with(cx, |this, _| {
+            (this.time_overlays().up_next_left, this.playback.finished)
+        })
+    };
+
+    // 45 s before the end: 30 s to decide, then on
+    arrive(55., cx);
+    assert_eq!(state(cx), (Some(30), false));
+    at(70., cx);
+    assert_eq!(state(cx), (Some(15), false));
+    at(85., cx);
+    assert!(state(cx).1, "the offer ran out");
+
+    // cancelled: the credits play, and nothing follows
+    arrive(55., cx);
+    player.update(cx, |this, _| this.playback.about.next_cancelled = true);
+    at(85., cx);
+    assert_eq!(state(cx), (None, false));
+
+    // sought past the offer, or back before it
+    arrive(55., cx);
+    for seconds in [95., 20.] {
+        at(seconds, cx);
+        assert!(!state(cx).1, "{seconds}");
+    }
+    assert_eq!(state(cx), (None, false));
+
+    // late credits run into the end of the file, which takes it from there
+    arrive(90., cx);
+    assert_eq!(state(cx), (Some(10), false));
+    at(100., cx);
+    assert!(!state(cx).1);
+}
+
 /// A window that never draws its Player, as a minimized one doesn't.
 struct Undrawn;
 
@@ -252,4 +328,119 @@ fn sleep_is_held_off_only_while_playing_though_nothing_is_drawn(cx: &mut TestApp
     assert!(held_off(true, false));
     // still loading
     assert!(!held_off(false, false));
+}
+
+#[gpui_kit::test]
+fn the_next_episode_stays_on_offer_while_the_video_is_in_pip(cx: &mut TestAppContext) {
+    let (player, cx) = open(cx);
+    cx.update(|window, cx| {
+        let elsewhere = window.window_handle();
+        player.update(cx, |this, _| {
+            this.playback.duration = 100.;
+            this.playback.time = 80.;
+            this.playback.about.next = Some(Item::default());
+            // any window: only that the video is in PiP matters here
+            this.pip = Some(elsewhere);
+            assert!(this.up_next().is_some(), "PiP can still cancel it");
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn a_stream_cut_short_of_the_items_runtime_is_not_watched(cx: &mut TestAppContext) {
+    let (player, cx) = open(cx);
+    cx.update(|window, cx| {
+        player.update(cx, |this, cx| {
+            this.playback.load = Some(1);
+            this.playback.about.source.run_time_ticks = Some(900_000_000);
+            // with no length in the stream, mpv reports what arrived as the duration
+            this.playback.duration = 33.;
+            this.playback.time = 33.;
+            for event in [FileEvent::ReadFailed, FileEvent::EndFile(EndReason::Eof)] {
+                this.on_mpv(MpvEvent::File { load: 1, event }, window, cx);
+            }
+            assert!(!this.playback.finished);
+            assert!(this.playback.error.is_some(), "Retry is offered");
+            assert_eq!(this.playback.time, 33.);
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn buffering_stops_the_system_clock_without_pausing(cx: &mut TestAppContext) {
+    let (player, cx) = open(cx);
+    cx.update(|window, cx| {
+        player.update(cx, |this, cx| {
+            this.playback.load = Some(1);
+            let mut after = |event| {
+                this.on_mpv(MpvEvent::File { load: 1, event }, window, cx);
+                let info = this.now_playing_info();
+                (info.rate, info.paused)
+            };
+            assert_eq!(after(FileEvent::CoreIdle(false)), (1., false));
+            assert_eq!(after(FileEvent::CoreIdle(true)), (0., false));
+            assert_eq!(after(FileEvent::CoreIdle(false)), (1., false));
+            assert_eq!(after(FileEvent::Pause(true)), (0., true));
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn segments_and_neighbours_do_not_wait_for_each_other(cx: &mut TestAppContext) {
+    let (player, cx) = open(cx);
+    for held in ["/MediaSegments", "/Episodes"] {
+        let http = FakeHttpClient::create(move |request| {
+            let path = request.uri().path().to_string();
+            async move {
+                if path.contains(held) {
+                    futures::future::pending::<()>().await;
+                }
+                let body = if path.contains("/MediaSegments") {
+                    r#"{"Items":[{"Type":"Intro","StartTicks":0,"EndTicks":100000000}]}"#
+                } else {
+                    r#"{"Items":[{"Id":"b","Name":"b"},{"Id":"c","Name":"c"}]}"#
+                };
+                Ok(Response::builder().body(AsyncBody::from(body.to_string()))?)
+            }
+        });
+        let api = api_over(http);
+        player.update(cx, |this, cx| {
+            this.playback.about.segments.clear();
+            this.playback.about.next = None;
+            this.playback._load = cx.spawn(async move |this, cx| {
+                let series = Some("s".into());
+                PlayerView::look_up_extras(this, api, "b".into(), series, None, cx).await;
+            });
+        });
+        cx.run_until_parked();
+        player.read_with(cx, |this, _| {
+            let next = this
+                .playback
+                .about
+                .next
+                .as_ref()
+                .map(|item| item.id.as_str());
+            let segments = this.playback.about.segments.len();
+            match held {
+                "/Episodes" => assert_eq!((next, segments), (None, 1)),
+                _ => assert_eq!((next, segments), (Some("c"), 0)),
+            }
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn only_the_current_fetchs_failure_drops_the_pick(cx: &mut TestAppContext) {
+    let (player, cx) = open(cx);
+    player.update(cx, |this, cx| {
+        this.playback.fetching = Some((3, Task::ready(())));
+        this.playback.fetch_request = 2;
+        let failed = || Err("404".to_string());
+        for other in [SubAdd::Sidecar, SubAdd::Fetched(1)] {
+            this.subtitle_added(other, failed(), cx);
+            assert!(this.playback.fetching.is_some(), "{other:?}");
+        }
+        this.subtitle_added(SubAdd::Fetched(2), failed(), cx);
+        assert!(this.playback.fetching.is_none());
+    });
 }
