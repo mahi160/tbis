@@ -9,6 +9,7 @@ use super::OnClick;
 use super::art::{
     art_tile, check_badge, focus_frame, full_caption, image, play_scrim, progress_bar,
 };
+use super::list::named;
 use crate::design::{color, font, gap, shadow, text};
 use crate::jellyfin::{Api, Item, Kind};
 
@@ -90,6 +91,15 @@ fn poster_meta(item: &Item, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+/// What a screen reader calls a card: its non-empty parts.
+fn spoken(title: &str, meta: &str, state: Option<&str>) -> String {
+    let parts = [Some(title), Some(meta), state].into_iter().flatten();
+    parts
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Title over its muted meta line, set tight.
 fn caption_stack(title: impl IntoElement, meta: impl IntoElement) -> Div {
     v_flex().gap(gap::tight()).child(title).child(meta)
@@ -120,16 +130,24 @@ pub fn poster_card(
         .h(text::line(text::body()))
         .id(ElementId::Name(format!("poster-title-{}", item.id).into()));
     let title = full_tooltip(title, full.clone());
-    v_flex()
-        .id(SharedString::from(item.id.clone()))
-        .w(slot.width)
-        .gap(gap::item())
-        .cursor_pointer()
-        .group("poster")
-        .on_click(on_open)
-        .child(poster_art(api, item, slot, full, on_play, cx))
-        .child(caption_stack(title, poster_meta(item, cx)))
-        .into_any_element()
+    let spoken = spoken(
+        &item.name,
+        &year_label(item),
+        item.user_data.played.then_some("watched"),
+    );
+    named(
+        v_flex().id(SharedString::from(item.id.clone())),
+        spoken,
+        slot.focused,
+    )
+    .w(slot.width)
+    .gap(gap::item())
+    .cursor_pointer()
+    .group("poster")
+    .on_click(on_open)
+    .child(poster_art(api, item, slot, full, on_play, cx))
+    .child(caption_stack(title, poster_meta(item, cx)))
+    .into_any_element()
 }
 
 /// 16:9 art, title, `S2E3 · Name` or year, progress bar. For Continue Watching and Next Up.
@@ -158,6 +176,7 @@ pub fn wide_card(
         "" => title.clone().into(),
         _ => format!("{title} \u{b7} {subtitle}").into(),
     });
+    let (spoken_title, spoken_subtitle) = (title.clone(), subtitle.clone());
     let caption = v_flex()
         .id(ElementId::Name(format!("wide-title-{}", item.id).into()))
         .group("card-title")
@@ -174,7 +193,11 @@ pub fn wide_card(
                 .truncate()
                 .child(subtitle),
         );
-    v_flex()
+    let progress = item.user_data.played_percentage.filter(|p| *p > 0.);
+    let watched = progress.map(|p| format!("{p:.0}% watched"));
+    let spoken = spoken(&spoken_title, &spoken_subtitle, watched.as_deref());
+    let id = ElementId::Name(format!("wide-card-{}", item.id).into());
+    named(v_flex().id(id), spoken, slot.focused)
         .w(width)
         .flex_shrink_0()
         .gap(gap::item())
@@ -185,16 +208,13 @@ pub fn wide_card(
                 .on_click(on_play)
                 .child(image(still, cx))
                 .child(play_scrim("wide-art", None).shown(slot.focused))
-                .when_some(
-                    item.user_data.played_percentage.filter(|p| *p > 0.),
-                    |this, p| {
-                        this.child(progress_bar(
-                            ElementId::Name(format!("wide-progress-{}", item.id).into()),
-                            p,
-                            cx,
-                        ))
-                    },
-                )
+                .when_some(progress, |this, p| {
+                    this.child(progress_bar(
+                        ElementId::Name(format!("wide-progress-{}", item.id).into()),
+                        p,
+                        cx,
+                    ))
+                })
                 .when(slot.focused, |this| {
                     this.shadow(shadow::lg())
                         // at the top, clear of the progress bar

@@ -174,7 +174,9 @@ pub fn group(
     }
     let on_key: OnKey = Rc::new(on_key);
     let focus = &cursor.focus;
-    let mut group = div().id(id).key_context(CONTEXT).track_focus(focus);
+    // a role gives the focused group a node, for the item under the cursor to sit in
+    let mut group = div().id(id).role(Role::Group);
+    group = group.key_context(CONTEXT).track_focus(focus);
     group = on::<MoveLeft>(group, Key::Move(Move::Left), focus, &on_key);
     group = on::<MoveRight>(group, Key::Move(Move::Right), focus, &on_key);
     group = on::<MoveUp>(group, Key::Move(Move::Up), focus, &on_key);
