@@ -47,6 +47,22 @@ pub fn relaunch() -> Result<()> {
     installed().ok_or_else(unavailable)?.relaunch()
 }
 
+#[cfg(test)]
+impl Update {
+    pub fn example() -> Self {
+        Self {
+            version: "9.0.0".into(),
+            notes: String::new(),
+            page: String::new(),
+            url: String::new(),
+            size: 0,
+            sha256: [0; 32],
+            signed_name: String::new(),
+            signature_url: String::new(),
+        }
+    }
+}
+
 const REPO: &str = "mahi160/tbis";
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 

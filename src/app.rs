@@ -483,9 +483,12 @@ mod tests {
                 assert!(app.allow_quit(window, cx));
                 app.install = Install::Downloading;
                 assert!(app.allow_quit(window, cx), "a download can be abandoned");
+                app.check_for_updates(true, window, cx);
+                assert!(app.install == Install::Downloading);
                 app.install = Install::Swapping;
                 assert!(!app.allow_quit(window, cx));
                 app.check_for_updates(true, window, cx);
+                app.install_update(crate::update::Update::example(), window, cx);
                 assert!(app.install == Install::Swapping);
                 app.install = Install::Done;
                 assert!(app.allow_quit(window, cx));
