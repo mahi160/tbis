@@ -54,6 +54,8 @@ pub struct SeriesView {
     cursor: Cursor,
     rows: RowsHandle,
     mutations: UserDataMutations,
+    /// The Play button's focus, held here so it can come back from the Player.
+    play_focus: FocusHandle,
     _load: Task<()>,
     _next_up: Task<()>,
 }
@@ -107,6 +109,7 @@ impl SeriesView {
             cursor: Cursor::new(cx),
             rows: RowsHandle::default(),
             mutations: UserDataMutations::default(),
+            play_focus: cx.focus_handle(),
             _load: Task::ready(()),
             _next_up: Task::ready(()),
         };
@@ -360,6 +363,7 @@ impl SeriesView {
         Some(
             primary_button("series-play", label)
                 .icon(IconName::Play)
+                .track_focus(&self.play_focus)
                 .on_click(
                     cx.listener(move |_, _: &ClickEvent, _, cx| {
                         cx.emit(Nav::Play(episode.clone()))
@@ -556,7 +560,8 @@ impl Render for SeriesView {
                 Some(Status::Loading) => Some(episode_skeletons().into_any_element()),
                 status => inline_status(status, cx),
             })
-            .child(episodes)
+            // no episodes, so nothing for Tab to stop on
+            .children((!none).then_some(episodes))
             .children(cast_row(&self.api, &self.series, cx))
     }
 }

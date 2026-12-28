@@ -50,6 +50,8 @@ pub struct Hero {
     pub overview: Option<SharedString>,
     pub on_play: OnClick,
     pub on_more: OnClick,
+    /// The Play button's focus, owned by the page so it can come back from the Player.
+    pub play_focus: FocusHandle,
 }
 
 impl Hero {
@@ -122,6 +124,7 @@ impl Hero {
                                 primary_button("hero-play", "Play")
                                     .icon(IconName::Play)
                                     .xl()
+                                    .track_focus(&self.play_focus)
                                     .on_click(self.on_play),
                             )
                             .child(

@@ -27,6 +27,8 @@ pub struct MovieView {
     loading: bool,
     error: Option<SharedString>,
     mutations: UserDataMutations,
+    /// The Play button's focus, held here so it can come back from the Player.
+    play_focus: FocusHandle,
     _load: Task<()>,
 }
 
@@ -54,6 +56,7 @@ impl MovieView {
             loading: true,
             error: None,
             mutations: UserDataMutations::default(),
+            play_focus: cx.focus_handle(),
             _load: Task::ready(()),
         };
         this.refresh(cx);
@@ -158,6 +161,7 @@ impl Render for MovieView {
                     .child(
                         primary_button("movie-play", if resumed { "Resume" } else { "Play" })
                             .icon(IconName::Play)
+                            .track_focus(&self.play_focus)
                             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                                 cx.emit(Nav::Play(movie.clone()))
                             })),

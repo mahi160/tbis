@@ -285,6 +285,10 @@ impl SearchView {
     /// Category `ix`'s results as one Tab stop.
     fn browsable(&self, ix: usize, body: impl IntoElement, cx: &mut Context<Self>) -> AnyElement {
         let this = cx.entity().downgrade();
+        // a section with only its error has nothing to stop Tab on
+        if self.categories[ix].items.is_empty() {
+            return body.into_any_element();
+        }
         browse::group(
             ("search-browse", ix),
             &self.browse[ix].cursor,

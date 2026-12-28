@@ -149,6 +149,7 @@ pub struct HomeView {
     hero: Carousel,
     hero_focus: FocusHandle,
     hero_dots_focus: FocusHandle,
+    hero_play_focus: FocusHandle,
     /// Whether Home is the page on screen.
     shown: bool,
     _enrich: Task<()>,
@@ -190,6 +191,7 @@ impl HomeView {
             hero: Carousel::default(),
             hero_focus: cx.focus_handle(),
             hero_dots_focus: cx.focus_handle(),
+            hero_play_focus: cx.focus_handle(),
             shown: false,
             _enrich: Task::ready(()),
             advance: None,

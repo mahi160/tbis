@@ -121,6 +121,9 @@ pub struct AppView {
     quitting: bool,
     /// Keeps app-wide shortcuts (⌘F) reachable when nothing else has focus.
     focus: FocusHandle,
+    /// The page under the title bar: where focus goes when its holder stops being drawn,
+    /// so that Tab carries on in the page.
+    page_focus: FocusHandle,
     /// Tracks size/position into `config.window`; saved with the rest on quit.
     _window_bounds: Subscription,
     /// Picks up a change to the system's reduced-motion switch.
@@ -166,7 +169,7 @@ impl AppView {
                     let player = player.clone();
                     player.update(cx, |player, cx| player.refocus(window, cx));
                 }
-                None => this.focus.focus(window, cx),
+                None => this.page_focus.focus(window, cx),
             }
         })
         .detach();
@@ -204,6 +207,7 @@ impl AppView {
             confirming_quit: false,
             quitting: false,
             focus,
+            page_focus: cx.focus_handle(),
             _window_bounds,
             _window_activation,
             _update: Task::ready(()),

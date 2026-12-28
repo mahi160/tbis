@@ -93,7 +93,13 @@ impl AppView {
             .on_action(|_: &ShowShortcuts, window, cx| shortcuts::open(window, cx))
             .child(self.render_title_bar(cx))
             .children(warning)
-            .child(grow().relative().children(backdrop).child(content))
+            .child(
+                grow()
+                    .relative()
+                    .track_focus(&self.page_focus)
+                    .children(backdrop)
+                    .child(content),
+            )
             .into_any_element()
     }
 }
