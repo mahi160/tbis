@@ -18,7 +18,7 @@
         "muted.background": "oklch(0.235 0.014 270)",
         "muted.foreground": "oklch(0.68 0.012 270)",
 
-        "border": "oklch(0.31 0.018 270)",
+        "border": "oklch(0.41 0.018 270)",
         "border.subtle": "oklch(0.255 0.014 270)",
 
         "hover.background": "oklch(0.255 0.018 270)",
@@ -47,7 +47,7 @@
         "muted.background": "oklch(0.255 0.022 145)",
         "muted.foreground": "oklch(0.69 0.025 145)",
 
-        "border": "oklch(0.32 0.028 145)",
+        "border": "oklch(0.42 0.028 145)",
         "border.subtle": "oklch(0.275 0.022 145)",
 
         "hover.background": "oklch(0.275 0.025 145)",
@@ -76,7 +76,7 @@
         "muted.background": "oklch(0.31 0.035 250)",
         "muted.foreground": "oklch(0.76 0.035 235)",
 
-        "border": "oklch(0.39 0.032 250)",
+        "border": "oklch(0.45 0.032 250)",
         "border.subtle": "oklch(0.34 0.03 250)",
 
         "hover.background": "oklch(0.34 0.038 250)",
@@ -105,7 +105,7 @@
         "muted.background": "oklch(0.94 0.008 255)",
         "muted.foreground": "oklch(0.48 0.02 255)",
 
-        "border": "oklch(0.86 0.012 255)",
+        "border": "oklch(0.75 0.012 255)",
         "border.subtle": "oklch(0.91 0.01 255)",
 
         "hover.background": "oklch(0.92 0.01 255)",

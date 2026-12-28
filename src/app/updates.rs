@@ -102,7 +102,7 @@ impl AppView {
         });
     }
 
-    fn install_update(
+    pub(super) fn install_update(
         &mut self,
         update: update::Update,
         window: &mut Window,

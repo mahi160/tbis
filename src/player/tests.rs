@@ -14,7 +14,7 @@ use super::*;
 use crate::config::{AutoSkip, SeekSteps};
 use crate::jellyfin::Session;
 use crate::jellyfin::{Segment, SegmentKind};
-use crate::mpv::{FileEvent, MpvEvent, SubAdd};
+use crate::mpv::{EndReason, FileEvent, MpvEvent, SubAdd};
 
 fn config() -> Config {
     serde_json::from_value(serde_json::json!({ "device_id": "test", "session": null }))
@@ -342,6 +342,45 @@ fn the_next_episode_stays_on_offer_while_the_video_is_in_pip(cx: &mut TestAppCon
             // any window: only that the video is in PiP matters here
             this.pip = Some(elsewhere);
             assert!(this.up_next().is_some(), "PiP can still cancel it");
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn a_stream_cut_short_of_the_items_runtime_is_not_watched(cx: &mut TestAppContext) {
+    let (player, cx) = open(cx);
+    cx.update(|window, cx| {
+        player.update(cx, |this, cx| {
+            this.playback.load = Some(1);
+            this.playback.about.source.run_time_ticks = Some(900_000_000);
+            // with no length in the stream, mpv reports what arrived as the duration
+            this.playback.duration = 33.;
+            this.playback.time = 33.;
+            for event in [FileEvent::ReadFailed, FileEvent::EndFile(EndReason::Eof)] {
+                this.on_mpv(MpvEvent::File { load: 1, event }, window, cx);
+            }
+            assert!(!this.playback.finished);
+            assert!(this.playback.error.is_some(), "Retry is offered");
+            assert_eq!(this.playback.time, 33.);
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn buffering_stops_the_system_clock_without_pausing(cx: &mut TestAppContext) {
+    let (player, cx) = open(cx);
+    cx.update(|window, cx| {
+        player.update(cx, |this, cx| {
+            this.playback.load = Some(1);
+            let mut after = |event| {
+                this.on_mpv(MpvEvent::File { load: 1, event }, window, cx);
+                let info = this.now_playing_info();
+                (info.rate, info.paused)
+            };
+            assert_eq!(after(FileEvent::CoreIdle(false)), (1., false));
+            assert_eq!(after(FileEvent::CoreIdle(true)), (0., false));
+            assert_eq!(after(FileEvent::CoreIdle(false)), (1., false));
+            assert_eq!(after(FileEvent::Pause(true)), (0., true));
         });
     });
 }

@@ -40,8 +40,10 @@ pub struct Info {
     pub subtitle: Option<String>,
     pub duration: f64,
     pub elapsed: f64,
-    /// 0 while paused, else playback speed.
+    /// 0 while the position isn't advancing, else playback speed.
     pub rate: f64,
+    /// What the user asked for: a stall holds the position but is not a pause.
+    pub paused: bool,
 }
 
 /// The system Now Playing session; dropping it clears Now Playing.
@@ -97,6 +99,7 @@ fn stale(shown: Option<&(Info, Instant)>, info: &Info, now: Instant) -> bool {
         || shown.subtitle != info.subtitle
         || shown.duration != info.duration
         || shown.rate != info.rate
+        || shown.paused != info.paused
         || (predicted - info.elapsed).abs() > DRIFT
 }
 
@@ -113,6 +116,7 @@ mod tests {
             duration: 1200.,
             elapsed,
             rate,
+            paused: rate == 0.,
         }
     }
 
@@ -138,6 +142,15 @@ mod tests {
         let shown = (info(10., 1.), at);
         assert!(stale(Some(&shown), &info(10., 0.), at));
         assert!(stale(Some(&shown), &info(10., 1.5), at));
+        // pausing during a stall: the rate is already 0
+        let stalled = (
+            Info {
+                paused: false,
+                ..info(10., 0.)
+            },
+            at,
+        );
+        assert!(stale(Some(&stalled), &info(10., 0.), at));
         let mut next = info(10., 1.);
         next.title = "S01E02 · Second".into();
         assert!(stale(Some(&shown), &next, at));

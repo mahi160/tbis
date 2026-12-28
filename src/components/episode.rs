@@ -6,7 +6,7 @@ use gpui_kit::*;
 
 use super::OnClick;
 use super::art;
-use super::list::{ItemSize, focus_frame, item, tab_stop};
+use super::list::{ItemSize, focus_frame, item, named, tab_stop};
 use super::tag::star_rating;
 use super::typography::paragraph;
 use crate::design::{color, gap, icon, sp, text};
@@ -35,7 +35,15 @@ pub fn episode_row(
     cx: &App,
 ) -> AnyElement {
     let muted_fg = color::muted_foreground(cx);
-    focus_frame(item(row.id.clone(), ItemSize::Sm, cx), focused, cx)
+    let mut spoken = row.title.to_string();
+    if let Some(runtime) = &row.runtime {
+        spoken = format!("{spoken}, {runtime}");
+    }
+    if row.played {
+        spoken.push_str(", watched");
+    }
+    let frame = focus_frame(item(row.id.clone(), ItemSize::Sm, cx), focused, cx);
+    named(frame, spoken, focused)
         .on_click(on_open)
         .child(
             art::art_tile("episode-still", sp(48.), sp(27.), cx)
@@ -84,7 +92,8 @@ pub fn episode_result(
     cx: &App,
 ) -> AnyElement {
     let muted_fg = color::muted_foreground(cx);
-    focus_frame(item(id.into(), ItemSize::Sm, cx), focused, cx)
+    let frame = focus_frame(item(id.into(), ItemSize::Sm, cx), focused, cx);
+    named(frame, format!("{series}, {label}"), focused)
         .on_click(on_open)
         .child(art::thumb(still, sp(40.), sp(22.5), cx))
         .child(
@@ -107,7 +116,11 @@ pub fn episode_result(
 pub fn recent_query(id: impl Into<ElementId>, query: SharedString, cx: &App) -> Stateful<Div> {
     use gpui_kit::component::{Icon, IconName};
     let focused = color::hover(cx);
-    let row = tab_stop(item(id, ItemSize::Xs, cx), cx);
+    let row = named(
+        tab_stop(item(id, ItemSize::Xs, cx), cx),
+        query.clone(),
+        false,
+    );
     let ring = color::ring(cx);
     row.focus_visible(move |this| this.bg(focused).border_color(ring))
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())

@@ -59,15 +59,15 @@ The highest-value work is preserving what the viewer chose and what the server b
   - `src/player/mod.rs:403–431`. `join!` publishes neither result until both complete. Publish neighbors and segments independently, scoped to the current load; preserve cancellation on reload/close. Do not make artwork a prerequisite.
   - **Prove:** hold `/MediaSegments` through EOF, answer neighbors immediately; the card and next load work. Reverse the hold and verify Intro appears. Release an old response after switching episodes; it must not change the new one.
 
-- [ ] **P05 · P1 · verify — Protect the last position on ambiguous EOF.**
+- [x] **P05 · P1 · verify — Protect the last position on ambiguous EOF.**
   - `src/mpv/events.rs` end evidence, `src/player/playback.rs:290–325,668–692`, `src/player/reports.rs:66–82`. `Eof` with a read failure and zero duration falls into Finished. A recovered hiccup also sets the flag, so don't treat every read error as fatal. Capture a truncated unknown-duration stream and a recovered one. If indistinguishable, agree a conservative policy or use a trustworthy runtime fallback.
   - **Prove:** confirmed truncation retains position, offers Retry, does not POST Played or advance; real completion after recovery still works. Keep the existing tolerance boundary tests.
 
-- [ ] **P06 · P1 · verify — Closing and reopening can race the final checkpoint.**
+- [x] **P06 · P1 · verify — Closing and reopening can race the final checkpoint.**
   - `src/app/player.rs:32–43`, `src/player/mod.rs:379–400,449–460`, `src/player/reports.rs:157–215`. Player close queues Stopped; a new `/Items/{id}` read is independent of that queue. Hold Stopped at 120 s and answer the new GET with 110 s. If reproduced, coordinate only the same account/item's pending stop and next read, with a bounded wait or scoped pending checkpoint.
   - **Prove:** reopen at 120 s, not 110; other items/accounts aren't blocked; finished, failed-stop and deliberately rewound cases don't inherit a stale maximum.
 
-- [ ] **P07 · P1 · verify — Quit can outrun the report queue.**
+- [x] **P07 · P1 · verify — Quit can outrun the report queue.**
   - `src/app/quit.rs:12–75,118–132`, `src/player/reports.rs:17–18,57–82,157–185`, `src/jellyfin/playback.rs:357–363`. A slow request sits ahead of teardown; a never-started encoder also has a second DELETE after 500 ms. Measure actual shutdown allowance on each target. For voluntary Quit/Close begin an idempotent, bounded drain before final exit; keep uninterruptible OS shutdown best effort. Coordinate with N01.
   - **Prove:** block Progress, request quit, then release it. Observe final Stopped and encoder cleanup in order, no duplicate terminal report; a permanently stalled server cannot prevent exit. Exercise close, shortcut and update restart separately.
 
@@ -231,7 +231,7 @@ For each measurement record revision, profile, OS, hardware, fixture sizes and c
   - `src/components/browse.rs:19–27`, `src/shortcuts.rs:72–80`, `src/search.rs:283–286,425–441`. Space is advertised as Play; the episode branch consumes it. Wire Space to the focused episode's `Nav::Play`, preserving Enter and row click as details.
   - **Prove:** keyboard from search field → episode → Space starts exactly that episode; Enter still opens detail; Space typed in the input remains text.
 
-- [ ] **U03 · P2 · code — PiP controls are hover-only visually.**
+- [x] **U03 · P2 · code — PiP controls are hover-only visually.**
   - `src/components/video.rs:156–199`, `src/player/pip.rs:119–165`. Both control groups start transparent and become opaque on group hover only. Reveal on keyboard focus/interaction as well.
   - **Prove:** move the pointer away, focus PiP, Tab through controls. Active control, seek position and return action remain visible; click-to-drag still works outside controls. Repeat at minimum PiP width.
 
@@ -301,7 +301,7 @@ These are platform work orders. Do not hand an unverified GPU synchronization or
 
 ## R — Updates, build and distribution
 
-- [ ] **R01 · P1 · code — Don't allow another check or quit to interrupt the swap.**
+- [x] **R01 · P1 · code — Don't allow another check or quit to interrupt the swap.**
   - `src/app/updates.rs:10–23,75–103`, `src/app.rs:124–125`, `src/app/title_bar.rs:69–75`, `src/app/quit.rs:79–111`. One replaceable task represents both checking and installing. Dropping the observer isn't rollback of an already-running synchronous replacement. Track checking/downloading/installing/installed states; coalesce checks and protect the short commit phase from voluntary quit.
   - **Prove:** double-click, check during download, quit during swap and failed relaunch. Exactly one install; success is not lost; ordinary checks remain cancellable. Preserve signature and digest checks.
 
@@ -388,18 +388,22 @@ These are **not** defects unless the owner accepts the behavior. Record the deci
 
 ## Next on the Mac
 
-Linux and Windows CI passed at `f4a84aa`; nothing has compiled or run this work on macOS.
+macOS build, tests (273) and Clippy pass. The on-screen passes of 2026-12-26 and 27 covered the earlier items; what is left:
 
-1. `cargo test --release --locked` and `cargo clippy --release --all-targets --locked -- -D warnings`.
-2. Look at, in the running app: the sign-in form and Quick Connect (D01, U01), Player chrome clearances and traffic lights (D02), the Up next card over long credits, in the Player and PiP (P02), Watch stats' new caption (B11), the `mpv.conf` conflict banner (A06), PiP controls by keyboard (U03).
-3. Quit by ⌘Q, the red button and an update restart, with a slow server: the last position must arrive (P07).
-4. Mac-only tickets: P12, N04. Both platforms: U08, U09, E01 and the measurements that depend on it (E06, E10).
+1. U08: try VoiceOver.
+2. U07: decide whether the selected tab needs a stronger cue than its fill.
+3. N04: needs full Xcode (Instruments, Metal System Trace), which is not installed yet.
+4. E01: not started. It needs a committed fixture server with 1/10/30 libraries; E06 and E10 wait on it.
+5. P12 on Windows: stall a stream and check that the media overlay holds its position and still says Playing; seek; 1.5×.
+6. D02 and U09 on the other targets: player chrome clearances; 125/150% scaling and custom fonts.
 
 ## Completion record
 
 For each closed ID append a short line here: `ID | revision | test/trace and outcome | platform | remaining limitation`. A skipped native check is a blocker, not a pass. Keep the baseline findings intact so a later reader can distinguish a fixed problem from an untested assumption.
 
 All rows: committed on top of `a202685`, Arch Linux, `cargo test --release --locked`; no display, no live server.
+
+"macOS:" notes are from the on-screen pass of 2026-12-26: uncommitted on top of `1298ad5`, release build on macOS 27, against a local fake Jellyfin server with generated videos.
 
 Most tests from P03 onward were written with their fix and never run without it: they show the behavior now, not that they would have caught the bug. A04's was seen failing first.
 
@@ -411,7 +415,7 @@ Most tests from P03 onward were written with their fix and never run without it:
 | B03 | `retrying_a_failed_refresh_still_drops_removed_results` | — |
 | B04 | `only_a_successful_lookup_can_drop_the_picked_library` | — |
 | B05 | `a_change_to_the_play_target_in_another_season_concerns_the_page` | Label update relies on the existing refresh path. |
-| U01 | Rule table plus image-request tests for movie detail and Search | No screenshot; hidden synopsis checked by reading the code. |
+| U01 | Rule table plus image-request tests for movie detail and Search macOS: unwatched episode images were requested blurred, the watched one sharp. | The fake server does not blur, so no screenshot of the blur; hidden synopsis checked by reading the code. |
 | U02 | `space_plays_an_episode_result_and_enter_opens_it` (added with the fix) | Calls the key handler; bindings not replayed from the field. |
 | A01 | `a_sign_in_that_cannot_be_saved_says_so` (checked by disabling the fix) | Unloadable config only; quiet success not tested. |
 | R04 | `sh scripts/test-versioning.sh`, now a CI step | Release workflow itself not run. |
@@ -424,13 +428,13 @@ Most tests from P03 onward were written with their fix and never run without it:
 | A02 | `an_unlocked_data_folder_is_never_written` | Lock failure simulated; app opens read-only rather than exiting. |
 | A03 | `removing_copies_leaves_every_other_file` | Quit and startup calls not exercised; Windows handle release unverified. |
 | B06 | `a_failed_load_reports_itself_until_a_retry_succeeds` | Error and Retry layout not seen on screen. |
-| B07 | `a_failed_lookup_is_said_and_retried_not_shown_as_missing` | Banner not seen on screen. |
+| B07 | `a_failed_lookup_is_said_and_retried_not_shown_as_missing` macOS: error and Retry fit an 800 px window. | Only the Seasons failure seen. |
 | B09 | `a_tab_that_fails_to_load_is_what_retry_asks_for` | Placeholder not seen on screen; rapid B→C relies on the replaced task. |
 | B10 | `series_are_told_apart_by_id_not_title` | — |
 | B12 | `a_failed_load_can_be_asked_again`, double-open check in `a_sign_in_that_cannot_be_saved_says_so` | — |
 | U04 | `the_shortcuts_key_closes_only_its_own_dialog` | A dialog stacked over the shortcuts one would be closed by `?`. |
 | U10 | `needs_a_title_bar_to_take_hold_of` | Not tried on a real monitor change or scale change. |
-| U05 | `quick_connect_can_be_dropped_and_gives_up_on_an_old_code` | Spinners and focus not seen; approval path not re-tested. |
+| U05 | `quick_connect_can_be_dropped_and_gives_up_on_an_old_code` macOS: spinner on the pressed button, code, Cancel and approval seen. | Late success and code expiry not tried on screen. |
 | U06 | `a_failed_import_leaves_the_draft_applying` | File picker cancellation and copy label not exercised. |
 | A07 | `credentials_are_never_sent_to_a_redirect_target` | — |
 | A08 | `only_an_address_paths_can_follow_is_asked` | Socket path not re-tested against a subpath. |
@@ -438,16 +442,21 @@ Most tests from P03 onward were written with their fix and never run without it:
 | D07 | `a_failed_extraction_is_tried_again` | Unchanged files are skipped by comparison; not separately asserted. |
 | A05 | `a_held_disk_does_not_hold_up_sign_in` | Logout not exercised in an app test (it clears the real artwork folder). Quit still waits up to 5 s, by design. |
 | E07 | `loads_that_finish_together_are_trimmed_without_another_miss` | Scan cost not measured; the sort now runs only over budget. |
-| A06 | `an_outside_change_is_replaced_only_when_asked` | It is a banner, so Escape has nothing to dismiss; buttons not seen on screen. |
+| A06 | `an_outside_change_is_replaced_only_when_asked` macOS: at 800 px the sentence pushed both buttons off the window; it now wraps (Retry banner too). Both buttons worked. | It is a banner, so Escape has nothing to dismiss. |
 | D05 | `a_scripted_server_stops_when_dropped_and_fails_its_test` | One request at a time, as before. |
 | D03 | `a_watched_change_reloads_what_it_moves_whether_or_not_it_is_saved` | Latest-intent ordering is covered by the existing `user_data` tests. |
 | A04 | `art_still_on_its_way_at_logout_is_not_stored` (seen failing first) | — |
 | B08 | `log_out_waits_for_the_toggles_asked_before_it` | Gives up after 10 s without telling the user. Not tried against a live server. |
 | E05 | 50k items × 500 changes: patching 50 → 2 ms, `names_unknown` 195 → 2.5 ms; one change 0.8 → 0.6 ms patching, its `names_unknown` unchanged. Last-wins added to `apply_user_data_updates_only_matching_items`. | Timed with a throwaway benchmark, not kept. |
-| P02 | Owner: show the card. `auto_skipped_credits_offer_the_next_episode_rather_than_jumping`. | Countdown card not seen on screen, in the Player or PiP. |
+| P02 | Owner: show the card. `auto_skipped_credits_offer_the_next_episode_rather_than_jumping`. macOS: the Player card counted to the end of the file (45 s) but advanced at 30 s; it now shows the same countdown as PiP and advances at 0. | Countdown drawing has no test of its own. |
 | F01 | Owner: keep the code (up to eight Movies and Series, alternating). CONTEXT.md now says so. | No new test; `interleave`'s existing ones cover the order. |
-| B11 | Owner: label estimates, use local dates. `a_play_near_midnight_belongs_to_the_viewers_day`, `estimates_count_a_marked_item_once_and_an_unknown_runtime_not_at_all`. | New caption not seen on screen. |
+| B11 | Owner: label estimates, use local dates. `a_play_near_midnight_belongs_to_the_viewers_day`, `estimates_count_a_marked_item_once_and_an_unknown_runtime_not_at_all`. macOS: the caption reads correctly. | — |
 | E08 | `a_long_session_is_trimmed_without_a_restart`. | Bytes and latency not measured. |
+| P07 | macOS: ⌘Q and the red button with Progress held 2 s delivered Progress, then one Stopped with its encoder cleanup (sent together by design), and exited in about 2 s; a stalled server let it exit in under 5 s, losing the Stopped. Update restart while playing, with Stopped held 1.5 s, waited for it before the swapped app reopened; it uses the same `quit_after_reports`, but had no Progress in flight. | No automated test (the test platform's quit does nothing). The update restart used a temporary build pointed at a local release feed and test signing key. |
+| U03 | macOS: idle PiP hides its controls; Tab shows each with a ring, including the seek bar and Return, at 400 px and at the 240 px minimum; dragging the video still moves the window. | PiP opens unfocused: it was focused by click or the accessibility API, not from the keyboard. No test. |
+| P05 | macOS: a chunked stream with no length, cut at about 33 of 90 s, was counted finished and marked Played (mpv takes what arrived as the duration). After a failed read the server's runtime now counts too (`a_stream_cut_short_of_the_items_runtime_is_not_watched`, seen failing first): the position held, "The stream ended early" offered Retry, nothing was marked Played; Retry resumed at 33.5 s and finished. | An item with no server runtime is still counted finished. A server runtime over 10 s longer than the file, plus a failed read, now says ended early. A hiccup that recovers by itself was not staged. |
+| P06 | `a_read_waits_for_that_items_stop_and_no_other`. macOS, with Stopped held 2 s: closing and reopening at once read the item after the Stopped and resumed at 253 s, and at 25 s after a rewind; another item opened while a stop was held 10 s; a failed stop left the server's own position; a finished film started at 0. Real server (Jellyfin 12.2), Stopped held 2 s: the reopen waited and resumed at the same position. | The wait is 3 s at most. Other accounts rest on the test. |
+| R01 | `an_update_being_swapped_in_is_not_cut_short_or_started_twice`, now also a check during download and a second install during the swap (seen failing without the guard). macOS: a test build numbered 0.0.1 downloaded 0.14.1 from GitHub, verified and swapped it; with relaunch forced to fail it said to quit and reopen. | macOS only for the real download. |
 
 ### Implemented, box left open
 
@@ -455,20 +464,20 @@ Code and tests are in; the rest of each Prove needs something this machine lacks
 
 | ID | Done | Still to prove |
 |---|---|---|
+| R02 | macOS: the update restart reopened the swapped app from the same place, waiting for a held Stopped; a forced relaunch failure says to quit and reopen, not that the install failed. | Windows handover and a slow quit there. |
 | N02 | Wayland move no longer errors after moving; a failed return keeps the PiP window. No test. | Forced failures with real mpv on Wayland and macOS. |
-| R01 | Install states; second check or install is refused; quit refused during the swap (`an_update_being_swapped_in_is_not_cut_short_or_started_twice`). | Real download, swap and failed relaunch in an installed copy. |
 | R03 | Recovery steps name every stranded file (`whichever_rename_fails_nothing_is_lost_or_called_restored`); the error stays on screen. | Interrupting a disposable install between roots, on Windows. |
 | E02 | 500-item pages, deduplicated, error on a repeated or failed page (`a_whole_list_is_every_page_of_it_or_an_error`). | Sort switch mid-load, a live server, peak RSS against E01. |
 | N07 | A refused or missing inhibitor is logged once. | Not tried against a real bus; no portal fallback; each resume still asks again. |
 | R06 | README, Flatpak notes and release assets (digest, provenance) aligned. | The release workflow has not run. |
-| U03 | PiP controls show while it has keyboard focus. | Not seen on screen; Tab order and minimum width not tried. No test. |
-| P06 | A resume waits (up to 3 s) for that item's queued stop (`a_read_waits_for_that_items_stop_and_no_other`). | An actual close and reopen against a server, with the stale 110 s answer. |
 | R05 | `scripts/publish-release.sh` resumes from tag, release or upload failures and refuses a different tag or bytes (`scripts/test-publish.sh`, in CI); README says how. | Run with a fake `gh`; asset `digest` output matches v0.14.1, draft lookup not tried on the real one. |
-| P07 | A shortcut, window close or update restart waits up to 3 s for the reports, then quits; asking again quits at once. | Nothing tests it: the test platform's quit does nothing. Try all three against a slow server. |
 | E03 | No walk through the list when nothing is selected, and none for the focus style when it isn't shown. | Scroll and arrow latency not compared. |
 | E04 | A burst of user-data pushes reloads once (`a_burst_of_pushes_reloads_home_once`). | Series rows after a real completion not checked against a server; detail pages still reload per push. |
-| U07 | Error text must now reach 4.5:1; bundled themes pass. | Field edges, focus, hover and overlays over video not measured on screen. |
-| D01 | Login form and Quick Connect panel moved to `src/components/login.rs`. | Screenshots not compared; Stats and theme editor not moved. |
-| D02 | The two clearances are named in `design::size`; same pixels. | Traffic lights and timeline not checked on screen. |
+| U07 | Error text must now reach 4.5:1; bundled themes pass, as do text on selection, hover and surface, and the focus colour (3:1). Owner: strengthen `border`, not too much; it is now 2.0 to 2.3:1 (was 1.4 to 1.8), seen on the sign-in form and stat tiles in a dark and the light theme. macOS: over a white frame the Player's title read 1.5:1 and the times 2.6:1, now 7.5:1 or more; Playback info scrolls above the timeline; the buffering spinner was white on white and now has the dark box. | The selected tab's fill is a faint cue (about 1.3:1), as is hover. `border` stays under 3:1 by choice; fields also have labels and a focus ring. |
+| D01 | Login form and Quick Connect panel moved to `src/components/login.rs`. macOS: sign-in form, Tab order, bad-password error and Quick Connect seen. | Screenshots not compared; Stats and theme editor not moved. |
+| D02 | The two clearances are named in `design::size`; same pixels. macOS: traffic lights, title, timeline and scrub tooltip clear each other at default size, fullscreen and 800×560. | Other targets. |
+| P12 | Buffering and seeking now publish rate 0 without saying paused (`buffering_stops_the_system_clock_without_pausing`). macOS: with the stream stalled the system position held at 3 s (before: it kept counting); pause and resume worked; after release, seek and 1.5× it agreed with the screen within about 1 s. Real server: stalled, the position held at rate 0 and playback resumed. | Windows: the overlay has not been tried or compiled. |
+| U08 | macOS: icon and account buttons, poster and wide cards, episode rows, search results and recent searches had no accessible name; they now do, and the item under the arrow keys is the one reported. Recorded with keys only: tabs, search, result, series, season switch, episode, Player controls, Back (focus returns to the episode). On a real server, leaving the Player from a Play button (Home banner, film page, series page) focused nothing, as the button forgot its focus while hidden; its page now holds it, and all three return (no automated test). After a successful Retry, Tab used to restart at the title bar; it now carries on in the page (series, library, search, Home, Stats). A failed search section and a series with no episodes no longer leave an empty Tab stop. | Right after Retry only the page holds focus, so nothing is read out. The application-level focused element is always the window (toolkit). Row arrows are all named Previous/Next. VoiceOver not tried. |
+| U09 | macOS at 800×560: long titles truncate, a short first row followed by 29 long translated ones keeps its spacing and reveals the last, Zapfino and Courier New custom fonts do not overlap, dense genres wrap, missing art shows the placeholder, keyboard reveal reaches the last grid row, and the theme editor with every contrast warning scrolls to its buttons. | 125/150% scaling (this Mac shows 2× only); other targets. |
 
 Looked at and left: E09 (an idle 10 s and 30 s timer whose notify repaints nothing hidden), D04 (change the toggle queue only if the delay is measured against a real server).

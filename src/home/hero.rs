@@ -186,6 +186,7 @@ impl HomeView {
             overview: film.overview.clone().map(Into::into),
             on_play: Self::featured_click(film, true, cx),
             on_more: Self::featured_click(film, false, cx),
+            play_focus: self.hero_play_focus.clone(),
         };
         let active = films.get(self.hero.active)?;
         let dots = films
