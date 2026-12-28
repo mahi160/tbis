@@ -367,6 +367,25 @@ fn a_stream_cut_short_of_the_items_runtime_is_not_watched(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn buffering_stops_the_system_clock_without_pausing(cx: &mut TestAppContext) {
+    let (player, cx) = open(cx);
+    cx.update(|window, cx| {
+        player.update(cx, |this, cx| {
+            this.playback.load = Some(1);
+            let mut after = |event| {
+                this.on_mpv(MpvEvent::File { load: 1, event }, window, cx);
+                let info = this.now_playing_info();
+                (info.rate, info.paused)
+            };
+            assert_eq!(after(FileEvent::CoreIdle(false)), (1., false));
+            assert_eq!(after(FileEvent::CoreIdle(true)), (0., false));
+            assert_eq!(after(FileEvent::CoreIdle(false)), (1., false));
+            assert_eq!(after(FileEvent::Pause(true)), (0., true));
+        });
+    });
+}
+
+#[gpui_kit::test]
 fn segments_and_neighbours_do_not_wait_for_each_other(cx: &mut TestAppContext) {
     let (player, cx) = open(cx);
     for held in ["/MediaSegments", "/Episodes"] {
