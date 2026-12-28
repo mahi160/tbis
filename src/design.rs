@@ -311,9 +311,11 @@ pub mod size {
         header_still_h = 45.,
         chart_h = 45.,
         // the Player's chrome: fixed space, not a gap, above the top bar's content to
-        // clear the traffic lights and above the bottom bar's for its gradient to fade
+        // clear the traffic lights, how far the bars' darkness fades past their content,
+        // and how much of the bottom the bottom bar's controls take
         video_top_clearance = 9.,
-        video_bottom_fade = 14.,
+        video_fade = 12.,
+        video_bottom_chrome = 22.,
         // the hero never gets shorter than this, however narrow the window
         hero_min_h = 100.,
         // past this the hero stops growing and centers, so big windows don't crop the art
@@ -417,7 +419,9 @@ pub mod overlay {
     pub const CARD: Hsla = black(0.8);
     /// Backing box for white content over video or art.
     pub const SCRIM: Hsla = black(0.6);
-    pub const TEXT_FAINT: Hsla = white(0.5);
+    /// The least the Player's bars darken the picture behind text: white reads 7:1 and
+    /// `TEXT_MUTED` 4.8:1 over a white frame.
+    pub const CHROME: Hsla = black(0.65);
     pub const TEXT_MUTED: Hsla = white(0.75);
 }
 

@@ -140,7 +140,7 @@ impl PlayerView {
                     clock((self.playback.duration - time) / self.speed)
                 ),
                 mono.clone(),
-                overlay::TEXT_FAINT,
+                overlay::TEXT_MUTED,
             )
             .ml(gap::item())
             .text_size(text::meta())

@@ -37,7 +37,7 @@ pub fn video_surface(id: &'static str) -> Stateful<Div> {
     div().id(id).absolute().inset_0()
 }
 
-/// Top chrome: fades from black down to clear.
+/// Top chrome: dark behind its content, fading to clear below it.
 pub fn top_bar() -> Div {
     h_flex()
         .block_mouse_except_scroll()
@@ -45,26 +45,49 @@ pub fn top_bar() -> Div {
         .px(gap::group())
         .pb(gap::group())
         .gap(gap::item())
+        .relative()
         .bg(linear_gradient(
             180.,
-            linear_color_stop(black(0.65), 0.),
-            linear_color_stop(overlay::CLEAR, 1.),
+            linear_color_stop(black(0.75), 0.),
+            linear_color_stop(overlay::CHROME, 1.),
         ))
+        .child(
+            div()
+                .absolute()
+                .top(relative(1.))
+                .left_0()
+                .right_0()
+                .h(size::video_fade())
+                .bg(fade_from(180.)),
+        )
 }
 
-/// Bottom chrome: fades from black up to clear; content centered at max width.
+/// From the bars' darkness to clear, away from the edge the angle starts at.
+fn fade_from(angle: f32) -> Background {
+    linear_gradient(
+        angle,
+        linear_color_stop(overlay::CHROME, 0.),
+        linear_color_stop(overlay::CLEAR, 1.),
+    )
+}
+
+/// Bottom chrome: dark behind its content, fading to clear above it; content
+/// centered at max width.
 pub fn bottom_bar(content: impl IntoElement) -> Div {
     div()
         .block_mouse_except_scroll()
-        .pt(size::video_bottom_fade())
-        .px(gap::group())
-        .pb(gap::group())
-        .bg(linear_gradient(
-            0.,
-            linear_color_stop(black(0.78), 0.),
-            linear_color_stop(overlay::CLEAR, 1.),
-        ))
-        .child(v_flex().w_full().max_w(sp(272.)).mx_auto().child(content))
+        .child(div().h(size::video_fade()).bg(fade_from(0.)))
+        .child(
+            div()
+                .px(gap::group())
+                .pb(gap::group())
+                .bg(linear_gradient(
+                    0.,
+                    linear_color_stop(black(0.85), 0.),
+                    linear_color_stop(overlay::CHROME, 1.),
+                ))
+                .child(v_flex().w_full().max_w(sp(272.)).mx_auto().child(content)),
+        )
 }
 
 /// Title over an optional mono subtitle.
@@ -83,7 +106,7 @@ pub fn video_title(title: SharedString, subtitle: Option<SharedString>, mono: Sh
             div()
                 .font_family(mono)
                 .text_size(text::meta())
-                .text_color(white(0.55))
+                .text_color(overlay::TEXT_MUTED)
                 .truncate()
                 .child(subtitle)
         }))
@@ -145,9 +168,8 @@ fn banner_layer(scrim: impl IntoElement + Styled) -> AnyElement {
 
 /// Spinner centered on the video, for buffering.
 pub fn overlay_spinner() -> AnyElement {
-    centered_overlay()
-        .child(Spinner::new().large().color(overlay::WHITE))
-        .into_any_element()
+    // boxed, as a bare white spinner is lost on a bright frame
+    banner_layer(div().child(Spinner::new().large().color(overlay::WHITE)))
 }
 
 /// Picture-in-Picture window chrome: `buttons` centered in a scrim and `seek_bar`
@@ -318,12 +340,10 @@ pub type InfoGroup = (&'static str, Vec<(&'static str, String)>);
 /// "Playback info" card: titled groups of label/value rows.
 /// `close` sits beside the heading; the panel stays up until closed, not with the controls.
 pub fn info_panel(groups: &[InfoGroup], close: impl IntoElement) -> Div {
-    overlay_card(black(0.72))
-        .absolute()
-        // fixed: clears the top bar
-        .top(sp(24.))
-        .left(gap::group())
-        .w(sp(70.))
+    let card = overlay_card(black(0.72))
+        .id("info-panel")
+        .min_h_0()
+        .overflow_y_scroll()
         .gap(gap::group())
         .text_size(text::meta())
         .child(
@@ -362,7 +382,15 @@ pub fn info_panel(groups: &[InfoGroup], close: impl IntoElement) -> Div {
                                 .child(value.clone()),
                         )
                 }))
-        }))
+        }));
+    v_flex()
+        .absolute()
+        // fixed: clears the top bar and the timeline, scrolling when that is too short
+        .top(sp(24.))
+        .bottom(size::video_bottom_chrome())
+        .left(gap::group())
+        .w(sp(70.))
+        .child(card)
 }
 
 /// Elapsed time, `slider` over a `buffered` bar (fraction of the duration) with
