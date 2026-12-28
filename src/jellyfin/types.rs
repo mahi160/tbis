@@ -99,6 +99,11 @@ pub struct Item {
 }
 
 impl Item {
+    /// The server's length for the item, 0 when it has none.
+    pub fn runtime_seconds(&self) -> f64 {
+        self.run_time_ticks.map_or(0., ticks_to_seconds)
+    }
+
     /// What a click on this item's title opens: an Episode's Series, else itself.
     /// The stub only needs id/name/kind; Series detail loads the rest.
     pub fn detail_target(&self) -> Item {

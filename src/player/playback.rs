@@ -321,9 +321,17 @@ impl PlayerView {
             }
             FileEvent::EndFile(reason) => {
                 let can_retry = !self.playback.retried_open && !self.playback.started;
+                // mpv takes what arrived of a stream with no length of its own as the
+                // duration, so after a failed read the server's runtime has a say
+                let length = if self.playback.read_failed {
+                    let runtime = self.playback.about.source.runtime_seconds();
+                    self.playback.duration.max(runtime)
+                } else {
+                    self.playback.duration
+                };
                 match end_of_file(
                     reason,
-                    self.playback.duration,
+                    length,
                     self.playback.time,
                     self.playback.read_failed,
                     can_retry,
