@@ -1,8 +1,6 @@
 name: Flatpak candidate
 
 on:
-  push:
-    branches: [feat-linux-port]
   workflow_dispatch:
 
 permissions:

@@ -65,12 +65,13 @@ tagged() { git -C "$work/remote.git" rev-parse refs/tags/v1.0.0; }
 uploads() { tr '\n' ' ' < "$STATE/uploads"; }
 
 # fails just after the push
-! FAIL=create publish || fail "a failed create passed"
+# in subshells: some `sh`s (macOS) keep a variable set on a function call
+! (FAIL=create publish) || fail "a failed create passed"
 [ "$(tagged)" = "$(git rev-parse HEAD)" ] || fail "tag not pushed"
 
 # fails midway through the upload; the rerun has no local tag, as a fresh checkout
 git tag -d v1.0.0 >/dev/null
-! FAIL=b.zip publish || fail "a failed upload passed"
+! (FAIL=b.zip publish) || fail "a failed upload passed"
 [ -f "$STATE/release/draft" ] || fail "half a release was published"
 publish || fail "rerun"
 [ ! -f "$STATE/release/draft" ] || fail "still a draft"

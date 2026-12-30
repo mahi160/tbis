@@ -1,3 +1,8 @@
+### Checks, CI and betas
+
+- Verify on this machine with `sh scripts/check.sh` before pushing. Keep CI for what it can't build: dispatch `linux.yml` or `windows.yml` on a branch only when that OS's code changed.
+- A beta to try beside the installed app: `sh scripts/beta.sh`. Add `--publish` (a GitHub prerelease) only when the owner asks.
+
 ### UI
 
 Built with [gpui-kit](https://gpui-kit.com/component/) (components) on top of [GPUI](https://gpui.rs/) (the underlying Rust UI framework, docs + examples at `crates/gpui/examples/*` in Zed's repo).

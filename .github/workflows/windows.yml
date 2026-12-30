@@ -1,8 +1,6 @@
 name: Windows
 
 on:
-  push:
-    branches: [feat/windows]
   workflow_dispatch:
   workflow_call:
     inputs:

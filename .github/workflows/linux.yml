@@ -1,9 +1,18 @@
 name: Linux
 
+# Branches are checked locally (scripts/check.sh); CI runs when work heads for main, or
+# on demand. Docs alone don't need a build.
 on:
   pull_request:
+    paths-ignore: ['**.md', 'docs/**']
   push:
+    branches: [main]
+    paths-ignore: ['**.md', 'docs/**']
   workflow_dispatch:
+
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
