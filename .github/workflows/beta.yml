@@ -6,7 +6,7 @@ name: Beta
 # builds.
 on:
   push:
-    branches: [main, ci/beta-dry-run]
+    branches: [main]
     paths-ignore: ['**.md', 'docs/**']
   workflow_dispatch:
 
