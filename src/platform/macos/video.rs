@@ -1,11 +1,14 @@
 //! macOS surface (ADR-0001): an NSView with a CAMetalLayer below gpui's view. mpv renders with
 //! OpenGL into an IOSurface-backed FBO; the same IOSurface is a Metal texture blitted onto the layer.
+//! For an HDR file on an EDR display all three hold half floats (ADR-0008).
 
 // NSOpenGL: only GL context route for mpv on macOS
 #![allow(deprecated)]
 
 use std::ffi::c_void;
 use std::os::raw::{c_char, c_int, c_uint};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use libmpv_sys::mpv_render_context;
@@ -18,6 +21,7 @@ use objc2_app_kit::{
     NSOpenGLPixelFormatAttribute, NSOpenGLProfileVersion3_2Core, NSView, NSWindowOrderingMode,
 };
 use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString};
+use objc2_core_graphics::{CGColorSpace, kCGColorSpaceExtendedLinearDisplayP3};
 use objc2_foundation::{NSRect, NSSize};
 use objc2_io_surface::IOSurfaceRef;
 use objc2_metal::{
@@ -25,7 +29,7 @@ use objc2_metal::{
     MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice, MTLPixelFormat, MTLStorageMode,
     MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
 };
-use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
+use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer, CATransaction};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawWindowHandle};
 
 use crate::mpv::{Extent, Handle, Phases, create_gl_render_context, render_gl};
@@ -36,9 +40,23 @@ pub const HWDEC: &str = "auto-safe";
 /// Whether the surface can move to another window (Picture-in-Picture).
 pub const SUPPORTS_PIP: bool = true;
 
+/// Whether HDR files can go to the screen as HDR (`Surface::set_hdr`).
+pub const SUPPORTS_HDR: bool = true;
+
+/// SDR reference white (BT.2408), which mpv's linear output calls 1.0.
+const SDR_WHITE_NITS: f64 = 203.;
+
+/// What the main thread asks of the render thread, and whether it could.
+#[derive(Default)]
+struct Hdr {
+    wanted: AtomicBool,
+    failed: AtomicBool,
+}
+
 /// Main-thread side: the view holding the video layer.
 pub struct Surface {
     view: Retained<NSView>,
+    hdr: Arc<Hdr>,
 }
 
 impl Surface {
@@ -53,12 +71,14 @@ impl Surface {
                 | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
         let layer = CAMetalLayer::new();
-        layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        set_output(&layer, false);
         layer.setFramebufferOnly(false); // blit target, not render target
-        // Match the UI's sRGB tagging instead of sending raw values to P3 displays.
-        super::window::tag_srgb(&layer);
         view.setLayer(Some(&layer));
-        let mut this = Self { view };
+        let hdr = Arc::<Hdr>::default();
+        let mut this = Self {
+            view,
+            hdr: hdr.clone(),
+        };
         this.move_to(window)?;
         Ok((
             this,
@@ -66,6 +86,7 @@ impl Surface {
                 layer,
                 gpu: None,
                 timed_copy: None,
+                hdr,
             },
         ))
     }
@@ -92,6 +113,35 @@ impl Surface {
         );
         Ok(())
     }
+
+    /// For an HDR file on a screen with extended range: asks for HDR output and returns
+    /// the peak in nits the screen can show right now (macOS moves it with brightness).
+    /// Otherwise `None`, and the output stays SDR.
+    pub fn set_hdr(&mut self, hdr_file: bool) -> Option<f64> {
+        let peak = (hdr_file && !self.hdr.failed.load(Ordering::Relaxed))
+            .then(|| self.view.window()?.screen())
+            .flatten()
+            .filter(|screen| screen.maximumPotentialExtendedDynamicRangeColorComponentValue() > 1.)
+            // the current value stays at 1 until HDR content is on screen
+            .map(|screen| screen.maximumExtendedDynamicRangeColorComponentValue())
+            .map(|headroom| headroom.max(1.) * SDR_WHITE_NITS);
+        self.hdr.wanted.store(peak.is_some(), Ordering::Relaxed);
+        peak
+    }
+}
+
+/// Pixel format and colorspace of the video layer.
+fn set_output(layer: &CAMetalLayer, hdr: bool) {
+    layer.setWantsExtendedDynamicRangeContent(hdr);
+    if hdr {
+        layer.setPixelFormat(MTLPixelFormat::RGBA16Float);
+        let linear = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceExtendedLinearDisplayP3 }));
+        layer.setColorspace(linear.as_deref());
+    } else {
+        layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        // Match the UI's sRGB tagging instead of sending raw values to P3 displays.
+        super::window::tag_srgb(layer);
+    }
 }
 
 impl Drop for Surface {
@@ -106,6 +156,7 @@ pub struct Renderer {
     gpu: Option<Gpu>,
     /// The last timed frame's copy, whose GPU time is read once it completes.
     timed_copy: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
+    hdr: Arc<Hdr>,
 }
 
 // only touched on render thread; CAMetalLayer drawable/size calls are thread-safe
@@ -182,12 +233,22 @@ impl Renderer {
             return Err("macOS renderer is not initialized".into());
         };
         gpu.gl.makeCurrentContext();
+        let hdr = self.hdr.wanted.load(Ordering::Relaxed);
         let t = match &mut gpu.target {
-            Some(t) if t.w == w && t.h == h => t,
+            Some(t) if t.w == w && t.h == h && t.hdr == hdr => t,
             target => {
                 *target = None; // free old GL objects first
-                let made = make_target(&gpu.device, w, h)
-                    .map_err(|err| format!("mpv render target: {err}"))?;
+                let mut made = make_target(&gpu.device, w, h, hdr);
+                if hdr && let Err(err) = &made {
+                    crate::log::write(&format!("video: no HDR target, staying SDR: {err}"));
+                    self.hdr.failed.store(true, Ordering::Relaxed);
+                    self.hdr.wanted.store(false, Ordering::Relaxed);
+                    made = make_target(&gpu.device, w, h, false);
+                }
+                let made = made.map_err(|err| format!("mpv render target: {err}"))?;
+                set_output(&self.layer, made.hdr);
+                // this thread has no run loop to commit the layer's new settings
+                CATransaction::flush();
                 self.layer.setDrawableSize(NSSize::new(w as f64, h as f64));
                 target.insert(made)
             }
@@ -246,6 +307,8 @@ const GL_TEXTURE_RECTANGLE: GLenum = 0x84F5;
 const GL_RGBA: GLenum = 0x1908;
 const GL_BGRA: GLenum = 0x80E1;
 const GL_UNSIGNED_INT_8_8_8_8_REV: GLenum = 0x8367;
+const GL_RGBA16F: GLenum = 0x881A;
+const GL_HALF_FLOAT: GLenum = 0x140B;
 const GL_FRAMEBUFFER: GLenum = 0x8D40;
 const GL_COLOR_ATTACHMENT0: GLenum = 0x8CE0;
 const GL_FRAMEBUFFER_COMPLETE: GLenum = 0x8CD5;
@@ -294,6 +357,7 @@ unsafe extern "C" fn gl_get_proc_address(_ctx: *mut c_void, name: *const c_char)
 struct Target {
     w: i32,
     h: i32,
+    hdr: bool,
     fbo: GLuint,
     gl_texture: GLuint,
     _io_surface: CFRetained<IOSurfaceRef>,
@@ -309,7 +373,31 @@ impl Drop for Target {
     }
 }
 
-fn make_target(device: &ProtocolObject<dyn MTLDevice>, w: i32, h: i32) -> Result<Target, String> {
+fn make_target(
+    device: &ProtocolObject<dyn MTLDevice>,
+    w: i32,
+    h: i32,
+    hdr: bool,
+) -> Result<Target, String> {
+    let (bytes, surface_format, gl_internal, gl_format, gl_type, metal_format) = if hdr {
+        (
+            8,
+            0x52476841, // 'RGhA'
+            GL_RGBA16F,
+            GL_RGBA,
+            GL_HALF_FLOAT,
+            MTLPixelFormat::RGBA16Float,
+        )
+    } else {
+        (
+            4,
+            0x42475241, // 'BGRA'
+            GL_RGBA,
+            GL_BGRA,
+            GL_UNSIGNED_INT_8_8_8_8_REV,
+            MTLPixelFormat::BGRA8Unorm,
+        )
+    };
     // no IOSurfaceBytesPerRow: let IOSurface pick Metal's 16-byte-aligned stride
     let keys = [
         CFString::from_str("IOSurfaceWidth"),
@@ -320,8 +408,8 @@ fn make_target(device: &ProtocolObject<dyn MTLDevice>, w: i32, h: i32) -> Result
     let values = [
         CFNumber::new_i32(w),
         CFNumber::new_i32(h),
-        CFNumber::new_i32(4),
-        CFNumber::new_i32(0x42475241), // 'BGRA'
+        CFNumber::new_i32(bytes),
+        CFNumber::new_i32(surface_format),
     ];
     let key_refs: Vec<&CFString> = keys.iter().map(|k| &**k).collect();
     let value_refs: Vec<&CFNumber> = values.iter().map(|v| &**v).collect();
@@ -348,11 +436,11 @@ fn make_target(device: &ProtocolObject<dyn MTLDevice>, w: i32, h: i32) -> Result
         let rc = CGLTexImageIOSurface2D(
             CGLGetCurrentContext(),
             GL_TEXTURE_RECTANGLE,
-            GL_RGBA,
+            gl_internal,
             w,
             h,
-            GL_BGRA,
-            GL_UNSIGNED_INT_8_8_8_8_REV,
+            gl_format,
+            gl_type,
             &*io_surface as *const IOSurfaceRef as *mut c_void,
             0,
         );
@@ -378,7 +466,7 @@ fn make_target(device: &ProtocolObject<dyn MTLDevice>, w: i32, h: i32) -> Result
     }
 
     let descriptor = MTLTextureDescriptor::new();
-    descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+    descriptor.setPixelFormat(metal_format);
     unsafe {
         descriptor.setWidth(w as usize);
         descriptor.setHeight(h as usize);
@@ -398,9 +486,104 @@ fn make_target(device: &ProtocolObject<dyn MTLDevice>, w: i32, h: i32) -> Result
     Ok(Target {
         w,
         h,
+        hdr,
         fbo,
         gl_texture,
         _io_surface: io_surface,
         metal_texture,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mpv::bare;
+    use libmpv_sys::{mpv_render_context_free, mpv_render_context_update};
+    use objc2_io_surface::IOSurfaceLockOptions;
+
+    /// Flat 400-nit PQ gray (10-bit luma 634).
+    const PQ_400_NITS: &str = "av://lavfi:color=c=0xa6a6a6:s=64x64,format=yuv420p10le,\
+        setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc";
+
+    unsafe extern "C" {
+        fn glFinish();
+    }
+
+    fn half(bits: u16) -> f32 {
+        let (exponent, mantissa) = ((bits >> 10 & 0x1f) as i32, (bits & 0x3ff) as f32);
+        let value = match exponent {
+            0 => mantissa * 2f32.powi(-24),
+            _ => (1. + mantissa / 1024.) * 2f32.powi(exponent - 15),
+        };
+        if bits & 0x8000 == 0 { value } else { -value }
+    }
+
+    /// Draws until the pixel read back settles on the current options.
+    fn first_pixel(renderer: &mut Renderer, ctx: *mut mpv_render_context) -> [f32; 3] {
+        let extent = Extent {
+            width: 64,
+            height: 64,
+            scale: 1.,
+        };
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(20));
+            unsafe { mpv_render_context_update(ctx) };
+            renderer.draw(ctx, extent, None).unwrap();
+        }
+        unsafe { glFinish() };
+        let target = renderer.gpu.as_ref().unwrap().target.as_ref().unwrap();
+        assert!(target.hdr, "fell back to the SDR target");
+        let surface = &target._io_surface;
+        unsafe { surface.lock(IOSurfaceLockOptions::ReadOnly, std::ptr::null_mut()) };
+        let rgba = unsafe { surface.base_address().cast::<[u16; 4]>().read() };
+        unsafe { surface.unlock(IOSurfaceLockOptions::ReadOnly, std::ptr::null_mut()) };
+        [half(rgba[0]), half(rgba[1]), half(rgba[2])]
+    }
+
+    /// ADR-0008's two hardware questions: GL renders into the half-float IOSurface, and
+    /// mpv's linear output calls SDR white (203 nits) 1.0.
+    #[test]
+    #[ignore = "needs a GPU: cargo test --release -- --ignored hdr_target"]
+    fn hdr_target_holds_light_above_sdr_white() {
+        let mpv = bare::create();
+        let layer = CAMetalLayer::new();
+        layer.setFramebufferOnly(false);
+        let hdr = Arc::<Hdr>::default();
+        hdr.wanted.store(true, Ordering::Relaxed);
+        let mut renderer = Renderer {
+            layer,
+            gpu: None,
+            timed_copy: None,
+            hdr,
+        };
+        let ctx = renderer.init(mpv).unwrap();
+        let before = bare::HDR_OPTION_NAMES.map(|name| bare::get(mpv, name));
+        bare::set_hdr_options(mpv, 10_000.); // nothing to tone-map
+        bare::load(mpv, PQ_400_NITS);
+
+        let exact = first_pixel(&mut renderer, ctx);
+        bare::set_hdr_options(mpv, 2. * SDR_WHITE_NITS);
+        let mapped = first_pixel(&mut renderer, ctx);
+
+        // what follow_display puts back for SDR must be accepted
+        for (name, value) in bare::HDR_OPTION_NAMES.iter().zip(&before) {
+            bare::set(mpv, name, value);
+        }
+        assert_eq!(
+            bare::HDR_OPTION_NAMES.map(|name| bare::get(mpv, name)),
+            before
+        );
+
+        unsafe { mpv_render_context_free(ctx) };
+        drop(renderer);
+        bare::destroy(mpv);
+
+        println!("400 nits: {exact:?}; into 2x headroom: {mapped:?}; restored {before:?}");
+        for channel in exact {
+            assert!((channel - 400. / 203.).abs() < 0.1, "{exact:?}");
+        }
+        for channel in mapped {
+            assert!(channel > 1. && channel <= 2.01, "{mapped:?}");
+        }
+    }
 }

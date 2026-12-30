@@ -191,6 +191,33 @@ impl VideoSize {
     }
 }
 
+/// The options that make mpv render for the HDR target (ADR-0008): linear light in
+/// Display P3 up to `peak` nits, undithered.
+fn edr_options(peak: f64) -> [(&'static str, String); 4] {
+    [
+        ("target-trc", "linear".into()),
+        ("target-prim", "display-p3".into()),
+        ("target-peak", format!("{peak:.0}")),
+        ("dither-depth", "no".into()),
+    ]
+}
+
+/// Tone-mapping for an sRGB surface: the options in `restore` with the sRGB curve, as
+/// mpv's own gamma 2.2 lifts shadows there.
+fn sdr_options(restore: &[(&'static str, String); 4]) -> [(&'static str, String); 4] {
+    let mut options = restore.clone();
+    options[0].1 = "srgb".into();
+    options
+}
+
+/// What `follow_display` changed for an HDR file.
+struct HdrOutput {
+    /// The HDR target's peak in nits; `None` while tone-mapping to SDR.
+    peak: Option<f64>,
+    /// The options as they were, to put back for SDR.
+    restore: [(&'static str, String); 4],
+}
+
 #[derive(Default)]
 struct FileEnds {
     last: Option<i64>,
@@ -206,6 +233,7 @@ pub struct Mpv {
     stop: Arc<AtomicBool>,
     events: Option<JoinHandle<()>>,
     render: Option<JoinHandle<()>>,
+    hdr: Option<HdrOutput>,
     /// `TBIS_PLAYBACK_BENCH` only.
     bench: Option<Arc<Bench>>,
 }
@@ -272,6 +300,7 @@ impl Mpv {
             stop,
             events: Some(events),
             render: Some(render),
+            hdr: None,
             bench,
         };
         // on Err, drop tears everything down in order
@@ -398,6 +427,59 @@ impl Mpv {
         Ok(())
     }
 
+    /// Sends an HDR file to the screen as HDR where the display can show it, else
+    /// tone-maps it for the SDR surface. Main thread; call again as the file or the
+    /// display changes. Returns whether HDR output just went on or off.
+    pub fn follow_display(&mut self) -> bool {
+        let hdr_file = matches!(
+            self.property("video-params/gamma").as_deref(),
+            Some("pq" | "hlg")
+        )
+            // a target the user chose (mpv.conf, Settings) is theirs to keep
+            && (self.hdr.is_some() || self.property("target-trc").as_deref() == Some("auto"));
+        let peak = self.surface.as_mut().and_then(|s| s.set_hdr(hdr_file));
+        let was_output = self.hdr_output();
+        if !hdr_file {
+            if let Some(hdr) = self.hdr.take() {
+                self.apply(&hdr.restore);
+            }
+            return was_output;
+        }
+        match (self.hdr.as_ref().map(|hdr| hdr.peak), peak) {
+            (Some(None), None) => return false,
+            // small moves of the headroom aren't worth a new tone-mapping curve
+            (Some(Some(old)), Some(new)) if (new - old).abs() <= old * 0.05 => return false,
+            _ => {}
+        }
+        let restore = self.hdr.take().map_or_else(
+            || {
+                edr_options(0.)
+                    .map(|(name, _)| (name, self.property(name).unwrap_or_else(|| "auto".into())))
+            },
+            |hdr| hdr.restore,
+        );
+        match peak {
+            Some(peak) => self.apply(&edr_options(peak)),
+            None => self.apply(&sdr_options(&restore)),
+        }
+        self.hdr = Some(HdrOutput { peak, restore });
+        was_output != peak.is_some()
+    }
+
+    /// Whether the video is going to the screen as HDR.
+    pub fn hdr_output(&self) -> bool {
+        self.hdr.as_ref().is_some_and(|hdr| hdr.peak.is_some())
+    }
+
+    fn apply(&self, options: &[(&str, String)]) {
+        for (name, value) in options {
+            if let Err(error) = self.handle.set_property(name, value) {
+                crate::log::write(&error);
+            }
+        }
+        self.waker.notify();
+    }
+
     /// Handle that sizes the video; whichever window shows it owns one.
     pub fn video_size(&self) -> VideoSize {
         VideoSize {
@@ -435,8 +517,24 @@ impl Mpv {
 impl Mpv {
     /// Current frame with subtitles, at video resolution, to `path` (format from extension).
     pub fn screenshot(&self, path: &str) -> Result<(), String> {
-        self.handle
-            .command(&["screenshot-to-file", path, "subtitles"])
+        let edr = self
+            .hdr
+            .as_ref()
+            .and_then(|hdr| Some((hdr.peak?, &hdr.restore)));
+        if let Some((_, restore)) = edr {
+            // mpv captures with the output options, which give linear light right now.
+            // The screen keeps its HDR frame while they are swapped.
+            self.waker.hold(true);
+            self.apply(&sdr_options(restore));
+        }
+        let taken = self
+            .handle
+            .command(&["screenshot-to-file", path, "subtitles"]);
+        if let Some((peak, _)) = edr {
+            self.apply(&edr_options(peak));
+            self.waker.hold(false);
+        }
+        taken
     }
 
     /// Sets any property by name from its string form, e.g. `sub-scale` = `1.25`.
@@ -568,6 +666,11 @@ impl Handle {
             ("ytdl", "no".to_string()), // plain Jellyfin URLs; skip youtube-dl hook
             ("sub-font", crate::fonts::FAMILY.to_string()),
         ]);
+        // GPU screenshots of HDR video would be 16-bit PNGs: five times the size, and
+        // slower to write while the player waits
+        if cfg!(target_os = "macos") {
+            options.push(("screenshot-high-bit-depth", "no".to_string()));
+        }
         if let Some(dir) = &user_config {
             options.push(("config-dir", dir.to_string_lossy().into_owned()));
             options.push(("config", "yes".to_string()));
@@ -735,10 +838,11 @@ pub(crate) fn create_gl_render_context(
         ),
     ];
     params.extend(native_display.map(|(kind, display)| param(kind, display)));
-    // vo-passes (render pass timings) is only filled with advanced control; kept to
-    // TBIS_FRAME_STATS so normal playback's render loop contract is unchanged
+    // vo-passes (render pass timings) is only filled with advanced control. macOS also
+    // needs it for GPU screenshots, tone-mapped like the screen; elsewhere it is kept to
+    // TBIS_FRAME_STATS. Its promise: the render thread never waits on the mpv core.
     let mut advanced: c_int = 1;
-    if frame_stats_enabled() {
+    if frame_stats_enabled() || cfg!(target_os = "macos") {
         params.push(param(
             mpv_render_param_type_MPV_RENDER_PARAM_ADVANCED_CONTROL,
             &mut advanced as *mut _ as *mut c_void,
@@ -808,6 +912,49 @@ pub(crate) fn skip_frame(ctx: *mut mpv_render_context) {
         ),
     ];
     unsafe { mpv_render_context_render(ctx, params.as_mut_ptr()) };
+}
+
+/// A bare mpv on `url` for tests that drive a platform renderer: no config, no window,
+/// paused on the first frame. The caller owns the render context and ends the handle
+/// with `mpv_terminate_destroy`.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) mod bare {
+    use super::*;
+
+    pub(crate) fn create() -> Handle {
+        let handle = Handle(unsafe { mpv_create() });
+        for (name, value) in [("vo", "libmpv"), ("hwdec", "no"), ("ao", "null")] {
+            handle.set_property(name, value).unwrap();
+        }
+        unsafe { check(mpv_initialize(handle.0), "mpv_initialize") }.unwrap();
+        handle.set_property("pause", "yes").unwrap();
+        handle
+    }
+
+    pub(crate) fn load(handle: Handle, url: &str) {
+        handle.command(&["loadfile", url]).unwrap();
+    }
+
+    pub(crate) fn get(handle: Handle, name: &str) -> String {
+        get_string(handle, name).unwrap_or_default()
+    }
+
+    pub(crate) fn destroy(handle: Handle) {
+        unsafe { mpv_terminate_destroy(handle.0) };
+    }
+
+    pub(crate) fn set_hdr_options(handle: Handle, peak: f64) {
+        for (name, value) in edr_options(peak) {
+            handle.set_property(name, &value).unwrap();
+        }
+    }
+
+    pub(crate) const HDR_OPTION_NAMES: [&str; 4] =
+        ["target-trc", "target-prim", "target-peak", "dither-depth"];
+
+    pub(crate) fn set(handle: Handle, name: &str, value: &str) {
+        handle.set_property(name, value).unwrap();
+    }
 }
 
 #[cfg(test)]

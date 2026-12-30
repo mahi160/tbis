@@ -23,9 +23,16 @@ pub type Phases = Vec<(&'static str, f64)>;
 pub(super) struct Waker {
     ready: Mutex<bool>,
     cv: Condvar,
+    held: AtomicBool,
 }
 
 impl Waker {
+    /// While held, frames are dropped and the screen keeps its last one.
+    pub(super) fn hold(&self, held: bool) {
+        self.held.store(held, Ordering::SeqCst);
+        self.notify();
+    }
+
     pub(super) fn notify(&self) {
         *self.ready.lock().unwrap_or_else(PoisonError::into_inner) = true;
         self.cv.notify_one();
@@ -86,7 +93,7 @@ pub(super) fn render_thread(
         let flags = unsafe { mpv_render_context_update(ctx) };
         let new_frame = flags & mpv_render_update_flag_MPV_RENDER_UPDATE_FRAME as u64 != 0;
         let extent = *size.lock().unwrap_or_else(PoisonError::into_inner);
-        if extent.width <= 0 || extent.height <= 0 {
+        if extent.width <= 0 || extent.height <= 0 || waker.held.load(Ordering::SeqCst) {
             if new_frame {
                 skip_frame(ctx); // drain, else mpv stalls waiting for render
             }

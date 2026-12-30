@@ -6,7 +6,7 @@
 
 **79 work items:** 44 source findings, 1 locally reproduced script bug, 17 investigations, 9 measurements, 3 policy decisions and 5 feature proposals. The 23 P1 items include risks to verify, not 23 reproduced bugs.
 
-[Player](#p--player-reporting-and-tracks) · [Browsing](#b--browsing-correctness-and-freshness) · [Account](#a--account-persistence-and-local-files) · [Performance](#e--performance-and-unnecessary-work) · [UI](#u--ui-navigation-and-accessibility) · [Native](#n--native-video-and-os-integration) · [Releases](#r--updates-build-and-distribution) · [Cleanup](#d--design-rules-smells-and-test-infrastructure) · [Features](#f--feature-gaps-and-owner-decisions)
+[Player](#p--player-reporting-and-tracks) · [Browsing](#b--browsing-correctness-and-freshness) · [Account](#a--account-persistence-and-local-files) · [Performance](#e--performance-and-unnecessary-work) · [UI](#u--ui-navigation-and-accessibility) · [Native](#n--native-video-and-os-integration) · [Video](#v--video-quality-and-playback-cost) · [Releases](#r--updates-build-and-distribution) · [Cleanup](#d--design-rules-smells-and-test-infrastructure) · [Features](#f--feature-gaps-and-owner-decisions)
 
 **Reading in pi:** this file exceeds the default single-read limit. Search for a ticket with `rg -F -A 3 -- '[ ] **P01' TODO.md`, or use the line ranges returned by `rg -n '^## ' TODO.md`.
 
@@ -298,6 +298,127 @@ These are platform work orders. Do not hand an unverified GPU synchronization or
 - [ ] **N08 · P2 · verify — Flatpak screenshots need a user-reachable destination.**
   - `src/player/controls.rs:366–394`, `packaging/flatpak/io.github.mahi160.tbis.yml`, `docs/linux-flatpak-candidate.md:42`. The app writes directly to Pictures/tbis; the sandbox grants no host filesystem access. Test where a “successful” file lands. Prefer a save portal or explicit export over broad filesystem permissions.
   - **Prove:** open the saved PNG from the host file manager, cancel cleanly and show an actionable denial. Check repeated captures in one second and a very long Unicode episode name.
+
+## V — Video quality and playback cost
+
+Started after the baseline above. The macOS work is on `feat/mac-hdr`. V01–V05 (the Windows D3D11 path and its libmpv) are on `feat/windows-d3d11`, held back until the path has run on a real PC; their notes describe that branch. Goal: the best picture mpv can give with the least code and resource use. Keep the in-app libmpv player and our own controls (ADR-0001). A box is checked only after **Prove** passes on the named platform; code that merely compiles stays open. Order: V01–V04 (the mirror has a deadline), then V10–V15, then V30–V33, then the rest.
+
+### Windows
+
+- [ ] **V01 · P1 · code — Render through mpv's D3D11 API.** Code done; hardware unverified.
+  - `src/platform/windows/video.rs`, `src/mpv/mod.rs` (`create_d3d11_render_context`, `render_d3d11`), ADR-0007. Removed `wgl.rs`, the GL/D3D interop and one full-frame copy. Windows Clippy passes cross-compiled from macOS.
+  - **Prove:** on a real PC the video shows beneath the controls; resize, minimize/restore, fullscreen and ten open/close cycles work.
+
+- [x] **V02 · P1 · ops — Mirror the new libmpv before upstream deletes it (about 2027-01-09).**
+  - `scripts/windows-deps.json` (release `20261210`), `.github/workflows/mirror-windows-deps.yml`.
+  - **Prove:** the pinned `mirror` URL downloads and matches the `sha256`.
+  - **Done** (2026-12-30): mirror workflow run 52696052122; the pinned URL downloaded 32,156,873 bytes with the pinned hash.
+
+- [x] **V03 · P1 · verify — Native Windows CI on the branch.**
+  - `.github/workflows/windows.yml` (`workflow_dispatch`).
+  - **Prove:** tests, Clippy, bundle import gate and `--self-test` pass with the new pin.
+  - **Done:** run 52696056527 on `0c0aa02` (268 tests, Clippy, bundle import gate, self-test). `47cda34` passed in run 52709233114.
+
+- [ ] **V04 · P1 · verify — Windows picture and decode acceptance.**
+  - `docs/windows.md` matrix. Record GPU, driver and `tbis.log`.
+  - **Prove:** log shows `hwdec-current=d3d11va` (not `-copy`) for H.264, HEVC 10-bit and AV1; the renderer is `gpu-next`, or `gpu` with a stated reason; HDR10, HLG and Dolby Vision 5/8 look right; ASS and PGS subtitles, Anime4K fast/quality, screenshot and software decoding work.
+
+- [ ] **V05 · P2 · code — Self-test should create the D3D11 render context.**
+  - `src/platform/windows/mod.rs` (`check_video_target`). Today CI passes even with a libmpv that has no D3D11 render API. A WARP device needs no GPU.
+  - **Prove:** passes on the CI runner; fails with a libmpv that lacks the API.
+  - **So far:** the self-test renders one frame through the D3D11 API on a WARP device. Passed on the runner in run 52709233114 (`47cda34`). The failing half (an older libmpv) is untried.
+
+- [ ] **V06 · P2 · idea — HDR output on Windows.**
+  - Swap chain is BGRA8, so HDR is tone-mapped. Needs a 10-bit PQ or scRGB swap chain, output detection (`IDXGIOutput6`) and the `target-*` options used by ADR-0008. Only after V04.
+  - **Prove:** HDR on/off in Windows, two monitors with different modes, SDR files unchanged.
+
+- [ ] **V07 · P3 · code — Recover from a removed D3D device.**
+  - ADR-0007 limitation. Free mpv's render context, rebuild device and context.
+  - **Prove:** `dxcap -forcetdr` during playback resumes video.
+
+### macOS
+
+- [x] **V10 · P1 · code — Real HDR (EDR) output for PQ and HLG (ADR-0008).**
+  - `src/platform/macos/video.rs`, `src/mpv/mod.rs`, `src/player/`. Half-float IOSurface and layer in extended-linear Display P3, only for HDR files on an EDR display, with `target-trc=linear` and `target-peak` from the screen's headroom. SDR files keep today's path.
+  - **Prove:** pixel readback shows 400 nits as about 1.97 in the float target (1.0 = 203 nits); on screen the headroom rises above 1.0 while an HDR file plays and returns to 1.0 for SDR.
+  - **Done** (M4 MacBook Air, mpv 0.42): `cargo test --release -- --ignored hdr_target` reads about 2.0; a temporary probe window on PQ test clips saw headroom 1.0 → 1.5, `target-peak` 203 → 294, a paused redraw, all options back to `auto` for SDR and the headroom falling again (1.25 after 12 s). Not seen then: the real Player view, HLG, real films (see V11).
+
+- [ ] **V11 · P1 · verify — EDR by eye and at its edges.**
+  - Real HDR10 and HLG films, not test patterns.
+  - **Prove:** highlights are brighter than UI white without clipping or banding; change brightness, move between displays, enter and leave PiP, pause, then switch HDR → SDR → HDR without a stuck dark or washed-out frame. Controls stay readable over bright video.
+  - **So far** (2026-12-30, M4 Air, Jellyfin 12.2 test server, direct play, 1080p): HDR10, HLG and Dolby Vision (HDR10 base) played with headroom 1.3–1.5; paused, PiP and back, window resizes, Original → 2 Mbps (SDR) → Original, and an SDR film all behaved. A paused HDR10 frame matched the PQ math within 1–3 of 255 in faces and shadows. **Left:** look at highlights and banding by eye, change brightness, a second display, fullscreen.
+
+- [x] **V12 · P2 · measure — What EDR costs.**
+  - The float target doubles bytes per pixel.
+  - **Prove:** `TBIS_FRAME_STATS=1` copy GPU time, dropped frames, RSS and power for 4K HDR10, EDR against tone-mapped.
+  - **Done** (4K HDR10, 2400×1602, HDR against forced SDR, `docs/playback-benchmark.md`): CPU, copy GPU time and power are within run-to-run noise, no dropped frames, memory noisy (400–704 MB RSS in either mode). Power is `top`'s score, not watts.
+
+- [ ] **V13 · P2 · verify — Dolby Vision on the EDR path.**
+  - **Prove:** profiles 5 and 8 show correct color (no green or purple cast) with EDR on and off.
+  - **So far:** profile 8 (*Dune*) has no cast with EDR on or with the SDR path forced. The test server has no profile 5 file.
+
+- [ ] **V14 · P3 · verify — External and XDR displays.**
+  - **Prove:** headroom and `target-peak` follow a display with more than 2× headroom and one with none.
+
+- [x] **V15 · P2 · verify — Screenshots while EDR is on.**
+  - `src/player/controls.rs` screenshot path.
+  - **Prove:** the PNG looks like the SDR one, not dark or washed out.
+  - **Done:** see V16.
+
+- [x] **V16 · P2 · code — Screenshots of HDR video are flat and grey.**
+  - mpv's software screenshot caused it. The render API now always has advanced control, so screenshots are rendered on the GPU like the screen; with EDR on they swap in the SDR options and keep the screen on its last frame. PNGs are 8-bit (16-bit was 7 MB and took 0.9 s, against 1.4 MB and 0.6 s).
+  - **Prove:** an HDR10 screenshot matches the on-screen midtones; SDR screenshots unchanged.
+  - **Done:** within 5 of 255 of the screen at four spots; EDR and SDR-display screenshots of one frame differ by 0.36 on average; the screen is identical before and after. An SDR gray comes out as it went in.
+
+- [x] **V17 · P3 · code — SDR tone-mapping of HDR lifts shadows.**
+  - `target-trc=srgb` while an HDR file is tone-mapped (macOS; `feat/windows-d3d11` does it everywhere, ADR-0008).
+  - **Prove:** dark-scene midtones within a few levels of the PQ math on the SDR path.
+  - **Done** (macOS, SDR path forced): within 3 of 255 at four spots, against about 10 before. Not looked at on Windows or Linux.
+
+### mpv 0.43 and `gpu-next`
+
+- [ ] **V20 · P2 · verify — Take `gpu-next` on macOS when Homebrew ships 0.43.**
+  - No code expected: the renderer is left to mpv (`create_render_context`).
+  - **Prove:** log names `gpu-next`; subtitles have no glitches (mpv PR #18845 needed a libplacebo fix); rerun the EDR readback test.
+
+- [ ] **V21 · P2 · code — Flatpak libmpv 0.43.**
+  - `packaging/flatpak/io.github.mahi160.tbis.yml` pins 0.42.0.
+  - **Prove:** the candidate builds and plays; `docs/linux-wayland-validation.md` still holds.
+
+- [ ] **V22 · P2 · verify — Settings' mpv options and shaders under `gpu-next`.**
+  - `src/settings.rs` (mpv options), `src/shaders.rs`.
+  - **Prove:** every option Settings suggests is accepted and has an effect; Anime4K fast/quality apply and Off clears.
+
+- [ ] **V23 · P3 · code — Drop the hand-declared D3D11 constants** once `libmpv-sys` binds `render_d3d11.h`, or if it is replaced.
+
+### Performance
+
+- [ ] **V30 · P1 · measure — Record a playback baseline.** `docs/playback-benchmark.md` has no results.
+  - `TBIS_PLAYBACK_BENCH=1`, `scripts/bench-summary.sh`. `main` against the branch, on macOS and Windows, same files.
+  - **Prove:** startup, seek, dropped frames, CPU, GPU and RSS in the document, with machine and file details.
+  - **So far:** macOS, `main` against the branch, three files, in `docs/playback-benchmark.md`. HDR output costs about 2% CPU on 1080p HDR10; SDR is unchanged. Windows not measured.
+
+- [ ] **V31 · P2 · measure — Smaller demuxer cache.**
+  - `src/mpv/mod.rs` `CACHE_OPTIONS`: 400 + 100 MiB.
+  - **Prove:** RSS and rebuffering at 150 MiB against 400 MiB on a 4K remux over a throttled network. Change the default only if stalls don't rise.
+  - **So far:** standalone mpv, synthetic 80 Mbit/s 1080p H.264, 25 s link outage: 400 MiB buffered 42 s and never stalled (320 MB RSS); 150 MiB buffered 16 s and stalled 8.5 s (236 MB). Keep the default. Not run on a real 4K remux (the server has none).
+
+- [ ] **V32 · P3 · watch — Remove the macOS GL → Metal copy.**
+  - Needs a Metal or Vulkan render API in libmpv; none today. N04 (synchronization) applies meanwhile.
+
+### Picture quality
+
+- [ ] **V40 · P3 · measure — Frame pacing for 24p.**
+  - **Prove:** vsync jitter for 23.976 on 60 Hz and ProMotion with default `video-sync` against `display-resample`. Change only if visibly and measurably better.
+  - **So far** (60 Hz, 12 Angry Men): default holds a frame for 1 or 4 refreshes 31 times a minute and breaks 3:2 cadence 233 times; `display-resample` with `display-fps-override=60` does so 4 and 7 times. CPU 13.5–15.3% → 17.6–18.0%. Default unchanged: not judged by eye, no ProMotion display. Both options work from Settings' mpv options.
+
+- [ ] **V41 · P3 · verify — SDR gamma and color on macOS.**
+  - The layer is tagged sRGB and mpv outputs BT.1886-ish video into it.
+  - **Prove:** gray ramp against QuickTime/IINA on the same display.
+  - **So far:** input [0,16,32,64,128,192,255]: tbis's render is [0,16,31,64,128,192,255], QuickTime on screen [0,13,34,72,139,199,255]. tbis was not captured with the same ramp.
+
+- [ ] **V42 · P3 · idea — Deinterlacing** for interlaced live TV or DVD rips. Decide before adding a control.
+  - The test server has no interlaced file.
 
 ## R — Updates, build and distribution
 
