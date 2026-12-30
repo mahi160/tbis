@@ -317,7 +317,7 @@ Started on `feat/video-quality`, after the baseline above. Goal: the best pictur
 - [x] **V03 · P1 · verify — Native Windows CI on the branch.**
   - `.github/workflows/windows.yml` (`workflow_dispatch`).
   - **Prove:** tests, Clippy, bundle import gate and `--self-test` pass with the new pin.
-  - **Done:** run 52696056527 on `0c0aa02` (268 tests, Clippy, bundle import gate, self-test). Later commits need their own run.
+  - **Done:** run 52696056527 on `0c0aa02` (268 tests, Clippy, bundle import gate, self-test). `47cda34` passed in run 52709233114.
 
 - [ ] **V04 · P1 · verify — Windows picture and decode acceptance.**
   - `docs/windows.md` matrix. Record GPU, driver and `tbis.log`.
@@ -326,7 +326,7 @@ Started on `feat/video-quality`, after the baseline above. Goal: the best pictur
 - [ ] **V05 · P2 · code — Self-test should create the D3D11 render context.**
   - `src/platform/windows/mod.rs` (`check_video_target`). Today CI passes even with a libmpv that has no D3D11 render API. A WARP device needs no GPU.
   - **Prove:** passes on the CI runner; fails with a libmpv that lacks the API.
-  - **So far:** the self-test renders one frame through the D3D11 API on a WARP device. Cross-compiled Clippy passes. The failing half (an older libmpv) is untried.
+  - **So far:** the self-test renders one frame through the D3D11 API on a WARP device. Passed on the runner in run 52709233114 (`47cda34`). The failing half (an older libmpv) is untried.
 
 - [ ] **V06 · P2 · idea — HDR output on Windows.**
   - Swap chain is BGRA8, so HDR is tone-mapped. Needs a 10-bit PQ or scRGB swap chain, output detection (`IDXGIOutput6`) and the `target-*` options used by ADR-0008. Only after V04.
