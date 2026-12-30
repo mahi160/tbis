@@ -301,7 +301,7 @@ These are platform work orders. Do not hand an unverified GPU synchronization or
 
 ## V — Video quality and playback cost
 
-Started after the baseline above. The macOS work is on `feat/mac-hdr`. V01–V05 (the Windows D3D11 path and its libmpv) are on `feat/windows-d3d11`, held back until the path has run on a real PC; their notes describe that branch. Goal: the best picture mpv can give with the least code and resource use. Keep the in-app libmpv player and our own controls (ADR-0001). A box is checked only after **Prove** passes on the named platform; code that merely compiles stays open. Order: V01–V04 (the mirror has a deadline), then V10–V15, then V30–V33, then the rest.
+Started on `feat/video-quality`, after the baseline above. Goal: the best picture mpv can give with the least code and resource use. Keep the in-app libmpv player and our own controls (ADR-0001). A box is checked only after **Prove** passes on the named platform; code that merely compiles stays open. Order: V01–V04 (the mirror has a deadline), then V10–V15, then V30–V33, then the rest.
 
 ### Windows
 
@@ -371,7 +371,7 @@ Started after the baseline above. The macOS work is on `feat/mac-hdr`. V01–V05
   - **Done:** within 5 of 255 of the screen at four spots; EDR and SDR-display screenshots of one frame differ by 0.36 on average; the screen is identical before and after. An SDR gray comes out as it went in.
 
 - [x] **V17 · P3 · code — SDR tone-mapping of HDR lifts shadows.**
-  - `target-trc=srgb` while an HDR file is tone-mapped (macOS; `feat/windows-d3d11` does it everywhere, ADR-0008).
+  - `target-trc=srgb` while an HDR file is tone-mapped (all platforms, ADR-0008).
   - **Prove:** dark-scene midtones within a few levels of the PQ math on the SDR path.
   - **Done** (macOS, SDR path forced): within 3 of 255 at four spots, against about 10 before. Not looked at on Windows or Linux.
 

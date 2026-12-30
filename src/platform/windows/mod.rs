@@ -6,7 +6,6 @@ pub mod now_playing;
 pub mod power;
 pub mod update;
 pub mod video;
-mod wgl;
 
 /// Process-wide setup: log file, leftovers of a previous update (removed in the background), the `--self-test` flag (runs and exits), WinRT.
 /// Keep the result alive for the whole run.

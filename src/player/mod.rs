@@ -37,7 +37,7 @@ use crate::mpv::{BenchAction, Mpv, VideoSize};
 use crate::now_playing::{NowPlaying, RemoteCommand};
 use crate::platform::cursor::hide as hide_cursor;
 use crate::platform::power::Awake;
-use crate::platform::video::{SUPPORTS_HDR, SUPPORTS_PIP};
+use crate::platform::video::SUPPORTS_PIP;
 use crate::shaders::ShaderProfile;
 use playback::{About, LOAD_FAILED, Playback, PlayerError, START_FAILED, STOPPED};
 pub use reports::Reporter;
@@ -153,7 +153,7 @@ const HIDE_CONTROLS_AFTER: Duration = Duration::from_secs(3);
 const VOLUME_HUD_AFTER: Duration = Duration::from_millis(1200);
 const PROGRESS_EVERY: Duration = Duration::from_secs(10);
 const CLOCK_EVERY: Duration = Duration::from_secs(30);
-/// How often HDR output is matched to the file and the display.
+/// How often the output is matched to an HDR file and the display.
 const DISPLAY_EVERY: Duration = Duration::from_millis(250);
 /// How long a resume waits for the last close of the same item to reach the server.
 const RESUME_WAIT: Duration = Duration::from_secs(3);
@@ -308,7 +308,7 @@ impl PlayerView {
             }));
         }
 
-        if SUPPORTS_HDR && mpv.is_some() {
+        if mpv.is_some() {
             tasks.push(cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor().timer(DISPLAY_EVERY).await;

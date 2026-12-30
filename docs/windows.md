@@ -23,7 +23,7 @@ Record Windows version, GPU model/driver, display scale, media codec/resolution,
 | Acceptance | Intel | AMD | NVIDIA |
 | --- | --- | --- | --- |
 | Ticket 01 launch and Windows smoke test | Unrun | Unrun | Unrun |
-| WGL OpenGL 3.3 / `WGL_NV_DX_interop2` initialization | Unverified | Unverified | Unverified |
+| mpv D3D11 render context, `gpu-next` renderer (mpv log) | Unverified | Unverified | Unverified |
 | Video beneath transparent controls, no black/occluded video | Unverified | Unverified | Unverified |
 | `d3d11va`, `d3d11va-copy`, software fallback and dropped frames | Unverified | Unverified | Unverified |
 | Resize, minimize/restore, fullscreen, repeated open/close | Unverified | Unverified | Unverified |
