@@ -1,6 +1,7 @@
 //! Per-user data shared by session/settings, fonts, shaders and mpv configuration.
 //! App bundles use `tbis`; unbundled runs (including `cargo run --release`) use
-//! `tbis-dev`, so development never reads or overwrites the installed app's data.
+//! `tbis-dev`, so development never reads or overwrites the installed app's data. A
+//! beta build uses `tbis-beta` (`update::BETA`).
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
@@ -55,7 +56,9 @@ pub fn artwork_dir() -> PathBuf {
 }
 
 fn folder_name() -> &'static str {
-    if crate::update::installed().is_some() {
+    if crate::update::BETA {
+        "tbis-beta"
+    } else if crate::update::installed().is_some() {
         "tbis"
     } else {
         "tbis-dev"

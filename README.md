@@ -182,6 +182,10 @@ The version is bumped from the commit messages since the last release:
 
 The first release has no earlier tag to bump from, so it uses the version in `Cargo.toml` as is.
 
+### Beta builds (macOS)
+
+`sh scripts/beta.sh` builds `target/tbis-beta.app` on your Mac: **tbis beta**, which installs beside tbis, keeps its own sign-in and settings, and doesn't update itself. `sh scripts/beta.sh --publish` also uploads it, with its GPL sources, as a GitHub prerelease. tbis never offers a prerelease as an update. Neither uses CI.
+
 ## License
 
 tbis is licensed under the [GNU General Public License v3.0 or later](LICENSE). The app bundles GPL builds of mpv and FFmpeg (see [ADR-0004](docs/adr/0004-bundle-libmpv-and-license-as-gpl.md)). macOS releases include a corresponding source archive; the Windows zip names where its sources are published in `components/sources.txt`. License files are in `tbis.app/Contents/Resources/licenses` on macOS and `licenses/` beside `tbis.exe` on Windows. The Windows build and provenance pipeline is documented in [Windows builds and releases](docs/windows-build.md).

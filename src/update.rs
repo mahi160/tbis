@@ -32,10 +32,18 @@ pub trait Installed: Send {
     fn relaunch(&self) -> Result<()>;
 }
 
-/// The installed app, `None` when not running from one (`cargo run`) or the platform has
-/// no self-update (Linux).
+/// A `TBIS_CHANNEL=beta` build (scripts/beta.sh): installed beside the released app, with
+/// its own data folder, and never updated in place, which would turn it into that app.
+// as bytes: a `str` can't be matched in a constant
+pub const BETA: bool = match option_env!("TBIS_CHANNEL") {
+    Some(channel) => matches!(channel.as_bytes(), b"beta"),
+    None => false,
+};
+
+/// The installed app, `None` when not running from one (`cargo run`), in a beta, or where
+/// the platform has no self-update (Linux).
 pub fn installed() -> Option<Box<dyn Installed>> {
-    native::installed()
+    if BETA { None } else { native::installed() }
 }
 
 fn unavailable() -> anyhow::Error {

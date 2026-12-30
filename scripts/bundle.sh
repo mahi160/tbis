@@ -1,4 +1,6 @@
 #!/bin/sh
+# TBIS_CHANNEL=beta builds target/tbis-beta.app instead, a separate app (scripts/beta.sh).
+#
 # Builds target/tbis.app, self-contained (ADR-0004): Homebrew's libmpv and every
 # Homebrew dylib it loads are copied into the bundle and relinked, with their
 # license files. Needs `brew install mpv` on
@@ -7,7 +9,15 @@ set -eu
 cd "$(dirname "$0")/.."
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-app=target/tbis.app
+name=tbis
+title=tbis
+id=io.github.mahi160.tbis
+if [ "${TBIS_CHANNEL:-}" = beta ]; then
+    name=tbis-beta
+    title="tbis beta"
+    id=io.github.mahi160.tbis.beta
+fi
+app=target/$name.app
 frameworks="$app/Contents/Frameworks"
 licenses="$app/Contents/Resources/licenses"
 brew_prefix=$(brew --prefix)
@@ -95,11 +105,11 @@ cat > "$app/Contents/Info.plist" <<EOF
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>tbis</string>
+    <string>$title</string>
     <key>CFBundleDisplayName</key>
-    <string>tbis</string>
+    <string>$title</string>
     <key>CFBundleIdentifier</key>
-    <string>io.github.mahi160.tbis</string>
+    <string>$id</string>
     <key>CFBundleExecutable</key>
     <string>tbis</string>
     <key>CFBundleIconFile</key>

@@ -1,6 +1,6 @@
 #!/bin/sh
-# Writes the GPL Corresponding Source (ADR-0004) for a built target/tbis.app to
-# the tar file `$1`: tbis at HEAD, plus the source archive and Homebrew formula
+# Writes the GPL Corresponding Source (ADR-0004) for a built app (`$2`, default
+# target/tbis.app) to the tar file `$1`: tbis at HEAD, plus the source archive and Homebrew formula
 # (its build recipe and patches) of each component listed in the bundle.
 # Run in the same environment as scripts/bundle.sh, so the Homebrew formula
 # versions match what was bundled.
@@ -8,7 +8,7 @@ set -eu
 cd "$(dirname "$0")/.."
 
 out=$(realpath "$(dirname "$1")")/$(basename "$1")
-list=target/tbis.app/Contents/Resources/bundled-components.txt
+list=${2:-target/tbis.app}/Contents/Resources/bundled-components.txt
 cellar=$(brew --cellar)
 work=$(mktemp -d)
 dir="$work/sources"
