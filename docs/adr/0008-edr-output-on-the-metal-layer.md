@@ -14,9 +14,9 @@ The platform investigation (why `--target-colorspace-hint` does not reach macOS,
 
 **mpv output.** For HDR files on an EDR display: `target-trc=linear`, `target-prim=display-p3`, and `target-peak` set to the current headroom times 203 (nits; BT.2408 reference white), so a headroom of 4.0 means `target-peak=812`. mpv's tone-mapping then compresses only what exceeds the display's real peak, instead of the SDR ceiling it assumes now. mpv does not pick any of this up from the layer on macOS, so tbis sets it explicitly. It also sets `dither-depth=no`: mpv assumes an 8-bit target from the render API and would dither the float one. All four options are restored when the file or display no longer qualifies. A `target-trc` the user set (mpv.conf or Settings) keeps the SDR path.
 
-**HDR files on an SDR surface.** The same poll sets `target-trc=srgb` while an HDR file is tone-mapped on macOS, because the surface is shown as sRGB and mpv's default gamma 2.2 output lifted shadows there by about 10 of 255.
+**HDR files on an SDR surface.** The same poll sets `target-trc=srgb` while an HDR file is tone-mapped, on every platform, because the surface is shown as sRGB and mpv's default gamma 2.2 output lifted shadows there by about 10 of 255.
 
-**Screenshots.** mpv renders them with the output options. The GPU path needs the render API's advanced control, which is therefore always on for macOS: the render thread must never wait on the mpv core. Without it mpv falls back to a software conversion that looked flat. While EDR is on, the options give linear light, so a screenshot swaps in the SDR options, holds the screen on its last frame and swaps back. PNGs are 8-bit.
+**Screenshots.** mpv renders them with the output options. The GPU path needs the render API's advanced control, which is therefore always on: the render thread must never wait on the mpv core. Without it mpv falls back to a software conversion that looked flat. While EDR is on, the options give linear light, so a screenshot swaps in the SDR options, holds the screen on its last frame and swaps back. PNGs are 8-bit.
 
 The render thread has no run loop, so it calls `CATransaction::flush()` after changing the layer. Without that the pixel format changes but macOS never engages EDR: the headroom stays at 1.0.
 

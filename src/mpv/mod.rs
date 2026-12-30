@@ -1,8 +1,8 @@
 //! In-process libmpv (ADR-0001). This file holds the part shared by every platform
 //! module: mpv handle, options and commands; `events` runs the event thread and `render`
-//! the loop driving mpv's OpenGL render API. `platform::video` supplies the on-screen surface and the
-//! GL/present side of a frame; it calls back into `create_gl_render_context` and
-//! `render_gl` here.
+//! the loop driving mpv's render API. `platform::video` supplies the on-screen surface and the
+//! present side of a frame; it calls back into the `create_*_render_context` and `render_*`
+//! functions here (Direct3D 11 on Windows, OpenGL elsewhere).
 
 mod bench;
 mod events;
@@ -15,7 +15,6 @@ use crate::platform::video;
 pub use bench::Action as BenchAction;
 use bench::{Bench, FileBench};
 use events::event_thread;
-use frame_stats::frame_stats_enabled;
 pub use render::Phases;
 use render::{Waker, render_thread};
 use user_config::user_config_dir;
@@ -582,8 +581,9 @@ pub(crate) fn self_test() -> Result<(), String> {
             check(mpv_initialize(handle.0), "self-test mpv_initialize")?;
         }
         let version = get_string(handle, "mpv-version").ok_or("self-test: missing mpv version")?;
+        video::check_renderer(handle)?;
         crate::log::write(&format!(
-            "self-test: {version}; client API={:#x}; no GPU test performed",
+            "self-test: {version}; client API={:#x}; D3D11 render API works (WARP, not a GPU test)",
             unsafe { mpv_client_api_version() }
         ));
         Ok(())
@@ -665,12 +665,10 @@ impl Handle {
             ("hwdec", video::HWDEC.to_string()),
             ("ytdl", "no".to_string()), // plain Jellyfin URLs; skip youtube-dl hook
             ("sub-font", crate::fonts::FAMILY.to_string()),
+            // HDR frames would otherwise give 16-bit PNGs: five times the size, and
+            // slower to write while the player waits
+            ("screenshot-high-bit-depth", "no".to_string()),
         ]);
-        // GPU screenshots of HDR video would be 16-bit PNGs: five times the size, and
-        // slower to write while the player waits
-        if cfg!(target_os = "macos") {
-            options.push(("screenshot-high-bit-depth", "no".to_string()));
-        }
         if let Some(dir) = &user_config {
             options.push(("config-dir", dir.to_string_lossy().into_owned()));
             options.push(("config", "yes".to_string()));
@@ -810,13 +808,16 @@ fn get_string(mpv: Handle, name: &str) -> Option<String> {
     Some(text)
 }
 
-/// mpv render context for the OpenGL API, created with the platform's GL context current.
+#[cfg(not(target_os = "windows"))]
 pub(crate) type GetProcAddress = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
 
 /// Display connection hardware-decode interop needs on X11/Wayland: the render param
 /// (`MPV_RENDER_PARAM_WL_DISPLAY` / `_X11_DISPLAY`) and the native pointer. `None` elsewhere.
+#[cfg(not(target_os = "windows"))]
 pub(crate) type NativeDisplay = Option<(mpv_render_param_type, *mut c_void)>;
 
+/// mpv render context for the OpenGL API, created with the platform's GL context current.
+#[cfg(not(target_os = "windows"))]
 pub(crate) fn create_gl_render_context(
     mpv: Handle,
     get_proc_address: GetProcAddress,
@@ -827,27 +828,70 @@ pub(crate) fn create_gl_render_context(
         get_proc_address_ctx: std::ptr::null_mut(),
         extra_exts: std::ptr::null(),
     };
+    let init = param(
+        mpv_render_param_type_MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,
+        &mut init as *mut _ as *mut c_void,
+    );
+    let display = native_display.map(|(kind, display)| param(kind, display));
+    create_render_context(mpv, c"opengl", init, display)
+}
+
+// render_d3d11.h (mpv 0.42), newer than libmpv-sys's bindings
+#[cfg(target_os = "windows")]
+const MPV_RENDER_PARAM_D3D11_INIT_PARAMS: mpv_render_param_type = 21;
+#[cfg(target_os = "windows")]
+const MPV_RENDER_PARAM_D3D11_FBO: mpv_render_param_type = 22;
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct D3d11InitParams {
+    device: *mut c_void,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct D3d11Fbo {
+    tex: *mut c_void,
+}
+
+/// mpv render context for the Direct3D 11 API, drawing and decoding on `device`
+/// (an `ID3D11Device`, to which mpv takes its own reference).
+#[cfg(target_os = "windows")]
+pub(crate) fn create_d3d11_render_context(
+    mpv: Handle,
+    device: *mut c_void,
+) -> Result<*mut mpv_render_context, String> {
+    let mut init = D3d11InitParams { device };
+    let init = param(
+        MPV_RENDER_PARAM_D3D11_INIT_PARAMS,
+        &mut init as *mut _ as *mut c_void,
+    );
+    create_render_context(mpv, c"d3d11", init, None)
+}
+
+/// `init` and `extra` point into the caller's frame; mpv reads them only during the call.
+/// The renderer is left to mpv: `gpu-next` from 0.43 where it starts, else `gpu`.
+fn create_render_context(
+    mpv: Handle,
+    api: &CStr,
+    init: mpv_render_param,
+    extra: Option<mpv_render_param>,
+) -> Result<*mut mpv_render_context, String> {
     let mut params = vec![
         param(
             mpv_render_param_type_MPV_RENDER_PARAM_API_TYPE,
-            c"opengl".as_ptr() as *mut c_void,
+            api.as_ptr() as *mut c_void,
         ),
-        param(
-            mpv_render_param_type_MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,
-            &mut init as *mut _ as *mut c_void,
-        ),
+        init,
     ];
-    params.extend(native_display.map(|(kind, display)| param(kind, display)));
-    // vo-passes (render pass timings) is only filled with advanced control. macOS also
-    // needs it for GPU screenshots, tone-mapped like the screen; elsewhere it is kept to
-    // TBIS_FRAME_STATS. Its promise: the render thread never waits on the mpv core.
+    params.extend(extra);
+    // Screenshots on the GPU (tone-mapped like the screen) and direct rendering need
+    // advanced control. Its promise: the render thread never waits on the mpv core.
     let mut advanced: c_int = 1;
-    if frame_stats_enabled() || cfg!(target_os = "macos") {
-        params.push(param(
-            mpv_render_param_type_MPV_RENDER_PARAM_ADVANCED_CONTROL,
-            &mut advanced as *mut _ as *mut c_void,
-        ));
-    }
+    params.push(param(
+        mpv_render_param_type_MPV_RENDER_PARAM_ADVANCED_CONTROL,
+        &mut advanced as *mut _ as *mut c_void,
+    ));
     params.push(param(
         mpv_render_param_type_MPV_RENDER_PARAM_INVALID,
         std::ptr::null_mut(),
@@ -868,6 +912,7 @@ fn param(type_: mpv_render_param_type, data: *mut c_void) -> mpv_render_param {
 
 /// Renders into an OpenGL framebuffer `fbo` of size `w`×`h`; `flip_y` for the default
 /// framebuffer (fbo 0), whose origin is bottom-left. Returns false if no frame was drawn.
+#[cfg(not(target_os = "windows"))]
 pub(crate) fn render_gl(
     ctx: *mut mpv_render_context,
     fbo: c_int,
@@ -890,6 +935,24 @@ pub(crate) fn render_gl(
         param(
             mpv_render_param_type_MPV_RENDER_PARAM_FLIP_Y,
             &mut flip as *mut _ as *mut c_void,
+        ),
+        param(
+            mpv_render_param_type_MPV_RENDER_PARAM_INVALID,
+            std::ptr::null_mut(),
+        ),
+    ];
+    unsafe { mpv_render_context_render(ctx, params.as_mut_ptr()) >= 0 }
+}
+
+/// Renders into `texture`, an `ID3D11Texture2D` of the context's device with
+/// render-target binding; mpv keeps no reference to it. Returns false if no frame was drawn.
+#[cfg(target_os = "windows")]
+pub(crate) fn render_d3d11(ctx: *mut mpv_render_context, texture: *mut c_void) -> bool {
+    let mut target = D3d11Fbo { tex: texture };
+    let mut params = [
+        param(
+            MPV_RENDER_PARAM_D3D11_FBO,
+            &mut target as *mut _ as *mut c_void,
         ),
         param(
             mpv_render_param_type_MPV_RENDER_PARAM_INVALID,

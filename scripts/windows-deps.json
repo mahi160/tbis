@@ -1,15 +1,15 @@
 {
   "schemaVersion": 2,
   "libmpv": {
-    "release": "20261111",
-    "file": "mpv-dev-x86_64-20261111-git-bcde6b93cc.7z",
-    "sha256": "273c079b11ea5575822f972756f4c9a71149a5c10130353abeb8586738938452",
-    "mpv": "v0.42.0-38-gbcde6b93c",
-    "mpvCommit": "bcde6b93cc",
+    "release": "20261210",
+    "file": "mpv-dev-x86_64-20261210-git-afd386480c.7z",
+    "sha256": "9f7cb0c52e4e1297aa5ab2e33fe59273b81646a8d93b9361042d8d4c875d3af5",
+    "mpv": "v0.42.0-269-gafd386480",
+    "mpvCommit": "afd386480c",
     "buildRecipe": "https://github.com/shinchiro/mpv-winbuild-cmake",
-    "workflowRun": "https://github.com/shinchiro/mpv-winbuild-cmake/actions/runs/42927840447",
-    "mirror": "https://github.com/mahi160/tbis/releases/download/libmpv-20261111/mpv-dev-x86_64-20261111-git-bcde6b93cc.7z",
-    "upstream": "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261111/mpv-dev-x86_64-20261111-git-bcde6b93cc.7z"
+    "workflowRun": "https://github.com/shinchiro/mpv-winbuild-cmake/actions/runs/48435676886",
+    "mirror": "https://github.com/mahi160/tbis/releases/download/libmpv-20261210/mpv-dev-x86_64-20261210-git-afd386480c.7z",
+    "upstream": "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261210/mpv-dev-x86_64-20261210-git-afd386480c.7z"
   },
   "vulkanLoader": {
     "tag": "vulkan-sdk-1.4.357.0",
