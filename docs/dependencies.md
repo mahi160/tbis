@@ -8,7 +8,7 @@
 | `gpui` | `gpui-kit` | Official GPUI, not GPUI Fast. |
 | `gpui_renderer_d3d11` | `vendor/`, one changed line | Redo the patch on a new version: `directx_renderer.rs`, `CreateTargetForHwnd` (ADR-0007). The Windows self-test must still pass. Update the version in `scripts/bundle-windows.ps1`. |
 | mpv, macOS | whatever Homebrew has when `scripts/bundle.sh` runs | Nothing to do. |
-| mpv, Linux | the user's distro (`.deb`) | Code must keep working with the oldest offered: Ubuntu 24.04's mpv 0.37. |
+| mpv, Linux | the user's distro (`.deb`) | Code must keep working with the oldest offered: Ubuntu 24.04's mpv 0.37. A startup option it lacks is logged and skipped, so the subtitle background box does nothing there. |
 | libmpv, Windows | `scripts/windows-deps.json` | A shinchiro build; upload it with `.github/workflows/mirror-windows-deps.yml` before pinning, as upstream deletes old ones. |
 | Vulkan-Loader, Windows | `scripts/windows-deps.json` | Built from source; update both SHA-256s. |
 | `libmpv-sys` | `Cargo.toml` | Unmaintained since 2020; newer API constants are declared in `src/mpv/mod.rs`. |

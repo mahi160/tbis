@@ -678,13 +678,11 @@ impl Handle {
             options.push(("sub-fonts-dir", dir.to_string_lossy().into_owned()));
         }
         for (name, value) in &options {
-            check(self.set_option(name, value)?, name)?;
+            if !self.set_option_if_known(name, value)? {
+                crate::log::write(&format!("mpv: this libmpv has no {name} option"));
+            }
         }
-        let rc = self.set_option(NO_OSC.0, NO_OSC.1)?;
-        let has_osc = rc != mpv_error_MPV_ERROR_OPTION_NOT_FOUND;
-        if has_osc {
-            check(rc, NO_OSC.0)?;
-        }
+        let has_osc = self.set_option_if_known(NO_OSC.0, NO_OSC.1)?;
         unsafe {
             // info: decoder, hwdec and audio-output choices, needed to diagnose a failed start
             mpv_request_log_messages(self.0, c"info".as_ptr());
@@ -754,6 +752,16 @@ impl Handle {
     fn set_option(self, name: &str, value: &str) -> Result<c_int, String> {
         let (n, v) = cstrings(name, value)?;
         Ok(unsafe { mpv_set_option_string(self.0, n.as_ptr(), v.as_ptr()) })
+    }
+
+    /// Sets a startup option, or says `false` when this libmpv doesn't have it: a
+    /// distribution's can be older than an option (Linux), and that mustn't end playback.
+    fn set_option_if_known(self, name: &str, value: &str) -> Result<bool, String> {
+        let rc = self.set_option(name, value)?;
+        if rc == mpv_error_MPV_ERROR_OPTION_NOT_FOUND {
+            return Ok(false);
+        }
+        check(rc, name).map(|()| true)
     }
 
     fn set_property(self, name: &str, value: &str) -> Result<(), String> {
@@ -1023,6 +1031,18 @@ pub(crate) mod bare {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_option_this_libmpv_lacks_is_left_out_and_a_bad_value_is_not() {
+        let handle = Handle(unsafe { mpv_create() });
+        let lacking = handle.set_option_if_known("no-such-option", "yes");
+        let known = handle.set_option_if_known("sub-scale", "1.5");
+        let bad = handle.set_option_if_known("sub-scale", "large");
+        unsafe { mpv_terminate_destroy(handle.0) };
+        assert_eq!(lacking, Ok(false));
+        assert_eq!(known, Ok(true));
+        assert!(bad.is_err());
+    }
 
     /// The Player passes the Quality setting as a `profile` option before init (so the
     /// user's mpv.conf, loaded during init, still overrides it).

@@ -6,7 +6,7 @@ deb=$(realpath "$1")
 
 for image in ubuntu:24.04 ubuntu:26.04 debian:13; do
     echo "== $image"
-    docker run --rm -v "$deb:/tmp/tbis.deb:ro" "$image" sh -c '
+    docker run --rm --platform linux/amd64 -v "$deb:/tmp/tbis.deb:ro" "$image" sh -c '
         set -eu
         export DEBIAN_FRONTEND=noninteractive
         apt-get update -qq
