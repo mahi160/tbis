@@ -15,7 +15,6 @@ use crate::platform::video;
 pub use bench::Action as BenchAction;
 use bench::{Bench, FileBench};
 use events::event_thread;
-use frame_stats::frame_stats_enabled;
 pub use render::Phases;
 use render::{Waker, render_thread};
 use user_config::user_config_dir;
@@ -193,7 +192,7 @@ impl VideoSize {
 
 /// The options that make mpv render for the HDR target (ADR-0008): linear light in
 /// Display P3 up to `peak` nits, undithered.
-fn hdr_options(peak: f64) -> [(&'static str, String); 4] {
+fn edr_options(peak: f64) -> [(&'static str, String); 4] {
     [
         ("target-trc", "linear".into()),
         ("target-prim", "display-p3".into()),
@@ -202,9 +201,18 @@ fn hdr_options(peak: f64) -> [(&'static str, String); 4] {
     ]
 }
 
-/// mpv's output while the video goes to the screen as HDR.
+/// Tone-mapping for an sRGB surface: the options in `restore` with the sRGB curve, as
+/// mpv's own gamma 2.2 lifts shadows there.
+fn sdr_options(restore: &[(&'static str, String); 4]) -> [(&'static str, String); 4] {
+    let mut options = restore.clone();
+    options[0].1 = "srgb".into();
+    options
+}
+
+/// What `follow_display` changed for an HDR file.
 struct HdrOutput {
-    peak: f64,
+    /// The HDR target's peak in nits; `None` while tone-mapping to SDR.
+    peak: Option<f64>,
     /// The options as they were, to put back for SDR.
     restore: [(&'static str, String); 4],
 }
@@ -418,9 +426,9 @@ impl Mpv {
         Ok(())
     }
 
-    /// Sends an HDR file to the screen as HDR where the display can show it; elsewhere
-    /// mpv tone-maps it to SDR. Main thread; call again as the file or the display
-    /// changes. Returns whether HDR output just went on or off.
+    /// Sends an HDR file to the screen as HDR where the display can show it, else
+    /// tone-maps it for the SDR surface. Main thread; call again as the file or the
+    /// display changes. Returns whether HDR output just went on or off.
     pub fn follow_display(&mut self) -> bool {
         let hdr_file = matches!(
             self.property("video-params/gamma").as_deref(),
@@ -429,35 +437,37 @@ impl Mpv {
             // a target the user chose (mpv.conf, Settings) is theirs to keep
             && (self.hdr.is_some() || self.property("target-trc").as_deref() == Some("auto"));
         let peak = self.surface.as_mut().and_then(|s| s.set_hdr(hdr_file));
-        match (peak, &mut self.hdr) {
-            (Some(peak), None) => {
-                let options = hdr_options(peak);
-                let restore = options
-                    .clone()
-                    .map(|(name, _)| (name, self.property(name).unwrap_or_else(|| "auto".into())));
-                self.hdr = Some(HdrOutput { peak, restore });
-                self.apply(&options);
-                true
+        let was_output = self.hdr_output();
+        if !hdr_file {
+            if let Some(hdr) = self.hdr.take() {
+                self.apply(&hdr.restore);
             }
-            // small moves of the headroom aren't worth a new tone-mapping curve
-            (Some(peak), Some(hdr)) if (peak - hdr.peak).abs() > hdr.peak * 0.05 => {
-                hdr.peak = peak;
-                self.apply(&hdr_options(peak));
-                false
-            }
-            (None, Some(_)) => {
-                if let Some(hdr) = self.hdr.take() {
-                    self.apply(&hdr.restore);
-                }
-                true
-            }
-            _ => false,
+            return was_output;
         }
+        match (self.hdr.as_ref().map(|hdr| hdr.peak), peak) {
+            (Some(None), None) => return false,
+            // small moves of the headroom aren't worth a new tone-mapping curve
+            (Some(Some(old)), Some(new)) if (new - old).abs() <= old * 0.05 => return false,
+            _ => {}
+        }
+        let restore = self.hdr.take().map_or_else(
+            || {
+                edr_options(0.)
+                    .map(|(name, _)| (name, self.property(name).unwrap_or_else(|| "auto".into())))
+            },
+            |hdr| hdr.restore,
+        );
+        match peak {
+            Some(peak) => self.apply(&edr_options(peak)),
+            None => self.apply(&sdr_options(&restore)),
+        }
+        self.hdr = Some(HdrOutput { peak, restore });
+        was_output != peak.is_some()
     }
 
     /// Whether the video is going to the screen as HDR.
     pub fn hdr_output(&self) -> bool {
-        self.hdr.is_some()
+        self.hdr.as_ref().is_some_and(|hdr| hdr.peak.is_some())
     }
 
     fn apply(&self, options: &[(&str, String)]) {
@@ -506,8 +516,24 @@ impl Mpv {
 impl Mpv {
     /// Current frame with subtitles, at video resolution, to `path` (format from extension).
     pub fn screenshot(&self, path: &str) -> Result<(), String> {
-        self.handle
-            .command(&["screenshot-to-file", path, "subtitles"])
+        let edr = self
+            .hdr
+            .as_ref()
+            .and_then(|hdr| Some((hdr.peak?, &hdr.restore)));
+        if let Some((_, restore)) = edr {
+            // mpv captures with the output options, which give linear light right now.
+            // The screen keeps its HDR frame while they are swapped.
+            self.waker.hold(true);
+            self.apply(&sdr_options(restore));
+        }
+        let taken = self
+            .handle
+            .command(&["screenshot-to-file", path, "subtitles"]);
+        if let Some((peak, _)) = edr {
+            self.apply(&edr_options(peak));
+            self.waker.hold(false);
+        }
+        taken
     }
 
     /// Sets any property by name from its string form, e.g. `sub-scale` = `1.25`.
@@ -555,8 +581,9 @@ pub(crate) fn self_test() -> Result<(), String> {
             check(mpv_initialize(handle.0), "self-test mpv_initialize")?;
         }
         let version = get_string(handle, "mpv-version").ok_or("self-test: missing mpv version")?;
+        video::check_renderer(handle)?;
         crate::log::write(&format!(
-            "self-test: {version}; client API={:#x}; no GPU test performed",
+            "self-test: {version}; client API={:#x}; D3D11 render API works (WARP, not a GPU test)",
             unsafe { mpv_client_api_version() }
         ));
         Ok(())
@@ -638,6 +665,9 @@ impl Handle {
             ("hwdec", video::HWDEC.to_string()),
             ("ytdl", "no".to_string()), // plain Jellyfin URLs; skip youtube-dl hook
             ("sub-font", crate::fonts::FAMILY.to_string()),
+            // HDR frames would otherwise give 16-bit PNGs: five times the size, and
+            // slower to write while the player waits
+            ("screenshot-high-bit-depth", "no".to_string()),
         ]);
         if let Some(dir) = &user_config {
             options.push(("config-dir", dir.to_string_lossy().into_owned()));
@@ -855,15 +885,13 @@ fn create_render_context(
         init,
     ];
     params.extend(extra);
-    // vo-passes (render pass timings) is only filled with advanced control; kept to
-    // TBIS_FRAME_STATS so normal playback's render loop contract is unchanged
+    // Screenshots on the GPU (tone-mapped like the screen) and direct rendering need
+    // advanced control. Its promise: the render thread never waits on the mpv core.
     let mut advanced: c_int = 1;
-    if frame_stats_enabled() {
-        params.push(param(
-            mpv_render_param_type_MPV_RENDER_PARAM_ADVANCED_CONTROL,
-            &mut advanced as *mut _ as *mut c_void,
-        ));
-    }
+    params.push(param(
+        mpv_render_param_type_MPV_RENDER_PARAM_ADVANCED_CONTROL,
+        &mut advanced as *mut _ as *mut c_void,
+    ));
     params.push(param(
         mpv_render_param_type_MPV_RENDER_PARAM_INVALID,
         std::ptr::null_mut(),
@@ -979,7 +1007,7 @@ pub(crate) mod bare {
     }
 
     pub(crate) fn set_hdr_options(handle: Handle, peak: f64) {
-        for (name, value) in hdr_options(peak) {
+        for (name, value) in edr_options(peak) {
             handle.set_property(name, &value).unwrap();
         }
     }

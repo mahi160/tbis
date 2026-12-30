@@ -40,9 +40,6 @@ pub const HWDEC: &str = "auto-safe";
 /// Whether the surface can move to another window (Picture-in-Picture).
 pub const SUPPORTS_PIP: bool = true;
 
-/// Whether HDR video can reach the screen as HDR.
-pub const SUPPORTS_HDR: bool = true;
-
 /// SDR reference white (BT.2408), which mpv's linear output calls 1.0.
 const SDR_WHITE_NITS: f64 = 203.;
 

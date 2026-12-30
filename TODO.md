@@ -309,13 +309,15 @@ Started on `feat/video-quality`, after the baseline above. Goal: the best pictur
   - `src/platform/windows/video.rs`, `src/mpv/mod.rs` (`create_d3d11_render_context`, `render_d3d11`), ADR-0007. Removed `wgl.rs`, the GL/D3D interop and one full-frame copy. Windows Clippy passes cross-compiled from macOS.
   - **Prove:** on a real PC the video shows beneath the controls; resize, minimize/restore, fullscreen and ten open/close cycles work.
 
-- [ ] **V02 · P1 · ops — Mirror the new libmpv before upstream deletes it (about 2027-01-09).**
+- [x] **V02 · P1 · ops — Mirror the new libmpv before upstream deletes it (about 2027-01-09).**
   - `scripts/windows-deps.json` (release `20261210`), `.github/workflows/mirror-windows-deps.yml`.
   - **Prove:** the pinned `mirror` URL downloads and matches the `sha256`.
+  - **Done** (2026-12-30): mirror workflow run 52696052122; the pinned URL downloaded 32,156,873 bytes with the pinned hash.
 
-- [ ] **V03 · P1 · verify — Native Windows CI on the branch.**
+- [x] **V03 · P1 · verify — Native Windows CI on the branch.**
   - `.github/workflows/windows.yml` (`workflow_dispatch`).
   - **Prove:** tests, Clippy, bundle import gate and `--self-test` pass with the new pin.
+  - **Done:** run 52696056527 on `0c0aa02` (268 tests, Clippy, bundle import gate, self-test). Later commits need their own run.
 
 - [ ] **V04 · P1 · verify — Windows picture and decode acceptance.**
   - `docs/windows.md` matrix. Record GPU, driver and `tbis.log`.
@@ -324,6 +326,7 @@ Started on `feat/video-quality`, after the baseline above. Goal: the best pictur
 - [ ] **V05 · P2 · code — Self-test should create the D3D11 render context.**
   - `src/platform/windows/mod.rs` (`check_video_target`). Today CI passes even with a libmpv that has no D3D11 render API. A WARP device needs no GPU.
   - **Prove:** passes on the CI runner; fails with a libmpv that lacks the API.
+  - **So far:** the self-test renders one frame through the D3D11 API on a WARP device. Cross-compiled Clippy passes. The failing half (an older libmpv) is untried.
 
 - [ ] **V06 · P2 · idea — HDR output on Windows.**
   - Swap chain is BGRA8, so HDR is tone-mapped. Needs a 10-bit PQ or scRGB swap chain, output detection (`IDXGIOutput6`) and the `target-*` options used by ADR-0008. Only after V04.
@@ -345,14 +348,14 @@ Started on `feat/video-quality`, after the baseline above. Goal: the best pictur
   - **Prove:** highlights are brighter than UI white without clipping or banding; change brightness, move between displays, enter and leave PiP, pause, then switch HDR → SDR → HDR without a stuck dark or washed-out frame. Controls stay readable over bright video.
   - **So far** (2026-12-30, M4 Air, Jellyfin 12.2 test server, direct play, 1080p): HDR10, HLG and Dolby Vision (HDR10 base) played with headroom 1.3–1.5; paused, PiP and back, window resizes, Original → 2 Mbps (SDR) → Original, and an SDR film all behaved. A paused HDR10 frame matched the PQ math within 1–3 of 255 in faces and shadows. **Left:** look at highlights and banding by eye, change brightness, a second display, fullscreen.
 
-- [ ] **V12 · P2 · measure — What EDR costs.**
+- [x] **V12 · P2 · measure — What EDR costs.**
   - The float target doubles bytes per pixel.
   - **Prove:** `TBIS_FRAME_STATS=1` copy GPU time, dropped frames, RSS and power for 4K HDR10, EDR against tone-mapped.
-  - **So far** (1080p HDR10, 2400×1602 window, one 30 s sample each): CPU 5.9% against 5.5%, RSS 568 against 560 MB, no drops, copy GPU 1.3–1.9 against 1.2–1.4 ms. 4K and power not measured.
+  - **Done** (4K HDR10, 2400×1602, HDR against forced SDR, `docs/playback-benchmark.md`): CPU, copy GPU time and power are within run-to-run noise, no dropped frames, memory noisy (400–704 MB RSS in either mode). Power is `top`'s score, not watts.
 
 - [ ] **V13 · P2 · verify — Dolby Vision on the EDR path.**
   - **Prove:** profiles 5 and 8 show correct color (no green or purple cast) with EDR on and off.
-  - **So far:** one HDR10-base film (*Dune*) had no cast with EDR on. Profile 5 and EDR off not tried.
+  - **So far:** profile 8 (*Dune*) has no cast with EDR on or with the SDR path forced. The test server has no profile 5 file.
 
 - [ ] **V14 · P3 · verify — External and XDR displays.**
   - **Prove:** headroom and `target-peak` follow a display with more than 2× headroom and one with none.
@@ -360,15 +363,17 @@ Started on `feat/video-quality`, after the baseline above. Goal: the best pictur
 - [x] **V15 · P2 · verify — Screenshots while EDR is on.**
   - `src/player/controls.rs` screenshot path.
   - **Prove:** the PNG looks like the SDR one, not dark or washed out.
-  - **Done:** byte-identical PNGs of one HDR10 frame with EDR on and with the SDR path forced. Both look flat: see V16.
+  - **Done:** see V16.
 
-- [ ] **V16 · P2 · code — Screenshots of HDR video are flat and grey.**
-  - Not caused by EDR (V15). A forehead reads 62,49,40 against 47,25,17 on screen.
+- [x] **V16 · P2 · code — Screenshots of HDR video are flat and grey.**
+  - mpv's software screenshot caused it. The render API now always has advanced control, so screenshots are rendered on the GPU like the screen; with EDR on they swap in the SDR options and keep the screen on its last frame. PNGs are 8-bit (16-bit was 7 MB and took 0.9 s, against 1.4 MB and 0.6 s).
   - **Prove:** an HDR10 screenshot matches the on-screen midtones; SDR screenshots unchanged.
+  - **Done:** within 5 of 255 of the screen at four spots; EDR and SDR-display screenshots of one frame differ by 0.36 on average; the screen is identical before and after. An SDR gray comes out as it went in.
 
-- [ ] **V17 · P3 · code — SDR tone-mapping of HDR lifts shadows.**
-  - Displays without EDR, and `main`: the same frame is about 10 of 255 brighter in faces and shadows than the PQ values. Likely mpv's gamma 2.2 output shown as sRGB (compare V41).
+- [x] **V17 · P3 · code — SDR tone-mapping of HDR lifts shadows.**
+  - `target-trc=srgb` while an HDR file is tone-mapped (all platforms, ADR-0008).
   - **Prove:** dark-scene midtones within a few levels of the PQ math on the SDR path.
+  - **Done** (macOS, SDR path forced): within 3 of 255 at four spots, against about 10 before. Not looked at on Windows or Linux.
 
 ### mpv 0.43 and `gpu-next`
 
@@ -391,10 +396,12 @@ Started on `feat/video-quality`, after the baseline above. Goal: the best pictur
 - [ ] **V30 · P1 · measure — Record a playback baseline.** `docs/playback-benchmark.md` has no results.
   - `TBIS_PLAYBACK_BENCH=1`, `scripts/bench-summary.sh`. `main` against the branch, on macOS and Windows, same files.
   - **Prove:** startup, seek, dropped frames, CPU, GPU and RSS in the document, with machine and file details.
+  - **So far:** macOS, `main` against the branch, three files, in `docs/playback-benchmark.md`. HDR output costs about 2% CPU on 1080p HDR10; SDR is unchanged. Windows not measured.
 
 - [ ] **V31 · P2 · measure — Smaller demuxer cache.**
   - `src/mpv/mod.rs` `CACHE_OPTIONS`: 400 + 100 MiB.
   - **Prove:** RSS and rebuffering at 150 MiB against 400 MiB on a 4K remux over a throttled network. Change the default only if stalls don't rise.
+  - **So far:** standalone mpv, synthetic 80 Mbit/s 1080p H.264, 25 s link outage: 400 MiB buffered 42 s and never stalled (320 MB RSS); 150 MiB buffered 16 s and stalled 8.5 s (236 MB). Keep the default. Not run on a real 4K remux (the server has none).
 
 - [ ] **V32 · P3 · watch — Remove the macOS GL → Metal copy.**
   - Needs a Metal or Vulkan render API in libmpv; none today. N04 (synchronization) applies meanwhile.
@@ -403,12 +410,15 @@ Started on `feat/video-quality`, after the baseline above. Goal: the best pictur
 
 - [ ] **V40 · P3 · measure — Frame pacing for 24p.**
   - **Prove:** vsync jitter for 23.976 on 60 Hz and ProMotion with default `video-sync` against `display-resample`. Change only if visibly and measurably better.
+  - **So far** (60 Hz, 12 Angry Men): default holds a frame for 1 or 4 refreshes 31 times a minute and breaks 3:2 cadence 233 times; `display-resample` with `display-fps-override=60` does so 4 and 7 times. CPU 13.5–15.3% → 17.6–18.0%. Default unchanged: not judged by eye, no ProMotion display. Both options work from Settings' mpv options.
 
 - [ ] **V41 · P3 · verify — SDR gamma and color on macOS.**
   - The layer is tagged sRGB and mpv outputs BT.1886-ish video into it.
   - **Prove:** gray ramp against QuickTime/IINA on the same display.
+  - **So far:** input [0,16,32,64,128,192,255]: tbis's render is [0,16,31,64,128,192,255], QuickTime on screen [0,13,34,72,139,199,255]. tbis was not captured with the same ramp.
 
 - [ ] **V42 · P3 · idea — Deinterlacing** for interlaced live TV or DVD rips. Decide before adding a control.
+  - The test server has no interlaced file.
 
 ## R — Updates, build and distribution
 

@@ -2,10 +2,12 @@
 //! gpui's. mpv renders through its D3D11 render API straight into the backbuffer and
 //! decodes on the same device.
 
-use libmpv_sys::mpv_render_context;
+use libmpv_sys::{mpv_render_context, mpv_render_context_free};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use windows::Win32::Foundation::{HMODULE, HWND};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
+};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::Dxgi::{Common::*, *};
@@ -19,9 +21,6 @@ pub const HWDEC: &str = "d3d11va,d3d11va-copy,no";
 
 /// Whether the surface can move to another window (Picture-in-Picture).
 pub const SUPPORTS_PIP: bool = false;
-
-/// Whether HDR video can reach the screen as HDR.
-pub const SUPPORTS_HDR: bool = false;
 
 pub struct Surface;
 
@@ -63,6 +62,56 @@ pub fn check_target(window: &impl HasWindowHandle) -> Result<(), String> {
     let device: IDCompositionDevice =
         unsafe { DCompositionCreateDevice(None::<&IDXGIDevice>) }.map_err(|e| e.to_string())?;
     target_beneath_gpui(&device, super::hwnd(window)?).map(drop)
+}
+
+/// Self-test: libmpv renders a frame through D3D11. WARP, so a runner without a GPU can.
+pub fn check_renderer(mpv: Handle) -> Result<(), String> {
+    let _apartment = Apartment::new()?;
+    let device = create_device(D3D_DRIVER_TYPE_WARP)?;
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: 16,
+        Height: 16,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+        ..Default::default()
+    };
+    let mut texture = None;
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }
+        .map_err(|e| e.to_string())?;
+    let texture = texture.ok_or("CreateTexture2D returned no texture")?;
+    let ctx = mpv::create_d3d11_render_context(mpv, device.as_raw())?;
+    let drawn = mpv::render_d3d11(ctx, texture.as_raw());
+    unsafe { mpv_render_context_free(ctx) };
+    if drawn {
+        Ok(())
+    } else {
+        Err("mpv D3D11 rendering failed".into())
+    }
+}
+
+fn create_device(driver: D3D_DRIVER_TYPE) -> Result<ID3D11Device, String> {
+    let mut device = None;
+    unsafe {
+        D3D11CreateDevice(
+            None,
+            driver,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            None,
+        )
+    }
+    .map_err(|e| e.to_string())?;
+    device.ok_or_else(|| "D3D11CreateDevice returned no device".into())
 }
 
 pub struct Renderer {
@@ -149,22 +198,7 @@ impl Drop for Composition {
 impl Runtime {
     fn new(hwnd: HWND) -> Result<Self, String> {
         let apartment = Apartment::new()?;
-        let mut device = None;
-        unsafe {
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                None,
-            )
-        }
-        .map_err(|e| e.to_string())?;
-        let device = device.ok_or("D3D11CreateDevice returned no device")?;
+        let device = create_device(D3D_DRIVER_TYPE_HARDWARE)?;
         let context = unsafe { device.GetImmediateContext() }.map_err(|e| e.to_string())?;
         let dxgi: IDXGIDevice = device.cast().map_err(|e| e.to_string())?;
         let adapter = unsafe { dxgi.GetAdapter() }.map_err(|e| e.to_string())?;

@@ -1,6 +1,6 @@
 # Playback benchmark
 
-This is the repeatable protocol for measuring how quickly and how cheaply tbis plays. Later playback work is judged against it. The instrumentation is opt-in, local and logs only. No results have been recorded yet; every case below is **unrun** until a run is written into [Results](#results).
+This is the repeatable protocol for measuring how quickly and how cheaply tbis plays. Later playback work is judged against it. The instrumentation is opt-in, local and logs only. Only a partial macOS comparison is recorded, in [Results](#results); every other case below is **unrun**.
 
 ## Instrumentation
 
@@ -17,7 +17,7 @@ Run tbis with `TBIS_PLAYBACK_BENCH=1`. Without it, nothing below runs, and mpv i
 | `bench: stall N ms` | Each time playback paused to refill its cache (`paused-for-cache`). Buffering during a start or a seek counts toward that start or seek, not as a stall. |
 | `bench: file end \| stalls N total N ms \| dropped vo N decoder N` | Totals for each file when it ends. |
 
-`TBIS_FRAME_STATS=1` adds frame pacing, render phases and mpv's per-pass GPU time every 5 seconds. Use it only in its own runs, because it turns on mpv's advanced render control.
+`TBIS_FRAME_STATS=1` adds frame pacing, render phases and mpv's per-pass GPU time every 5 seconds. Use it only in its own runs, because timing every render pass has a cost.
 
 `sh scripts/bench-summary.sh case-*.log` prints per action the run count, median, minimum, maximum and spread, and a p90 only from 20 runs. It also prints routes, stalls and dropped frames.
 
@@ -91,7 +91,26 @@ Limits are set from the first recorded baseline, before any optimization ticket 
 
 ## Results
 
-No runs have been recorded yet.
+### 2026-12-30, macOS: `main` (`8953a04`) against `feat/video-quality`
+
+Not the full matrix: one Mac, one server, stock defaults, warm-ish starts, no screen-recording check of the marker. M4 MacBook Air, built-in display (60 Hz), mpv 0.42.0, Jellyfin 12.2.0, `cargo build --release`, 1200×801 window, every run Direct play with VideoToolbox. The branch shows the HDR films as HDR; `main` tone-maps them.
+
+| Clip | Build | Play first frame, median | Seek first frame, median | CPU | `top` power |
+| --- | --- | --- | --- | --- | --- |
+| 1080p HEVC HDR10, 6.0 Mb/s | main | 3.32 s (n=3) | 41 ms (n=10) | 10.9% | 10.9 |
+| | branch | 3.36 s (n=3) | 43 ms (n=10) | 13.1% | 13.4 |
+| 4K HEVC HDR10, 9.6 Mb/s | main | 9.95 s (n=1) | 1.02 s (n=7) | 16.4% | 16.7 |
+| | branch | 9.68 s (n=2) | 1.34 s (n=8) | 18.2% | 18.6 |
+| 1080p H.264 SDR, 2.3 Mb/s | main | 3.22 s (n=3) | 22 ms (n=10) | 13.1% | 13.6 |
+| | branch | 3.22 s (n=3) | 35 ms (n=10) | 13.2% | 13.7 |
+
+- CPU and power are one 45 s sample each. `top`'s power column is its own score, not watts.
+- Network seeks dominate the 4K medians and the spreads are large (25 ms to 2.5 s), so the seek differences are not evidence either way. 4K runs missing from the first-frame counts were stopped 8 s after pressing Play, before the line was logged.
+- Memory: `footprint` on the 1080p HDR10 film read 664 MB on `main` and 778 MB on the branch (one sample each). `ps` RSS swung too much between runs (271 to 707 MB) to compare.
+- Dropped frames: 0 in every `TBIS_FRAME_STATS=1` run of the branch. Not measured on `main`.
+- 4K HDR10 on the branch, HDR output against forced SDR (`target-trc=srgb`): CPU 17.9% against 18.0%, `top` power 18.5 against 18.6, copy GPU 1.45–1.94 ms against 1.29–1.92 ms, mpv passes 16.6–17.2 ms against 18.6–19.3 ms, no dropped frames.
+
+No full matrix run has been recorded yet.
 
 | Date | Client build | Server build | Platform / hardware / display | Clip SHA-256 (first 12) | Pass | Link | Cold/warm | Action | n | Median | Min–max | Spread | Decoder / output | Route | Stalls | Dropped | Power | Memory | Server FFmpeg |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |

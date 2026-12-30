@@ -4,7 +4,7 @@ status: accepted
 
 # Real EDR output: an RGBA16F target, extended-linear Display P3, switched on only for HDR files
 
-This builds on ADR-0001. Today the video `CAMetalLayer` is `BGRA8Unorm`, the IOSurface behind mpv's GL framebuffer is `'BGRA'`, and mpv tone-maps every HDR10/HLG file down to SDR. When the file is HDR and the window's display has extended dynamic range (EDR) headroom, the surface switches to a half-float target that carries values above 1.0 to the screen. mpv is told the display's real peak instead of an SDR one. Otherwise nothing changes.
+This builds on ADR-0001. Today the video `CAMetalLayer` is `BGRA8Unorm`, the IOSurface behind mpv's GL framebuffer is `'BGRA'`, and mpv tone-maps every HDR10/HLG file down to SDR. When the file is HDR and the window's display has extended dynamic range (EDR) headroom, the surface switches to a half-float target that carries values above 1.0 to the screen. mpv is told the display's real peak instead of an SDR one. The SDR surface is unchanged otherwise.
 
 The platform investigation (why `--target-colorspace-hint` does not reach macOS, why Moonfin bypasses mpv there, IINA's open request) is in `docs/audit-2026-09.html` §4 and §8. This record is only the decision.
 
@@ -14,6 +14,10 @@ The platform investigation (why `--target-colorspace-hint` does not reach macOS,
 
 **mpv output.** For HDR files on an EDR display: `target-trc=linear`, `target-prim=display-p3`, and `target-peak` set to the current headroom times 203 (nits; BT.2408 reference white), so a headroom of 4.0 means `target-peak=812`. mpv's tone-mapping then compresses only what exceeds the display's real peak, instead of the SDR ceiling it assumes now. mpv does not pick any of this up from the layer on macOS, so tbis sets it explicitly. It also sets `dither-depth=no`: mpv assumes an 8-bit target from the render API and would dither the float one. All four options are restored when the file or display no longer qualifies. A `target-trc` the user set (mpv.conf or Settings) keeps the SDR path.
 
+**HDR files on an SDR surface.** The same poll sets `target-trc=srgb` while an HDR file is tone-mapped, on every platform, because the surface is shown as sRGB and mpv's default gamma 2.2 output lifted shadows there by about 10 of 255.
+
+**Screenshots.** mpv renders them with the output options. The GPU path needs the render API's advanced control, which is therefore always on: the render thread must never wait on the mpv core. Without it mpv falls back to a software conversion that looked flat. While EDR is on, the options give linear light, so a screenshot swaps in the SDR options, holds the screen on its last frame and swaps back. PNGs are 8-bit.
+
 The render thread has no run loop, so it calls `CATransaction::flush()` after changing the layer. Without that the pixel format changes but macOS never engages EDR: the headroom stays at 1.0.
 
 **Headroom.** `NSScreen.maximumExtendedDynamicRangeColorComponentValue` is the current headroom. macOS lowers it with brightness and ambient light and reports 1.0 when no EDR content is on screen. `maximumPotentialExtendedDynamicRangeColorComponentValue` is the ceiling the display can reach. The two are used differently:
@@ -21,7 +25,7 @@ The render thread has no run loop, so it calls `CATransaction::flush()` after ch
 - Eligibility uses the potential value of the window's screen: the HDR path is available only when it is above 1.0.
 - `target-peak` uses the current value, floored at 1.0. The main thread polls it, with the file's gamma, every 250 ms while a player is open (`Mpv::follow_display`). That one poll covers a new file, a brightness change, a window moving between screens and Picture-in-Picture, so there are no screen notifications to observe. `target-peak` is re-sent only when the value moves by more than about 5%, so a brightness slider does not re-run mpv's tone-mapping constantly.
 
-**Switching.** The format change is made only when the file's `video-params/gamma` is `pq` or `hlg` (the same test the playback-info overlay already uses) and eligibility holds. The target is rebuilt in the new format when such a file loads and rebuilt in `BGRA8Unorm` when the next file is SDR, the same rebuild path a size change already takes. SDR files never touch the float path, so SDR output stays pixel-identical to today. Leaving the float format on for SDR was rejected: 1.0 in extended-linear is not guaranteed to land on the same 8-bit values after the display pipeline, and SDR playback would cost twice the bandwidth for no gain.
+**Switching.** The format change is made only when the file's `video-params/gamma` is `pq` or `hlg` (the same test the playback-info overlay already uses) and eligibility holds. The target is rebuilt in the new format when such a file loads and rebuilt in `BGRA8Unorm` when the next file is SDR, the same rebuild path a size change already takes. SDR files never touch the float path or these options. Leaving the float format on for SDR was rejected: 1.0 in extended-linear is not guaranteed to land on the same 8-bit values after the display pipeline, and SDR playback would cost twice the bandwidth for no gain.
 
 **Interplay with tone-mapping options.** Ticket 02's curve and deband presets have since been replaced by the user's own mpv options in Settings (`tone-mapping=`, `deband=`). They stay in force: on an EDR display the curve now shapes only the part above the display's real peak, and on a non-EDR display it behaves as before. They are not forked per path. The playback-info overlay's `HDR (…) → tone-mapped to SDR` line must describe the real output once the HDR path is active; the implementation covers it.
 
