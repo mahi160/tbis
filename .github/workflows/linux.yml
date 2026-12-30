@@ -1,12 +1,9 @@
 name: Linux
 
-# Branches are checked locally (scripts/check.sh); CI runs when work heads for main, or
-# on demand. Docs alone don't need a build.
+# Branches are checked locally (scripts/check.sh); CI runs on pull requests, or on demand.
+# Pushes to main and prod build in beta.yml and release.yml. Docs alone don't need a build.
 on:
   pull_request:
-    paths-ignore: ['**.md', 'docs/**']
-  push:
-    branches: [main]
     paths-ignore: ['**.md', 'docs/**']
   workflow_dispatch:
 

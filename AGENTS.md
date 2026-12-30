@@ -1,7 +1,7 @@
 ### Checks, CI and betas
 
 - Verify on this machine with `sh scripts/check.sh` before pushing. Keep CI for what it can't build: dispatch `linux.yml` or `windows.yml` on a branch only when that OS's code changed.
-- A beta to try beside the installed app: `sh scripts/beta.sh`. Add `--publish` (a GitHub prerelease) only when the owner asks.
+- Merging to `main` publishes a public beta for all platforms, and pushing `prod` a stable release, so do either only when the owner asks. For a beta on this Mac only: `sh scripts/beta.sh`.
 
 ### UI
 

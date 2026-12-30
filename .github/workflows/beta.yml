@@ -1,0 +1,116 @@
+name: Beta
+
+# Merging to main publishes a beta of that commit for all three platforms, replacing the
+# previous one. Beta builds install beside the stable app and never update themselves.
+# Stable releases come from prod (release.yml). Dispatched on another branch, this only
+# builds.
+on:
+  push:
+    branches: [main, ci/beta-dry-run]
+    paths-ignore: ['**.md', 'docs/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# one at a time, so two merges can't publish into each other
+concurrency:
+  group: beta
+  cancel-in-progress: false
+
+jobs:
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install mpv
+        run: |
+          brew install mpv pkgconf
+          # mpv.pc requires libarchive, which Homebrew does not link into its prefix.
+          echo "PKG_CONFIG_PATH=$(brew --prefix libarchive)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo test --release --locked
+      - name: Clippy
+        run: cargo clippy --release --all-targets --locked -- -D warnings
+      - name: Bundle
+        env:
+          TBIS_CHANNEL: beta
+        run: sh scripts/bundle.sh
+      - name: Package and GPL sources
+        run: |
+          ditto -c -k --keepParent target/tbis-beta.app tbis-beta-macos-arm64.zip
+          sh scripts/gpl-sources.sh tbis-beta-macos-sources.tar target/tbis-beta.app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-release
+          path: tbis-beta-macos-*
+          if-no-files-found: error
+
+  windows:
+    uses: ./.github/workflows/windows.yml
+    with:
+      channel: beta
+
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/linux-build
+      - uses: ./.github/actions/flatpak-setup
+      - name: Build Flatpak
+        env:
+          TBIS_CHANNEL: beta
+        run: sh scripts/build-flatpak-candidate.sh HEAD "$RUNNER_TEMP/flatpak"
+      - name: Stage Flatpak and its provenance
+        run: |
+          bundle=tbis-beta-linux-x86_64.flatpak
+          cp "$RUNNER_TEMP/flatpak/tbis-linux-x86_64.flatpak" "$bundle"
+          sha256sum "$bundle" > "$bundle.sha256"
+          cp "$RUNNER_TEMP/flatpak/provenance.txt" tbis-beta-linux-x86_64.provenance.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-release
+          path: tbis-beta-linux-x86_64.*
+          if-no-files-found: error
+
+  publish:
+    needs: [macos, windows, linux]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the changes since the last stable release
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '*-release'
+          merge-multiple: true
+          path: assets
+      # One rolling `beta` release: a release per merge would push stable ones off the
+      # first page of the listing the app's updater reads.
+      - name: Replace the beta release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          since=$(sh scripts/last-release.sh)
+          {
+            echo "Test build of $GITHUB_SHA. It installs beside the stable tbis, with its own sign-in and settings, and does not update itself: download it again for a newer one."
+            echo
+            echo "- **macOS** (Apple Silicon, 15 or later): unzip, move to Applications, then run \`xattr -dr com.apple.quarantine /Applications/tbis-beta.app\`"
+            echo "- **Windows** (x86_64): extract into a folder of its own and run \`tbis.exe\`"
+            echo "- **Linux** (x86_64, Wayland): \`flatpak install --user tbis-beta-linux-x86_64.flatpak\`"
+            echo
+            echo "### Since ${since:-the start}"
+            git log --no-merges --format='- %s' ${since:+"$since..HEAD"}
+          } > notes.md
+          # drafts and a tag left by a failed run included; `create` keeps an old tag
+          gh release delete beta --yes 2>/dev/null || true
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/beta" >/dev/null 2>&1 || true
+          gh release create beta --prerelease --target "$GITHUB_SHA" \
+            --title "tbis beta $(git rev-parse --short HEAD)" --notes-file notes.md assets/*

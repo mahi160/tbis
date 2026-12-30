@@ -182,9 +182,9 @@ The version is bumped from the commit messages since the last release:
 
 The first release has no earlier tag to bump from, so it uses the version in `Cargo.toml` as is.
 
-### Beta builds (macOS)
+### Betas
 
-`sh scripts/beta.sh` builds `target/tbis-beta.app` on your Mac: **tbis beta**, which installs beside tbis, keeps its own sign-in and settings, and doesn't update itself. `sh scripts/beta.sh --publish` also uploads it, with its GPL sources, as a GitHub prerelease. tbis never offers a prerelease as an update. Neither uses CI.
+Merging to `main` runs `.github/workflows/beta.yml`, which builds macOS, Windows and Linux and replaces the one [beta prerelease](https://github.com/mahi160/tbis/releases/tag/beta). A beta installs beside the stable app, keeps its own sign-in and settings, and doesn't update itself; tbis never offers it as an update. Changes to docs alone publish nothing. To build just the macOS beta on your Mac, run `sh scripts/beta.sh`.
 
 ## License
 

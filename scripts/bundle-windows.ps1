@@ -47,7 +47,9 @@ $info.WorkingDirectory = $dist
 $info.UseShellExecute = $false
 $info.Arguments = '--self-test'
 # an installed tbis.exe logs to its app data folder (dirs::data_dir), not the install folder
-$log = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'tbis/tbis.log'
+# TBIS_CHANNEL=beta builds the beta, which has its own
+$name = if ($env:TBIS_CHANNEL -eq 'beta') { 'tbis-beta' } else { 'tbis' }
+$log = Join-Path ([Environment]::GetFolderPath('ApplicationData')) "$name/tbis.log"
 $started = Get-Date
 $process = [Diagnostics.Process]::Start($info)
 try {
@@ -65,7 +67,8 @@ if (-not (Test-Path $log) -or (Get-Item $log).LastWriteTime -lt $started) { thro
 if (Test-Path "$dist/tbis.log") { throw 'tbis self-test wrote tbis.log into the install folder' }
 
 $version = (Select-String '^version = "([^"]+)"' "$Repo/Cargo.toml" | Select-Object -First 1).Matches[0].Groups[1].Value
-$zip = "$Repo/target/tbis-$version-windows-x86_64.zip"
+$release = if ($name -eq 'tbis-beta') { $name } else { "tbis-$version" }
+$zip = "$Repo/target/$release-windows-x86_64.zip"
 # `cargo vendor` below skips the patched crate, so its notice is copied here
 $patched = "$dist/licenses/rust/gpui-pre-windows-0.3.15"
 New-Item -ItemType Directory -Force $patched | Out-Null

@@ -7,6 +7,9 @@ on:
       prepared:
         type: boolean
         default: false
+      channel: # `beta` for beta.yml
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -40,6 +43,8 @@ jobs:
           cargo clippy --all-targets --locked --no-deps -- -D warnings
           if ($LASTEXITCODE) { throw 'clippy failed' }
       - name: Bundle, import gate and self-test
+        env:
+          TBIS_CHANNEL: ${{ inputs.channel }} # here only: tests expect the dev build
         run: ./scripts/bundle-windows.ps1
       - uses: actions/upload-artifact@v4
         with:

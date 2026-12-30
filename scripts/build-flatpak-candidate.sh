@@ -19,6 +19,18 @@ mkdir source
 tar -xf source.tar -C source
 
 id=io.github.mahi160.tbis
+if [ "${TBIS_CHANNEL:-}" = beta ]; then
+    # its own app id, so it installs beside the stable app with its own data
+    (
+        cd source/packaging/flatpak
+        sed -i "s/$id/$id.beta/g" "$id.yml" "$id.desktop" "$id.metainfo.xml"
+        sed -i 's/^Name=tbis$/Name=tbis beta/' "$id.desktop"
+        sed -i 's|<name>tbis</name>|<name>tbis beta</name>|' "$id.metainfo.xml"
+        sed -i 's/cargo build --release/TBIS_CHANNEL=beta cargo build --release/' "$id.yml"
+        for file in yml desktop metainfo.xml; do mv "$id.$file" "$id.beta.$file"; done
+    )
+    id=$id.beta
+fi
 manifest="$id.yml"
 cp "source/packaging/flatpak/$manifest" .
 (
