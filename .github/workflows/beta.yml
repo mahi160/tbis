@@ -86,7 +86,7 @@ jobs:
         with:
           pattern: '*-release'
           merge-multiple: true
-          path: assets
+          path: dist # not `assets`: the repo has a folder of that name
       # One rolling `beta` release: a release per merge would push stable ones off the
       # first page of the listing the app's updater reads.
       - name: Replace the beta release
@@ -108,4 +108,4 @@ jobs:
           gh release delete beta --yes 2>/dev/null || true
           gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/beta" >/dev/null 2>&1 || true
           gh release create beta --prerelease --target "$GITHUB_SHA" \
-            --title "tbis beta $(git rev-parse --short HEAD)" --notes-file notes.md assets/*
+            --title "tbis beta $(git rev-parse --short HEAD)" --notes-file notes.md dist/*
