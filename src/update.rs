@@ -40,6 +40,13 @@ pub const BETA: bool = match option_env!("TBIS_CHANNEL") {
     None => false,
 };
 
+/// The desktop entry's name (packaging/linux, scripts/bundle-linux.sh).
+pub const APP_ID: &str = if BETA {
+    "io.github.mahi160.tbis.beta"
+} else {
+    "io.github.mahi160.tbis"
+};
+
 /// The installed app, `None` when not running from one (`cargo run`), in a beta, or where
 /// the platform has no self-update (Linux).
 pub fn installed() -> Option<Box<dyn Installed>> {

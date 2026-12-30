@@ -150,7 +150,7 @@ impl Drop for Listener {
 /// Starts listening on `api`'s server; events arrive on `events` until the Listener drops.
 pub fn listen(api: &Api, events: UnboundedSender<ServerEvent>) -> Listener {
     let (server, auth) = (api.server.clone(), api.auth_header());
-    let task = reqwest_client::runtime().spawn(run(server, auth, events));
+    let task = crate::http::runtime().spawn(run(server, auth, events));
     Listener(task.abort_handle())
 }
 
@@ -163,7 +163,13 @@ async fn run(server: String, auth: String, events: UnboundedSender<ServerEvent>)
         crate::log::write("server socket: invalid authentication header");
         return;
     };
-    let connector = Connector::Rustls(Arc::new(http_client_tls::tls_config()));
+    let connector = match crate::http::tls_config() {
+        Ok(config) => Connector::Rustls(Arc::new(config)),
+        Err(error) => {
+            crate::log::write(&format!("server socket: no TLS verifier: {error}"));
+            return;
+        }
+    };
     let mut failed = false;
     let mut backoff = Duration::from_secs(1);
     loop {

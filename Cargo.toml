@@ -11,23 +11,25 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 anyhow = "1.0.104"
 # checks update signatures; already built for TLS
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
-dirs = "6"
+dirs = "7"
 futures = "0.3.34"
-# GPUI Fast engine instead of the default gpui-pre; x11 kept for Linux
-gpui-kit = { version = "0.12.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
-# TLS config shared with the HTTP client, for wss:// (src/jellyfin/socket.rs)
-gpui-pre-http-client-tls = "=0.3.15"
-gpui-pre-reqwest-client = "0.3.15"
-# the client's own reqwest, only to have it ask for gzip and unpack the answer
-gpui-pre-reqwest = { version = "0.12.15", default-features = false, features = ["gzip"] }
+# official GPUI 0.3 (the feature keeps its old name), not GPUI Fast; x11 kept for Linux
+gpui-kit = { version = "1.2.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
+# the kit's reqwest-backed HttpClient, which it doesn't publish; keep the tag in step
+gpui-kit-native-http = { git = "https://github.com/longbridge/gpui-kit", tag = "v1.2.0" }
+# the client under it, set up in src/http.rs
+reqwest = { version = "0.12.15", default-features = false, features = ["gzip", "http2", "rustls-tls-manual-roots-no-provider"] }
+# TLS for HTTP and wss://, trusting what the system trusts
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-platform-verifier = "0.7"
 libc = "0.2"
 libmpv-sys = "3"
 raw-window-handle = "0.6"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sha2 = "0.11"
-# the socket runs on reqwest_client's Tokio runtime
-tokio = { version = "1", features = ["macros", "rt", "time"] }
+# HTTP and the socket run on one small runtime of ours (src/http.rs)
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 url = "2"
 uuid = { version = "1.26.1", features = ["v4"] }
@@ -70,17 +72,17 @@ zip = { version = "9.4.2", default-features = false, features = ["deflate-flate2
 
 [dev-dependencies]
 # TestAppContext, for tests that drive a view's focus and keys
-gpui-kit = { version = "0.12.0", default-features = false, features = ["test-support"] }
+gpui-kit = { version = "1.2.0", default-features = false, features = ["test-support"] }
 zip = { version = "9.4.2", default-features = false, features = ["deflate-flate2"] }
 
 [build-dependencies]
-embed-resource = "=3.0.11"
+embed-resource = "=3.0.12"
 pkg-config = "0.3.34"
 
-# gpui 0.3.15 takes the DirectComposition target the Windows video needs; one changed
-# line, see vendor/gpui-pre-windows/src/directx_renderer.rs.
+# gpui takes the DirectComposition target the Windows video needs; one changed
+# line, see vendor/gpui_renderer_d3d11/src/directx_renderer.rs.
 [patch.crates-io]
-gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
+gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }
 
 # Shipped builds (scripts/bundle.sh). `release` stays fast for local runs.
 [profile.dist]

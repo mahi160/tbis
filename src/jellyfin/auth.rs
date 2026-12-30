@@ -359,7 +359,7 @@ mod tests {
 
     #[test]
     fn login_paths() {
-        let http = Arc::new(reqwest_client::ReqwestClient::new());
+        let http = Arc::new(gpui_kit_native_http::ReqwestClient::new());
         let server = fake_server();
         let run_as = |server: &str, user: &str, pw: &str| {
             futures::executor::block_on(login(http.clone(), server, user, pw, "dev"))
@@ -403,7 +403,7 @@ mod tests {
     #[test]
     fn each_sign_in_failure_has_its_own_message() {
         use futures::executor::block_on;
-        let http = Arc::new(reqwest_client::ReqwestClient::new());
+        let http = Arc::new(gpui_kit_native_http::ReqwestClient::new());
         // answers every request with the status in its path's first segment
         let answering = |status: u16, body: &'static str| {
             scripted_server(move |request| {

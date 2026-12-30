@@ -231,7 +231,7 @@ impl Api {
         let request = self.authorized(&url).body(AsyncBody::empty())?;
         // the timer runs on reqwest's Tokio runtime, whichever executor polls it
         let mut deadline = {
-            let _runtime = reqwest_client::runtime().enter();
+            let _runtime = crate::http::runtime().enter();
             std::pin::pin!(tokio::time::sleep(PROBE).fuse())
         };
         let mut total = 0;

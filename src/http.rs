@@ -1,30 +1,69 @@
-//! The app's HTTP client: reqwest, with a limit on how long a response may stall.
+//! The app's HTTP client: reqwest, trusting what the system trusts, with a limit on how
+//! long a response may stall.
 
 use std::pin::Pin;
+use std::sync::LazyLock;
 use std::task::{Context as TaskContext, Poll};
+use std::time::Duration;
 
 use futures::{AsyncRead, future::BoxFuture};
-use gpui_kit::http_client::{AsyncBody, HttpClient, Request, Response, Url, http::HeaderValue};
+use gpui_kit::http_client::{
+    AsyncBody, HttpClient, RedirectPolicy, Request, Response, Url, http::HeaderValue,
+};
+use gpui_kit_native_http::ReqwestClient;
+use reqwest::redirect;
+use rustls_platform_verifier::ConfigVerifierExt as _;
 
 /// Give up on a response after this long without receiving data.
-const HTTP_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const HTTP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub(crate) struct TimedHttpClient(reqwest_client::ReqwestClient);
+const USER_AGENT: &str = concat!("tbis/", env!("CARGO_PKG_VERSION"));
+
+/// The Tokio runtime requests and the server socket run on; GPUI has its own executor.
+pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("failed to start the network runtime")
+    });
+    &RUNTIME
+}
+
+/// TLS for HTTP and wss://: the operating system decides which certificates to trust.
+pub(crate) fn tls_config() -> Result<rustls::ClientConfig, rustls::Error> {
+    // fails only if a provider is already installed
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    rustls::ClientConfig::with_platform_verifier()
+}
+
+/// reqwest decides about redirects per client and GPUI per request, so there is one of
+/// each.
+pub(crate) struct TimedHttpClient {
+    following: ReqwestClient,
+    staying: ReqwestClient,
+    user_agent: HeaderValue,
+}
 
 impl HttpClient for TimedHttpClient {
     fn user_agent(&self) -> Option<&HeaderValue> {
-        self.0.user_agent()
+        Some(&self.user_agent)
     }
 
     fn proxy(&self) -> Option<&Url> {
-        self.0.proxy()
+        None // reqwest takes the system's by itself
     }
 
     fn send(
         &self,
         request: Request<AsyncBody>,
     ) -> BoxFuture<'static, anyhow::Result<Response<AsyncBody>>> {
-        let response = self.0.send(request);
+        let client = match request.extensions().get::<RedirectPolicy>() {
+            Some(RedirectPolicy::NoFollow) => &self.staying,
+            _ => &self.following,
+        };
+        let response = client.send(request);
         Box::pin(async move {
             Ok(response
                 .await?
@@ -42,20 +81,37 @@ impl AsyncRead for TimedBody {
         buf: &mut [u8],
     ) -> Poll<std::io::Result<usize>> {
         // Reqwest sends on Tokio, but GPUI polls the response body on its own executor.
-        let _runtime = reqwest_client::runtime().enter();
+        let _runtime = runtime().enter();
         Pin::new(&mut self.0).poll_read(cx, buf)
     }
 }
 
 pub(crate) fn http_client() -> TimedHttpClient {
-    TimedHttpClient(
-        reqwest_client::ReqwestClient::proxy_user_agent_and_read_timeout(
-            None,
-            concat!("tbis/", env!("CARGO_PKG_VERSION")),
-            Some(HTTP_IDLE_TIMEOUT),
-        )
-        .expect("failed to build HTTP client"),
-    )
+    TimedHttpClient {
+        following: reqwest_client(redirect::Policy::default()),
+        staying: reqwest_client(redirect::Policy::none()),
+        user_agent: HeaderValue::from_static(USER_AGENT),
+    }
+}
+
+fn reqwest_client(redirects: redirect::Policy) -> ReqwestClient {
+    let client = reqwest::Client::builder()
+        .use_preconfigured_tls(tls_config().expect("no TLS certificate verifier"))
+        .user_agent(USER_AGENT)
+        .redirect(redirects)
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(HTTP_IDLE_TIMEOUT)
+        // drop connections that went silently bad (NAT timeouts) instead of reusing them
+        .tcp_keepalive(Duration::from_secs(30))
+        .pool_idle_timeout(Duration::from_secs(30))
+        .http2_keep_alive_interval(Duration::from_secs(15))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+        .http2_keep_alive_while_idle(true)
+        .build()
+        .expect("failed to build HTTP client");
+    // the wrapper keeps the runtime it is made in
+    let _runtime = runtime().enter();
+    client.into()
 }
 
 #[cfg(test)]

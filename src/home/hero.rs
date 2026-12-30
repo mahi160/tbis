@@ -274,7 +274,7 @@ mod tests {
             token: "tok".into(),
         };
         let (expired, _) = futures::channel::mpsc::unbounded();
-        let http = Arc::new(reqwest_client::ReqwestClient::new());
+        let http = Arc::new(gpui_kit_native_http::ReqwestClient::new());
         let server = session.server.clone();
         let api = Api::new(http, session, server, "device".into(), expired);
         let home = cx.new(|cx| HomeView::new(api, HomeLayout::Modern, cx));

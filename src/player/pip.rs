@@ -218,7 +218,7 @@ impl PlayerView {
         let Some(mpv) = &self.mpv else {
             return;
         };
-        if self.pip.is_some() {
+        if self.pip.is_some() || self.pip_opening {
             return;
         }
         let video = mpv.video_size();
@@ -256,7 +256,7 @@ impl PlayerView {
         let player = cx.entity();
         let mirror = Mirror::of(self);
         let seek = self.seek.clone();
-        let opened = cx.open_window(options, |pip_window, cx| {
+        let opened = cx.open_window(options, move |pip_window, cx| {
             crate::platform::window::hide_title_buttons(pip_window);
             crate::platform::window::lock_aspect(pip_window, width, height);
             let on_close = player.downgrade();
@@ -275,28 +275,54 @@ impl PlayerView {
             });
             root
         });
-        let Some(mpv) = &mut self.mpv else {
-            return;
-        };
-        let moved = opened.map_err(|e| e.to_string()).and_then(|handle| {
-            let handle = AnyWindowHandle::from(handle);
-            let result = handle
-                .update(cx, |_, pip_window, _| mpv.move_to(pip_window))
-                .map_err(|e| e.to_string())
-                .and_then(|moved| moved);
-            if result.is_err() {
+        self.pip_opening = true;
+        cx.spawn_in(window, async move |this, cx| {
+            let opened = opened.await.map(AnyWindowHandle::from);
+            let handle = opened.as_ref().ok().copied();
+            let placed =
+                this.update_in(cx, |this, window, cx| this.move_to_pip(opened, window, cx));
+            // the Player closed while the window was opening
+            if let (Err(_), Some(handle)) = (placed, handle) {
                 let _ = handle.update(cx, |_, pip_window, _| pip_window.remove_window());
             }
-            result.map(|()| handle)
+        })
+        .detach();
+    }
+
+    /// Moves the video into the PiP window `enter_pip` asked for, once it is open.
+    fn move_to_pip(
+        &mut self,
+        opened: anyhow::Result<AnyWindowHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // false if the Player started closing while the window was opening
+        let wanted = std::mem::take(&mut self.pip_opening);
+        let moved = opened.map_err(|e| e.to_string()).and_then(|handle| {
+            let result = match &mut self.mpv {
+                Some(mpv) if wanted => handle
+                    .update(cx, |_, pip_window, _| mpv.move_to(pip_window))
+                    .map_err(|e| e.to_string())
+                    .and_then(|moved| moved)
+                    .map(|()| {
+                        scale_subs(mpv, PIP_SUB_SCALE);
+                        Some(handle)
+                    }),
+                _ => Ok(None),
+            };
+            if !matches!(result, Ok(Some(_))) {
+                let _ = handle.update(cx, |_, pip_window, _| pip_window.remove_window());
+            }
+            result
         });
         match moved {
-            Ok(handle) => {
+            Ok(Some(handle)) => {
                 // a drag under way ends with the timeline it was on
                 self.playback.scrubbing = None;
                 self.playback.hover_time = None;
-                scale_subs(mpv, PIP_SUB_SCALE);
                 self.pip = Some(handle);
             }
+            Ok(None) => {}
             // not fatal: video stays in the Player
             Err(err) => window
                 .push_notification(Notification::error(format!("Cannot start PiP: {err}")), cx),
@@ -327,6 +353,7 @@ impl PlayerView {
 
     /// Closes the PiP window without moving the video back; the Player is closing.
     pub(super) fn drop_pip(&mut self, cx: &mut App) {
+        self.pip_opening = false;
         if let Some(handle) = self.pip.take() {
             let _ = handle.update(cx, |_, pip_window, _| pip_window.remove_window());
         }

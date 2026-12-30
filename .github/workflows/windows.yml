@@ -21,7 +21,7 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
         with:
           prepared: ${{ inputs.prepared }}
@@ -46,7 +46,7 @@ jobs:
         env:
           TBIS_CHANNEL: ${{ inputs.channel }} # here only: tests expect the dev build
         run: ./scripts/bundle-windows.ps1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows-release
           path: target/tbis-*-windows-x86_64.zip

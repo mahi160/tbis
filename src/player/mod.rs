@@ -164,6 +164,8 @@ pub struct PlayerView {
     playback: Playback,
     /// Picture-in-Picture window currently showing this Player's video.
     pip: Option<AnyWindowHandle>,
+    /// The PiP window is asked for and not yet open.
+    pip_opening: bool,
     /// Window the Player lives in; PiP hands the video back to it.
     main_window: AnyWindowHandle,
     paused: bool,
@@ -353,6 +355,7 @@ impl PlayerView {
             mpv,
             playback,
             pip: None,
+            pip_opening: false,
             main_window: window.window_handle(),
             paused: false,
             core_idle: true,

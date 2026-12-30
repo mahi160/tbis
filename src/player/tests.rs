@@ -22,7 +22,7 @@ fn config() -> Config {
 }
 
 fn api() -> Api {
-    api_over(Arc::new(reqwest_client::ReqwestClient::new()))
+    api_over(Arc::new(gpui_kit_native_http::ReqwestClient::new()))
 }
 
 fn api_over(http: Arc<dyn HttpClient>) -> Api {

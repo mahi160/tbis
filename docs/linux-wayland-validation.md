@@ -59,4 +59,4 @@ First failure, steps to reproduce, and redacted log excerpt:
 Native Wayland result: pass / fail / unverified
 ```
 
-Update the native Wayland row in the [Linux support plan](linux-support-plan.md) only with observed results. Leave X11, XWayland, and Flatpak rows untouched.
+Update the native Wayland row in the [Linux support plan](linux-support-plan.md) only with observed results. Leave X11 and XWayland rows untouched.

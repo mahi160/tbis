@@ -164,6 +164,8 @@ fn main() {
                 let options = WindowOptions {
                     window_bounds: Some(window_bounds),
                     window_min_size: Some(min),
+                    // names the desktop entry, for the dock and window icon on Linux
+                    app_id: Some(update::APP_ID.into()),
                     // recentre traffic lights in 52px title bar (app.rs)
                     titlebar: Some(TitlebarOptions {
                         traffic_light_position: design::window::TRAFFIC_LIGHTS,
@@ -177,6 +179,7 @@ fn main() {
                         let view = cx.new(|cx| app::AppView::new(config, window, cx));
                         cx.new(|cx| Root::new(view, window, cx))
                     })
+                    .await
                     .expect("failed to open window");
                 cx.update(|cx| {
                     // closing the main window quits; closing PiP does not

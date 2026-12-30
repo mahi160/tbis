@@ -268,7 +268,7 @@ For each measurement record revision, profile, OS, hardware, fixture sizes and c
 These are platform work orders. Do not hand an unverified GPU synchronization or raw-handle lifetime change to an unattended worker. Start with a trace, preserve ADR invariants, and record OS, driver, GPU, display scale, decoder and playback route. See `docs/windows.md`, `docs/linux-wayland-validation.md`, `docs/linux-flatpak-candidate.md` and the PiP, Windows video and EDR decisions in `docs/adr/` (0006–0008).
 
 - [ ] **N01 · P1 · verify — Prove the Windows HWND outlives rendering.**
-  - `docs/adr/0007-windows-video-surface.md:23`, `src/app/quit.rs:52–75`, `src/player/mod.rs:490–495`, `src/mpv/mod.rs:468–490`, `vendor/gpui-pre-windows/src/events.rs:320–324`. Native Close permits default handling after stopping the file; joining rendering happens later in Drop. Trace `WM_CLOSE`, last present, render join and `WM_DESTROY`. If destruction wins, defer acceptance until teardown finishes without blocking the message pump.
+  - `docs/adr/0007-windows-video-surface.md:23`, `src/app/quit.rs:52–75`, `src/player/mod.rs:490–495`, `src/mpv/mod.rs:468–490`, `gpui_platform_windows` `events.rs` (close handling). Native Close permits default handling after stopping the file; joining rendering happens later in Drop. Trace `WM_CLOSE`, last present, render join and `WM_DESTROY`. If destruction wins, defer acceptance until teardown finishes without blocking the message pump.
   - **Prove:** close mid-present, paused, during init and after render failure; no late HWND use, hang, duplicate shutdown or lost report. Coordinate with P07.
 
 - [ ] **N02 · P1 · code — PiP return destroys the window even if moving back fails.**
@@ -284,7 +284,7 @@ These are platform work orders. Do not hand an unverified GPU synchronization or
   - **Prove:** alternating numbered frames, 4K playback, load, resize, PiP and display moves under a GPU trace. If reuse races exist, use bounded ownership/fences and measure pacing, memory and power. Don't add an unconditional per-frame CPU wait on speculation.
 
 - [ ] **N05 · P2 · verify — Windows self-test can miss a non-compositing UI.**
-  - `src/platform/windows/mod.rs:41–56`, `src/platform/windows/video.rs:46–56`, `vendor/gpui-pre-windows/src/directx_renderer.rs:27,1042`, `scripts/bundle-windows.ps1:46–65`. The packaged smoke checks that the lower target is free, not that GPUI occupies the upper one and displays transparency. Add a negative control for disabled composition plus a hardware check with a known frame and overlay.
+  - `src/platform/windows/mod.rs:41–56`, `src/platform/windows/video.rs:46–56`, `vendor/gpui_renderer_d3d11/src/directx_renderer.rs` (`CreateTargetForHwnd`), `scripts/bundle-windows.ps1:46–65`. The packaged smoke checks that the lower target is free, not that GPUI occupies the upper one and displays transparency. Add a negative control for disabled composition plus a hardware check with a known frame and overlay.
   - **Prove:** normal packaged smoke passes, incompatible composition is rejected or clearly reported unsupported, and both layers are visible on real hardware. Do not remove the vendor patch based on a build alone.
 
 - [ ] **N06 · P2 · verify — Wayland attachment repeats registry work.**
@@ -292,10 +292,10 @@ These are platform work orders. Do not hand an unverified GPU synchronization or
   - **Prove:** resource counts plateau, no display ownership violation, resize and PiP still work. Test native and sandbox separately.
 
 - [ ] **N07 · P2 · code — A failed Linux sleep inhibitor looks active.**
-  - `src/platform/linux/power.rs:21–44`, `src/player/controls.rs:497–501`, `packaging/flatpak/io.github.mahi160.tbis.yml:10–14`. The worker silently returns on bus/permission failure; the player still retains `Some(Awake)`. Surface failure safely, avoid retrying every notification and evaluate portal/Wayland fallback.
+  - `src/platform/linux/power.rs:21–44`, `src/player/controls.rs:497–501`. The worker silently returns on bus/permission failure; the player still retains `Some(Awake)`. Surface failure safely, avoid retrying every notification and evaluate portal/Wayland fallback.
   - **Prove:** service available, absent and denied; playback inhibits, pause/close releases, PiP transfers correctly, and no log or thread storm. Test actual idle behavior, not only channel ownership.
 
-- [ ] **N08 · P2 · verify — Flatpak screenshots need a user-reachable destination.**
+- [x] **N08 · P2 · verify — Flatpak screenshots need a user-reachable destination.** Dropped: the `.deb` replaced the Flatpak, so Pictures/tbis is the user's own folder.
   - `src/player/controls.rs:366–394`, `packaging/flatpak/io.github.mahi160.tbis.yml`, `docs/linux-flatpak-candidate.md:42`. The app writes directly to Pictures/tbis; the sandbox grants no host filesystem access. Test where a “successful” file lands. Prefer a save portal or explicit export over broad filesystem permissions.
   - **Prove:** open the saved PNG from the host file manager, cancel cleanly and show an actionable denial. Check repeated captures in one second and a very long Unicode episode name.
 
@@ -381,7 +381,7 @@ Started on `feat/video-quality`, after the baseline above. Goal: the best pictur
   - No code expected: the renderer is left to mpv (`create_render_context`).
   - **Prove:** log names `gpu-next`; subtitles have no glitches (mpv PR #18845 needed a libplacebo fix); rerun the EDR readback test.
 
-- [ ] **V21 · P2 · code — Flatpak libmpv 0.43.**
+- [x] **V21 · P2 · code — Flatpak libmpv 0.43.** Dropped: the `.deb` replaced the Flatpak and uses the distro's mpv.
   - `packaging/flatpak/io.github.mahi160.tbis.yml` pins 0.42.0.
   - **Prove:** the candidate builds and plays; `docs/linux-wayland-validation.md` still holds.
 

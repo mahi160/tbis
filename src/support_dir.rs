@@ -58,11 +58,16 @@ pub fn artwork_dir() -> PathBuf {
 fn folder_name() -> &'static str {
     if crate::update::BETA {
         "tbis-beta"
-    } else if crate::update::installed().is_some() {
+    } else if crate::update::installed().is_some() || system_package() {
         "tbis"
     } else {
         "tbis-dev"
     }
+}
+
+/// Installed by the Linux package, which has no self-update to tell by.
+fn system_package() -> bool {
+    cfg!(target_os = "linux") && std::env::current_exe().is_ok_and(|exe| exe.starts_with("/usr"))
 }
 
 #[cfg(test)]

@@ -3,6 +3,10 @@
 - Verify on this machine with `sh scripts/check.sh` before pushing. Keep CI for what it can't build: dispatch `linux.yml` or `windows.yml` on a branch only when that OS's code changed.
 - Merging to `main` publishes a public beta for all platforms, and pushing `prod` a stable release, so do either only when the owner asks. For a beta on this Mac only: `sh scripts/beta.sh`.
 
+### Dependencies
+
+Before upgrading or pinning a library, read `docs/dependencies.md`.
+
 ### UI
 
 Built with [gpui-kit](https://gpui-kit.com/component/) (components) on top of [GPUI](https://gpui.rs/) (the underlying Rust UI framework, docs + examples at `crates/gpui/examples/*` in Zed's repo).

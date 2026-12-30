@@ -22,7 +22,7 @@ jobs:
   macos:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install mpv
         run: |
           brew install mpv pkgconf
@@ -44,7 +44,7 @@ jobs:
         run: |
           ditto -c -k --keepParent target/tbis-beta.app tbis-beta-macos-arm64.zip
           sh scripts/gpl-sources.sh tbis-beta-macos-sources.tar target/tbis-beta.app
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: macos-release
           path: tbis-beta-macos-*
@@ -58,23 +58,18 @@ jobs:
   linux:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/linux-build
-      - uses: ./.github/actions/flatpak-setup
-      - name: Build Flatpak
+      - name: Package
         env:
-          TBIS_CHANNEL: beta
-        run: sh scripts/build-flatpak-candidate.sh HEAD "$RUNNER_TEMP/flatpak"
-      - name: Stage Flatpak and its provenance
-        run: |
-          bundle=tbis-beta-linux-x86_64.flatpak
-          cp "$RUNNER_TEMP/flatpak/tbis-linux-x86_64.flatpak" "$bundle"
-          sha256sum "$bundle" > "$bundle.sha256"
-          cp "$RUNNER_TEMP/flatpak/provenance.txt" tbis-beta-linux-x86_64.provenance.txt
-      - uses: actions/upload-artifact@v4
+          TBIS_CHANNEL: beta # here only: tests expect the dev build
+        run: sh scripts/bundle-linux.sh
+      - name: Install on Ubuntu and Debian
+        run: sh scripts/test-deb.sh target/*.deb
+      - uses: actions/upload-artifact@v7
         with:
           name: linux-release
-          path: tbis-beta-linux-x86_64.*
+          path: target/*.deb
           if-no-files-found: error
 
   publish:
@@ -84,10 +79,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # the changes since the last stable release
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: '*-release'
           merge-multiple: true
@@ -104,7 +99,7 @@ jobs:
             echo
             echo "- **macOS** (Apple Silicon, 15 or later): unzip, move to Applications, then run \`xattr -dr com.apple.quarantine /Applications/tbis-beta.app\`"
             echo "- **Windows** (x86_64): extract into a folder of its own and run \`tbis.exe\`"
-            echo "- **Linux** (x86_64, Wayland): \`flatpak install --user tbis-beta-linux-x86_64.flatpak\`"
+            echo "- **Linux** (x86_64, Wayland; Ubuntu 24.04+ or Debian 13+): \`sudo apt install ./tbis-beta-linux-amd64.deb\`"
             echo
             echo "### Since ${since:-the start}"
             git log --no-merges --format='- %s' ${since:+"$since..HEAD"}

@@ -21,7 +21,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # tags and history for scripts/next-version.sh
       - name: Next version
@@ -42,7 +42,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git diff --quiet || git commit -am "chore(release): v$VERSION"
           git bundle create release.bundle HEAD
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-revision
           path: |
@@ -54,7 +54,7 @@ jobs:
     needs: prepare
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
         with:
           prepared: true
@@ -79,7 +79,7 @@ jobs:
         run: |
           ditto -c -k --keepParent target/tbis.app "tbis-$VERSION-macos-arm64.zip"
           sh scripts/gpl-sources.sh "tbis-$VERSION-sources.tar"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: macos-release
           path: |
@@ -97,46 +97,38 @@ jobs:
     needs: prepare
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
         with:
           prepared: true
       - uses: ./.github/actions/linux-build
-      - uses: ./.github/actions/flatpak-setup
-      - name: Build Flatpak
-        run: sh scripts/build-flatpak-candidate.sh HEAD "$RUNNER_TEMP/flatpak"
-      - name: Stage Flatpak and its provenance
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          bundle="tbis-$VERSION-linux-x86_64.flatpak"
-          cp "$RUNNER_TEMP/flatpak/tbis-linux-x86_64.flatpak" "$bundle"
-          # the digest names the published file, so `sha256sum -c` works on the download
-          sha256sum "$bundle" > "$bundle.sha256"
-          cp "$RUNNER_TEMP/flatpak/provenance.txt" "tbis-$VERSION-linux-x86_64.provenance.txt"
-      - uses: actions/upload-artifact@v4
+      - name: Package
+        run: sh scripts/bundle-linux.sh
+      - name: Install on Ubuntu and Debian
+        run: sh scripts/test-deb.sh target/*.deb
+      - uses: actions/upload-artifact@v7
         with:
           name: linux-release
-          path: tbis-*-linux-x86_64.*
+          path: target/*.deb
           if-no-files-found: error
 
   publish:
     needs: [prepare, macos, windows, linux]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - uses: ./.github/actions/setup
         with:
           prepared: true
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: macos-release
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: windows-release
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: linux-release
       # before the tag is pushed, so a signing failure releases nothing
@@ -158,16 +150,14 @@ jobs:
             "tbis-$VERSION-sources.tar" \
             "tbis-$VERSION-windows-x86_64.zip" \
             "tbis-$VERSION-windows-x86_64.zip.sig" \
-            "tbis-$VERSION-linux-x86_64.flatpak" \
-            "tbis-$VERSION-linux-x86_64.flatpak.sha256" \
-            "tbis-$VERSION-linux-x86_64.provenance.txt"
+            "tbis-$VERSION-linux-amd64.deb"
 
   # its own job, so "Re-run failed jobs" retries it without releasing again
   cask:
     needs: [prepare, publish]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: macos-release
       # mahi160/homebrew-tbis: deploy key with write access to the tap only

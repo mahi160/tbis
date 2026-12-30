@@ -48,9 +48,12 @@ fn check_video_target() -> ! {
             }
             exit_self_test(checked)
         });
-        if let Err(error) = opened {
-            exit_self_test(Err(format!("self-test: no window: {error}")));
-        }
+        cx.spawn(async move |_| {
+            if let Err(error) = opened.await {
+                exit_self_test(Err(format!("self-test: no window: {error}")));
+            }
+        })
+        .detach();
     });
     exit_self_test(Err("self-test: the app ended early".into()))
 }

@@ -31,22 +31,24 @@ You only need to do this once. The app bundles everything it needs, including mp
 
 ### Linux (x86_64, Wayland)
 
-1. Download `tbis-*-linux-x86_64.flatpak` from [Releases](https://github.com/mahi160/tbis/releases).
-2. Install and run it:
+On Ubuntu 24.04 or newer, or Debian 13 or newer:
+
+1. Download `tbis-*-linux-amd64.deb` from [Releases](https://github.com/mahi160/tbis/releases).
+2. Install it, which also installs your distribution's mpv libraries:
 
    ```sh
-   flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
-   flatpak install --user ./tbis-*-linux-x86_64.flatpak
-   flatpak run io.github.mahi160.tbis
+   sudo apt install ./tbis-*-linux-amd64.deb
    ```
 
-The Linux build is untested on real desktops and needs a native Wayland session; X11 is not supported yet. It doesn't update itself: install a newer Flatpak the same way. See [the Flatpak notes](docs/linux-flatpak-candidate.md).
+On other distributions, [build from source](#build-from-source).
+
+The Linux build is untested on real desktops and needs a native Wayland session; X11 is not supported yet. It doesn't update itself: install a newer `.deb` the same way. If you used the Flatpak of an earlier release, remove it and sign in again.
 
 The `*-sources.tar` files contain the macOS build's GPL sources; Windows includes its source offer in `components/sources.txt`. You don't need these to run the app. Windows playback has been reported working; broader GPU and codec coverage remains unverified. When a video fails, the log is at `%APPDATA%\tbis\tbis.log`. See [Windows builds and releases](docs/windows-build.md) for installation details and status.
 
 ## Updates
 
-This is for the macOS app and the Windows zip; the Linux Flatpak is updated by hand. tbis checks for a newer release each time it starts, and you can check yourself with **Check for Updates…** in the user menu. When you accept an update, tbis downloads it, checks it against the checksum GitHub records for the release, replaces the app, and restarts. Updates installed this way don't need the Gatekeeper step again. If tbis is in a folder you can't write to, the update fails and you can download it from Releases instead.
+This is for the macOS app and the Windows zip; the Linux package is updated by hand. tbis checks for a newer release each time it starts, and you can check yourself with **Check for Updates…** in the user menu. When you accept an update, tbis downloads it, checks it against the checksum GitHub records for the release, replaces the app, and restarts. Updates installed this way don't need the Gatekeeper step again. If tbis is in a folder you can't write to, the update fails and you can download it from Releases instead.
 
 ## Performance
 
@@ -151,7 +153,7 @@ cd tbis
 sudo sh scripts/setup-linux-deps.sh
 installer=$(mktemp)
 curl --proto '=https' --tlsv1.2 -fsSLo "$installer" https://sh.rustup.rs &&
-    sh "$installer" -y --profile minimal --default-toolchain 1.100.1
+    sh "$installer" -y --profile minimal --default-toolchain 1.101.0
 rm -f "$installer"
 . "$HOME/.cargo/env"
 cargo build --release --locked
@@ -160,7 +162,7 @@ cargo test --release --locked
 
 The Linux CI job uses the same Ubuntu version, native dependencies, and Rust toolchain. The setup installs the native compiler, CMake for AWS-LC, Fontconfig and XCB/XKB for GPUI, and libmpv for playback. Ubuntu's `libmpv-dev` also pulls in the Wayland and EGL development packages.
 
-This is a build and test check, not verification of playback on a Linux desktop. See the [Flatpak instructions](docs/linux-flatpak-candidate.md) for native Wayland testing.
+On a Debian-based system, `sh scripts/bundle-linux.sh` then builds the `.deb`. This is a build and test check, not verification of playback on a Linux desktop. See [Wayland validation](docs/linux-wayland-validation.md) for that.
 
 ### Platform development notes
 

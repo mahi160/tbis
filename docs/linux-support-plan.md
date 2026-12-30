@@ -1,5 +1,7 @@
 # Linux support: one player, two native backends, one Flatpak
 
+> Packaging changed: a `.deb` for Ubuntu 24.04+ and Debian 13+ (`scripts/bundle-linux.sh`) replaced the Flatpak this plan describes. Its backend and test plan still stand.
+
 Ship an x86-64 Flatpak attached to the project release. Support native Wayland and native X11; exercise the X11 backend under XWayland as a third runtime configuration. Do not require XWayland on a native Wayland system. Flathub, ARM64 and a Linux self-updater are out of scope for v1.
 
 ## Starting evidence, not implementation instructions

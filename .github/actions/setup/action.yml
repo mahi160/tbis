@@ -12,7 +12,7 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: actions/download-artifact@v4
+    - uses: actions/download-artifact@v8
       if: inputs.prepared == 'true'
       with:
         name: release-revision
@@ -23,7 +23,7 @@ runs:
       run: |
         git fetch prepared/release.bundle HEAD
         git checkout --detach FETCH_HEAD
-    - uses: actions/setup-python@v5
+    - uses: actions/setup-python@v7
       if: inputs.toolchain == 'true'
       with:
         python-version: '3.12'
