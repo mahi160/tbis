@@ -18,6 +18,9 @@ pub const HWDEC: &str = "vaapi,nvdec,vaapi-copy,nvdec-copy,no";
 /// Whether the surface can move to another window (Picture-in-Picture).
 pub const SUPPORTS_PIP: bool = true;
 
+/// Whether HDR video can reach the screen as HDR.
+pub const SUPPORTS_HDR: bool = false;
+
 /// Main-thread side: owns the on-screen video surface.
 pub enum Surface {
     Wayland(Box<wayland::Surface>),
@@ -59,6 +62,11 @@ impl Surface {
             Self::Wayland(s) => s.move_to(window),
             Self::X11(s) => s.move_to(window),
         }
+    }
+
+    /// No HDR output here; mpv tone-maps to SDR.
+    pub fn set_hdr(&mut self, _: bool) -> Option<f64> {
+        None
     }
 }
 

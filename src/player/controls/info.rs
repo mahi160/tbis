@@ -128,8 +128,13 @@ impl PlayerView {
             "hlg" => Some("HLG"),
             _ => None,
         });
+        let output = if self.mpv.as_ref().is_some_and(|mpv| mpv.hdr_output()) {
+            "HDR display"
+        } else {
+            "tone-mapped to SDR"
+        };
         let colour = match hdr {
-            Some(kind) => format!("HDR ({kind}) \u{2192} tone-mapped to SDR"),
+            Some(kind) => format!("HDR ({kind}) \u{2192} {output}"),
             None => [self.text("video-params/primaries"), gamma]
                 .into_iter()
                 .flatten()

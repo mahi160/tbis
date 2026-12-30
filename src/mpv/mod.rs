@@ -1,8 +1,8 @@
 //! In-process libmpv (ADR-0001). This file holds the part shared by every platform
 //! module: mpv handle, options and commands; `events` runs the event thread and `render`
-//! the loop driving mpv's OpenGL render API. `platform::video` supplies the on-screen surface and the
-//! GL/present side of a frame; it calls back into `create_gl_render_context` and
-//! `render_gl` here.
+//! the loop driving mpv's render API. `platform::video` supplies the on-screen surface and the
+//! present side of a frame; it calls back into the `create_*_render_context` and `render_*`
+//! functions here (Direct3D 11 on Windows, OpenGL elsewhere).
 
 mod bench;
 mod events;
@@ -191,6 +191,24 @@ impl VideoSize {
     }
 }
 
+/// The options that make mpv render for the HDR target (ADR-0008): linear light in
+/// Display P3 up to `peak` nits, undithered.
+fn hdr_options(peak: f64) -> [(&'static str, String); 4] {
+    [
+        ("target-trc", "linear".into()),
+        ("target-prim", "display-p3".into()),
+        ("target-peak", format!("{peak:.0}")),
+        ("dither-depth", "no".into()),
+    ]
+}
+
+/// mpv's output while the video goes to the screen as HDR.
+struct HdrOutput {
+    peak: f64,
+    /// The options as they were, to put back for SDR.
+    restore: [(&'static str, String); 4],
+}
+
 #[derive(Default)]
 struct FileEnds {
     last: Option<i64>,
@@ -206,6 +224,7 @@ pub struct Mpv {
     stop: Arc<AtomicBool>,
     events: Option<JoinHandle<()>>,
     render: Option<JoinHandle<()>>,
+    hdr: Option<HdrOutput>,
     /// `TBIS_PLAYBACK_BENCH` only.
     bench: Option<Arc<Bench>>,
 }
@@ -272,6 +291,7 @@ impl Mpv {
             stop,
             events: Some(events),
             render: Some(render),
+            hdr: None,
             bench,
         };
         // on Err, drop tears everything down in order
@@ -396,6 +416,57 @@ impl Mpv {
         surface.move_to(window)?;
         self.waker.notify();
         Ok(())
+    }
+
+    /// Sends an HDR file to the screen as HDR where the display can show it; elsewhere
+    /// mpv tone-maps it to SDR. Main thread; call again as the file or the display
+    /// changes. Returns whether HDR output just went on or off.
+    pub fn follow_display(&mut self) -> bool {
+        let hdr_file = matches!(
+            self.property("video-params/gamma").as_deref(),
+            Some("pq" | "hlg")
+        )
+            // a target the user chose (mpv.conf, Settings) is theirs to keep
+            && (self.hdr.is_some() || self.property("target-trc").as_deref() == Some("auto"));
+        let peak = self.surface.as_mut().and_then(|s| s.set_hdr(hdr_file));
+        match (peak, &mut self.hdr) {
+            (Some(peak), None) => {
+                let options = hdr_options(peak);
+                let restore = options
+                    .clone()
+                    .map(|(name, _)| (name, self.property(name).unwrap_or_else(|| "auto".into())));
+                self.hdr = Some(HdrOutput { peak, restore });
+                self.apply(&options);
+                true
+            }
+            // small moves of the headroom aren't worth a new tone-mapping curve
+            (Some(peak), Some(hdr)) if (peak - hdr.peak).abs() > hdr.peak * 0.05 => {
+                hdr.peak = peak;
+                self.apply(&hdr_options(peak));
+                false
+            }
+            (None, Some(_)) => {
+                if let Some(hdr) = self.hdr.take() {
+                    self.apply(&hdr.restore);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the video is going to the screen as HDR.
+    pub fn hdr_output(&self) -> bool {
+        self.hdr.is_some()
+    }
+
+    fn apply(&self, options: &[(&str, String)]) {
+        for (name, value) in options {
+            if let Err(error) = self.handle.set_property(name, value) {
+                crate::log::write(&error);
+            }
+        }
+        self.waker.notify();
     }
 
     /// Handle that sizes the video; whichever window shows it owns one.
@@ -707,13 +778,16 @@ fn get_string(mpv: Handle, name: &str) -> Option<String> {
     Some(text)
 }
 
-/// mpv render context for the OpenGL API, created with the platform's GL context current.
+#[cfg(not(target_os = "windows"))]
 pub(crate) type GetProcAddress = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
 
 /// Display connection hardware-decode interop needs on X11/Wayland: the render param
 /// (`MPV_RENDER_PARAM_WL_DISPLAY` / `_X11_DISPLAY`) and the native pointer. `None` elsewhere.
+#[cfg(not(target_os = "windows"))]
 pub(crate) type NativeDisplay = Option<(mpv_render_param_type, *mut c_void)>;
 
+/// mpv render context for the OpenGL API, created with the platform's GL context current.
+#[cfg(not(target_os = "windows"))]
 pub(crate) fn create_gl_render_context(
     mpv: Handle,
     get_proc_address: GetProcAddress,
@@ -724,17 +798,63 @@ pub(crate) fn create_gl_render_context(
         get_proc_address_ctx: std::ptr::null_mut(),
         extra_exts: std::ptr::null(),
     };
+    let init = param(
+        mpv_render_param_type_MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,
+        &mut init as *mut _ as *mut c_void,
+    );
+    let display = native_display.map(|(kind, display)| param(kind, display));
+    create_render_context(mpv, c"opengl", init, display)
+}
+
+// render_d3d11.h (mpv 0.42), newer than libmpv-sys's bindings
+#[cfg(target_os = "windows")]
+const MPV_RENDER_PARAM_D3D11_INIT_PARAMS: mpv_render_param_type = 21;
+#[cfg(target_os = "windows")]
+const MPV_RENDER_PARAM_D3D11_FBO: mpv_render_param_type = 22;
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct D3d11InitParams {
+    device: *mut c_void,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct D3d11Fbo {
+    tex: *mut c_void,
+}
+
+/// mpv render context for the Direct3D 11 API, drawing and decoding on `device`
+/// (an `ID3D11Device`, to which mpv takes its own reference).
+#[cfg(target_os = "windows")]
+pub(crate) fn create_d3d11_render_context(
+    mpv: Handle,
+    device: *mut c_void,
+) -> Result<*mut mpv_render_context, String> {
+    let mut init = D3d11InitParams { device };
+    let init = param(
+        MPV_RENDER_PARAM_D3D11_INIT_PARAMS,
+        &mut init as *mut _ as *mut c_void,
+    );
+    create_render_context(mpv, c"d3d11", init, None)
+}
+
+/// `init` and `extra` point into the caller's frame; mpv reads them only during the call.
+/// The renderer is left to mpv: `gpu-next` from 0.43 where it starts, else `gpu`.
+fn create_render_context(
+    mpv: Handle,
+    api: &CStr,
+    init: mpv_render_param,
+    extra: Option<mpv_render_param>,
+) -> Result<*mut mpv_render_context, String> {
     let mut params = vec![
         param(
             mpv_render_param_type_MPV_RENDER_PARAM_API_TYPE,
-            c"opengl".as_ptr() as *mut c_void,
+            api.as_ptr() as *mut c_void,
         ),
-        param(
-            mpv_render_param_type_MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,
-            &mut init as *mut _ as *mut c_void,
-        ),
+        init,
     ];
-    params.extend(native_display.map(|(kind, display)| param(kind, display)));
+    params.extend(extra);
     // vo-passes (render pass timings) is only filled with advanced control; kept to
     // TBIS_FRAME_STATS so normal playback's render loop contract is unchanged
     let mut advanced: c_int = 1;
@@ -764,6 +884,7 @@ fn param(type_: mpv_render_param_type, data: *mut c_void) -> mpv_render_param {
 
 /// Renders into an OpenGL framebuffer `fbo` of size `w`×`h`; `flip_y` for the default
 /// framebuffer (fbo 0), whose origin is bottom-left. Returns false if no frame was drawn.
+#[cfg(not(target_os = "windows"))]
 pub(crate) fn render_gl(
     ctx: *mut mpv_render_context,
     fbo: c_int,
@@ -795,6 +916,24 @@ pub(crate) fn render_gl(
     unsafe { mpv_render_context_render(ctx, params.as_mut_ptr()) >= 0 }
 }
 
+/// Renders into `texture`, an `ID3D11Texture2D` of the context's device with
+/// render-target binding; mpv keeps no reference to it. Returns false if no frame was drawn.
+#[cfg(target_os = "windows")]
+pub(crate) fn render_d3d11(ctx: *mut mpv_render_context, texture: *mut c_void) -> bool {
+    let mut target = D3d11Fbo { tex: texture };
+    let mut params = [
+        param(
+            MPV_RENDER_PARAM_D3D11_FBO,
+            &mut target as *mut _ as *mut c_void,
+        ),
+        param(
+            mpv_render_param_type_MPV_RENDER_PARAM_INVALID,
+            std::ptr::null_mut(),
+        ),
+    ];
+    unsafe { mpv_render_context_render(ctx, params.as_mut_ptr()) >= 0 }
+}
+
 pub(crate) fn skip_frame(ctx: *mut mpv_render_context) {
     let mut skip: c_int = 1;
     let mut params = [
@@ -808,6 +947,49 @@ pub(crate) fn skip_frame(ctx: *mut mpv_render_context) {
         ),
     ];
     unsafe { mpv_render_context_render(ctx, params.as_mut_ptr()) };
+}
+
+/// A bare mpv on `url` for tests that drive a platform renderer: no config, no window,
+/// paused on the first frame. The caller owns the render context and ends the handle
+/// with `mpv_terminate_destroy`.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) mod bare {
+    use super::*;
+
+    pub(crate) fn create() -> Handle {
+        let handle = Handle(unsafe { mpv_create() });
+        for (name, value) in [("vo", "libmpv"), ("hwdec", "no"), ("ao", "null")] {
+            handle.set_property(name, value).unwrap();
+        }
+        unsafe { check(mpv_initialize(handle.0), "mpv_initialize") }.unwrap();
+        handle.set_property("pause", "yes").unwrap();
+        handle
+    }
+
+    pub(crate) fn load(handle: Handle, url: &str) {
+        handle.command(&["loadfile", url]).unwrap();
+    }
+
+    pub(crate) fn get(handle: Handle, name: &str) -> String {
+        get_string(handle, name).unwrap_or_default()
+    }
+
+    pub(crate) fn destroy(handle: Handle) {
+        unsafe { mpv_terminate_destroy(handle.0) };
+    }
+
+    pub(crate) fn set_hdr_options(handle: Handle, peak: f64) {
+        for (name, value) in hdr_options(peak) {
+            handle.set_property(name, &value).unwrap();
+        }
+    }
+
+    pub(crate) const HDR_OPTION_NAMES: [&str; 4] =
+        ["target-trc", "target-prim", "target-peak", "dither-depth"];
+
+    pub(crate) fn set(handle: Handle, name: &str, value: &str) {
+        handle.set_property(name, value).unwrap();
+    }
 }
 
 #[cfg(test)]
