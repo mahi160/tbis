@@ -18,7 +18,8 @@ use objc2::{AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSOpenGLContext, NSOpenGLPFAAccelerated, NSOpenGLPFAColorSize,
     NSOpenGLPFADoubleBuffer, NSOpenGLPFAOpenGLProfile, NSOpenGLPixelFormat,
-    NSOpenGLPixelFormatAttribute, NSOpenGLProfileVersion3_2Core, NSView, NSWindowOrderingMode,
+    NSOpenGLPixelFormatAttribute, NSOpenGLProfileVersion3_2Core, NSView, NSWindowOcclusionState,
+    NSWindowOrderingMode,
 };
 use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString};
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceExtendedLinearDisplayP3};
@@ -109,6 +110,30 @@ impl Surface {
             Some(gpui_view),
         );
         Ok(())
+    }
+
+    /// The refresh rate mpv can time frames to: the screen's, if it is fixed and the
+    /// window is on show. Otherwise 0, which leaves mpv on audio timing.
+    pub fn refresh_rate(&self) -> f64 {
+        let Some(window) = self.view.window() else {
+            return 0.;
+        };
+        // nothing paces the frames of a hidden window
+        if !window
+            .occlusionState()
+            .contains(NSWindowOcclusionState::Visible)
+        {
+            return 0.;
+        }
+        let Some(screen) = window.screen() else {
+            return 0.;
+        };
+        let interval = screen.maximumRefreshInterval();
+        // ProMotion and other variable screens follow the content by themselves
+        if interval <= 0. || screen.minimumRefreshInterval() != interval {
+            return 0.;
+        }
+        1. / interval
     }
 
     /// For an HDR file on a screen with extended range: asks for HDR output and returns

@@ -42,6 +42,11 @@ impl Surface {
         Err("Picture-in-Picture is not implemented on Windows".into())
     }
 
+    /// Unknown here; mpv stays on audio timing.
+    pub fn refresh_rate(&self) -> f64 {
+        0.
+    }
+
     /// No HDR output here; mpv tone-maps to SDR.
     pub fn set_hdr(&mut self, _: bool) -> Option<f64> {
         None

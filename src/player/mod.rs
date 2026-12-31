@@ -153,7 +153,7 @@ const HIDE_CONTROLS_AFTER: Duration = Duration::from_secs(3);
 const VOLUME_HUD_AFTER: Duration = Duration::from_millis(1200);
 const PROGRESS_EVERY: Duration = Duration::from_secs(10);
 const CLOCK_EVERY: Duration = Duration::from_secs(30);
-/// How often the output is matched to an HDR file and the display.
+/// How often the output is matched to the file and the display.
 const DISPLAY_EVERY: Duration = Duration::from_millis(250);
 /// How long a resume waits for the last close of the same item to reach the server.
 const RESUME_WAIT: Duration = Duration::from_secs(3);
@@ -254,6 +254,9 @@ impl PlayerView {
             .mpv_options()
             .into_iter()
             .chain(config.settings.audio.mpv_options())
+            // smooth motion; mpv keeps audio timing until it knows the refresh rate
+            // (`follow_display`), and with audio passthrough
+            .chain([("video-sync", "display-resample".to_string())])
             // as an option, not `apply-profile`, so the user's mpv.conf still overrides it
             .chain(
                 config

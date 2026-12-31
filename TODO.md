@@ -411,6 +411,9 @@ Started on `feat/video-quality`, after the baseline above. Goal: the best pictur
 - [ ] **V40 · P3 · measure — Frame pacing for 24p.**
   - **Prove:** vsync jitter for 23.976 on 60 Hz and ProMotion with default `video-sync` against `display-resample`. Change only if visibly and measurably better.
   - **So far** (60 Hz, 12 Angry Men): default holds a frame for 1 or 4 refreshes 31 times a minute and breaks 3:2 cadence 233 times; `display-resample` with `display-fps-override=60` does so 4 and 7 times. CPU 13.5–15.3% → 17.6–18.0%. Default unchanged: not judged by eye, no ProMotion display. Both options work from Settings' mpv options.
+  - **Now on by default on macOS** (user's choice): `video-sync=display-resample`, with `display-fps-override` following the screen while its refresh is fixed and the window is on show. Checked in the app (M4 Air, 60 Hz, *Dune* 24p): windowed and fullscreen 0 pictures a minute held 1 or 4+ refreshes, hidden and minimized fell back to audio timing at 1.000x, CPU 16.6% against 11.1% with `video-sync=audio` (one run each).
+  - **PiP:** after a return, about 3 in 10 times macOS gives the frames no screen time and stops pacing them, also on audio timing (harmless there); display sync then drew ~118 frames a second. Audio timing now takes over once the video has changed windows (10 of 10 returns normal); cause unknown.
+  - **Left:** another Space, ProMotion, passthrough, 25 fps; not judged by eye.
 
 - [ ] **V41 · P3 · verify — SDR gamma and color on macOS.**
   - The layer is tagged sRGB and mpv outputs BT.1886-ish video into it.

@@ -233,6 +233,11 @@ pub struct Mpv {
     events: Option<JoinHandle<()>>,
     render: Option<JoinHandle<()>>,
     hdr: Option<HdrOutput>,
+    /// What `display-fps-override` was last set to here; 0 is mpv's own default.
+    refresh_rate: f64,
+    /// The video changed windows (Picture-in-Picture). macOS may then stop pacing its
+    /// frames, and display sync would draw unthrottled, so audio timing takes over.
+    moved: bool,
     /// `TBIS_PLAYBACK_BENCH` only.
     bench: Option<Arc<Bench>>,
 }
@@ -300,6 +305,8 @@ impl Mpv {
             events: Some(events),
             render: Some(render),
             hdr: None,
+            refresh_rate: 0.,
+            moved: false,
             bench,
         };
         // on Err, drop tears everything down in order
@@ -422,14 +429,38 @@ impl Mpv {
     ) -> Result<(), String> {
         let surface = self.surface.as_mut().ok_or("no video surface")?;
         surface.move_to(window)?;
+        self.moved = true;
+        self.follow_refresh();
         self.waker.notify();
         Ok(())
     }
 
-    /// Sends an HDR file to the screen as HDR where the display can show it, else
-    /// tone-maps it for the SDR surface. Main thread; call again as the file or the
-    /// display changes. Returns whether HDR output just went on or off.
+    /// Tells mpv the refresh rate to time frames to (`video-sync`), which it cannot
+    /// find out through the render API.
+    fn follow_refresh(&mut self) {
+        let rate = match &self.surface {
+            Some(surface) if !self.moved => surface.refresh_rate(),
+            _ => 0.,
+        };
+        if rate == self.refresh_rate {
+            return;
+        }
+        // one the user set is theirs to keep
+        if self.refresh_rate == 0.
+            && (self.number("display-fps-override")).is_some_and(|fps| fps > 0.)
+        {
+            return;
+        }
+        self.refresh_rate = rate;
+        self.apply(&[("display-fps-override", rate.to_string())]);
+    }
+
+    /// Matches the output to the display: frame timing to its refresh rate, and an HDR
+    /// file sent as HDR where it can show it, else tone-mapped for the SDR surface. Main
+    /// thread; call again as the file or the display changes. Returns whether HDR output
+    /// just went on or off.
     pub fn follow_display(&mut self) -> bool {
+        self.follow_refresh();
         let hdr_file = matches!(
             self.property("video-params/gamma").as_deref(),
             Some("pq" | "hlg")
