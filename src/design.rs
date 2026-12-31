@@ -398,7 +398,10 @@ pub mod backdrop {
     /// pull muted text under AA; user chose visibility (Jellyfin-like).
     pub const TINT: f32 = 0.85;
     /// Server-side blur radius (gpui can't blur): softens, art still recognizable.
-    pub const BLUR: u32 = 12;
+    pub const BLUR: u32 = 3;
+    /// Width asked for: blurred art has no detail to lose, and a full-size one costs
+    /// 16 times the memory.
+    pub const WIDTH: u32 = 480;
 }
 
 /// Fixed tints for chrome over live video or images (Tailwind `black/60`, `white/75`).

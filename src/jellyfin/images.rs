@@ -70,6 +70,11 @@ impl Api {
     /// Full-width backdrop art for detail pages.
     /// Own backdrop, else (an Episode's) its Series' one.
     pub fn backdrop_url(&self, item: &Item) -> Option<String> {
+        self.backdrop_url_at(item, 1920)
+    }
+
+    /// [`Self::backdrop_url`] at another width.
+    pub fn backdrop_url_at(&self, item: &Item, width: u32) -> Option<String> {
         let (id, tag) = match item.backdrop_image_tags.first() {
             Some(tag) => (&item.id, tag),
             None => (
@@ -78,7 +83,7 @@ impl Api {
             ),
         };
         Some(format!(
-            "{}/Items/{id}/Images/Backdrop/0?fillWidth=1920&quality=85&tag={tag}",
+            "{}/Items/{id}/Images/Backdrop/0?fillWidth={width}&quality=85&tag={tag}",
             self.server
         ))
     }

@@ -7,7 +7,7 @@ use std::time::Duration;
 use gpui_kit::*;
 
 use crate::components::page_backdrop::page_backdrop;
-use crate::design::backdrop::BLUR;
+use crate::design::backdrop::{BLUR, WIDTH};
 use crate::jellyfin::{Api, Kind};
 
 const ROTATE: Duration = Duration::from_secs(30);
@@ -80,7 +80,7 @@ impl Backdrops {
                 Ok(items) => Some(
                     items
                         .iter()
-                        .filter_map(|i| api.backdrop_url(i))
+                        .filter_map(|i| api.backdrop_url_at(i, WIDTH))
                         .map(|url| format!("{url}&blur={BLUR}"))
                         .collect(),
                 ),

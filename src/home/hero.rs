@@ -27,8 +27,6 @@ pub(super) struct Carousel {
     pub(super) direction: i32,
     /// Keys the slide animation; bumped per slide change.
     pub(super) generation: usize,
-    /// Keys the active dot's fill; bumped per countdown restart.
-    pub(super) cycle: usize,
     /// Pointer on the hero; the countdown waits.
     pub(super) hovered: bool,
     /// Stopped with the pause button, until Resume; lasts as long as the session.
@@ -82,7 +80,6 @@ impl HomeView {
         if !rotate {
             self.advance = None;
         } else if self.advance.is_none() {
-            self.hero.cycle += 1;
             self.advance = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(HERO_DWELL).await;
                 this.update(cx, |this, cx| {
@@ -226,8 +223,6 @@ impl HomeView {
             direction: self.hero.direction,
             active: self.hero.active,
             generation: self.hero.generation,
-            cycle: self.hero.cycle,
-            dwell: self.advance.is_some().then_some(HERO_DWELL),
             dots,
             on_hover: Box::new(on_hover),
             paused: self.hero.paused,

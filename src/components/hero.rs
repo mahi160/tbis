@@ -219,8 +219,8 @@ fn controls_row() -> Div {
     h_flex().h(sp(6.)).items_center().gap(gap::item())
 }
 
-/// The hero carousel. One dot per slide; the active one is a pill that fills over
-/// `dwell`, restarting per `cycle`, and stays full while paused.
+/// The hero carousel. One dot per slide; the active one is a pill. Nothing animates
+/// between slides: an animation redraws the whole window every display frame.
 #[derive(IntoElement)]
 pub struct HeroCarousel {
     pub slide: Hero,
@@ -231,10 +231,6 @@ pub struct HeroCarousel {
     pub direction: i32,
     pub active: usize,
     pub generation: usize,
-    /// Keys the active dot's fill; bumped whenever the countdown restarts.
-    pub cycle: usize,
-    /// Time until the next slide; `None` while paused.
-    pub dwell: Option<Duration>,
     /// Per slide: its title (the dot's tooltip) and what clicking the dot does.
     pub dots: Vec<(SharedString, OnClick)>,
     /// Pointer entered or left the slides (current or peeks); auto-advance pauses
@@ -331,21 +327,6 @@ impl RenderOnce for HeroCarousel {
             color::muted_foreground(cx).opacity(opacity::HALF),
         );
         let ring = color::ring(cx);
-        let dwell = self.dwell.filter(|_| !cx.reduce_motion());
-        let cycle = self.cycle;
-        let fill = move || -> AnyElement {
-            let bar = div().h_full().rounded(radius::base()).bg(lit);
-            match dwell {
-                Some(dwell) => bar
-                    .with_animation(
-                        ElementId::NamedInteger("hero-countdown".into(), cycle as u64),
-                        Animation::new(dwell),
-                        |bar, delta| bar.w(relative(delta)),
-                    )
-                    .into_any_element(),
-                None => bar.w_full().into_any_element(),
-            }
-        };
         let active = self.active;
         let several = self.dots.len() > 1;
         // nothing to stop when nothing moves by itself
@@ -366,15 +347,11 @@ impl RenderOnce for HeroCarousel {
                         .into_iter()
                         .enumerate()
                         .map(|(ix, (title, on_click))| {
-                            let dot = div()
-                                .h(size::dot())
-                                .rounded(radius::base())
-                                .bg(unlit)
-                                .overflow_hidden();
+                            let dot = div().h(size::dot()).rounded(radius::base());
                             let dot = if ix == active {
-                                dot.w(size::dot_active_w()).child(fill())
+                                dot.w(size::dot_active_w()).bg(lit)
                             } else {
-                                dot.w(size::dot())
+                                dot.w(size::dot()).bg(unlit)
                             };
                             // a full-sized target around the small dot, and a Tab stop
                             h_flex()
