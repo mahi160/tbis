@@ -257,16 +257,47 @@ pub fn image(url: Option<String>, cx: &App) -> AnyElement {
             .into_any_element()
     };
     match url {
-        Some(url) => img(url)
-            .absolute()
-            .inset_0()
-            .size_full()
-            .rounded(radius)
-            .object_fit(ObjectFit::Cover)
-            .with_fallback(placeholder)
-            .into_any_element(),
+        Some(url) => near_screen(move |size| {
+            img(url)
+                .w(size.width)
+                .h(size.height)
+                .rounded(radius)
+                .object_fit(ObjectFit::Cover)
+                .with_fallback(placeholder)
+                .into_any_element()
+        })
+        .into_any_element(),
         None => placeholder(),
     }
+}
+
+/// Fills its `relative` parent with `art`, built only on or near the screen. A row or grid
+/// lays out every card it has, and gpui decodes every image laid out, into memory and
+/// again into graphics memory.
+fn near_screen(art: impl FnOnce(Size<Pixels>) -> AnyElement + 'static) -> impl IntoElement {
+    canvas(
+        move |bounds, window, cx| {
+            let view = window.viewport_size();
+            // a row's next page to either side, and the row below
+            let near = Bounds {
+                origin: point(-view.width, -view.height / 4.),
+                size: size(view.width * 3., view.height * 1.5),
+            };
+            near.intersects(&bounds).then(|| {
+                let mut art = art(bounds.size);
+                art.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
+                art
+            })
+        },
+        |_, art, window, cx| {
+            if let Some(mut art) = art {
+                art.paint(window, cx);
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+    .size_full()
 }
 
 /// Fixed-size rounded image box, e.g. a poster beside a header or a result row.
@@ -279,4 +310,61 @@ pub fn thumb(url: Option<String>, width: Pixels, height: Pixels, cx: &App) -> Di
         .rounded(radius::base())
         .overflow_hidden()
         .child(image(url, cx))
+}
+
+#[cfg(test)]
+mod tests {
+    // the glob below brings gpui's `test` attribute, which would shadow the built-in one
+    use core::prelude::v1::test;
+    use std::sync::{Arc, Mutex};
+
+    use gpui_kit::http_client::{FakeHttpClient, Response};
+
+    use super::*;
+
+    /// One tile in view and one `far` to the side of it, another below.
+    struct Page {
+        far: Pixels,
+    }
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let tile = |name: &str| {
+                let url = format!("https://jf/{name}");
+                thumb(Some(url), px(10.), px(10.), cx)
+            };
+            let (seen, side, below) = (tile("seen"), tile("side"), tile("below"));
+            div()
+                .size_full()
+                .relative()
+                .child(seen)
+                .child(div().absolute().top_0().left(self.far).child(side))
+                .child(div().absolute().left_0().top(self.far).child(below))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn art_far_off_screen_is_fetched_only_once_it_comes_near(cx: &mut TestAppContext) {
+        let fetched = Arc::new(Mutex::new(Vec::new()));
+        let log = fetched.clone();
+        cx.update(|cx| {
+            gpui_kit::component::init(cx);
+            cx.set_http_client(FakeHttpClient::create(move |request| {
+                log.lock().unwrap().push(request.uri().path().to_string());
+                async { Ok(Response::builder().status(404).body(Default::default())?) }
+            }))
+        });
+        let (view, cx) = cx.add_window_view(|_, _| Page { far: px(100_000.) });
+        cx.run_until_parked();
+        assert_eq!(*fetched.lock().unwrap(), ["/seen"]);
+
+        view.update(cx, |page, cx| {
+            page.far = px(20.);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let mut all = fetched.lock().unwrap().clone();
+        all.sort();
+        assert_eq!(all, ["/below", "/seen", "/side"]);
+    }
 }

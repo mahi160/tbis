@@ -202,6 +202,7 @@ For each measurement record revision, profile, OS, hardware, fixture sizes and c
 - [ ] **E06 · P2 · measure — Modern Home creates all row cards and launches all row downloads.**
   - `src/home.rs:372–397,500–536,739–764`, `src/home/hero.rs:126–146`. Every Library starts a request, up to eight hero detail lookups follow, and every drawn row builds offscreen cards too. Measure initial and reconnect bursts; limit concurrent secondary work, prioritize visible rows and defer offscreen construction only if justified.
   - **Prove:** first useful row improves or stays level; scrolling, remembered horizontal position, Tab/arrow reveal, partial failures and per-row Retry still work with 30 Libraries.
+  - **Art done:** `art::image` loads only on or near the screen (Home on the test server ~450 → 273 MB at start, 405 MB after browsing Home and Movies; paging and scrolling checked on macOS). Cards and row requests are still made for everything.
 
 - [x] **E07 · P2 · code — Decoded-image eviction runs at the wrong time for bursts.**
   - `src/components/image_cache.rs:131–192`. Each miss scans entries and sorts idle candidates even under budget, before the new image is decoded. A batch completing after the last miss can remain over budget without another miss. Avoid sorting while under budget and schedule a bounded post-completion/pass reconciliation.
